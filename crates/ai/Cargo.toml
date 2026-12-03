@@ -1,0 +1,15 @@
+[package]
+name = "tm-ai"
+description = "The AI assistant's providers (Anthropic, OpenAI-compatible, Gemini) and prompts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tm-http.workspace = true
+
+[dev-dependencies]
+tm-http = { workspace = true, features = ["mock"] }
