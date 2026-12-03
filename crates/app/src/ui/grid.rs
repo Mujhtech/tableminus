@@ -1,0 +1,533 @@
+//! The spreadsheet grid shared by table tabs and query results.
+//!
+//! A grid can be read-only (query results) or editable (table data). An
+//! editable grid keeps a [`ChangeSet`] of pending edits and draws them like
+//! TablePlus: changed cells tinted, new rows green, deleted rows red.
+
+use std::rc::Rc;
+
+use gpui_kit::{
+    assets::IconName,
+    component::{
+        ActiveTheme as _, Icon, Sizable as _, h_flex,
+        input::{Input, InputEvent, InputState},
+        menu::PopupMenu,
+        table::{Column, DataTable, TableDelegate, TableState},
+    },
+    prelude::FluentBuilder as _,
+    *,
+};
+use tm_core::{QueryResult, Value};
+use tm_edit::{Cell, ChangeSet};
+
+use super::actions::{
+    CancelCellEdit, NextCell, PrevCell, CopyRowsJson, CopyRowsSql, CopyRowsTsv, DeleteRows, DuplicateRow, SetDefault, SetEmpty,
+    SetNull,
+};
+
+/// Called when a column header asks for a sort the server should do.
+/// `None` clears the sort.
+pub type SortHandler = Rc<dyn Fn(Option<(usize, bool)>, &mut Window, &mut App)>;
+
+struct EditingCell {
+    row: usize,
+    col: usize,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+pub struct ResultGrid {
+    pub columns: Vec<String>,
+    /// Rows as loaded (and, for client-side sorting, in display order).
+    pub rows: Vec<Vec<Value>>,
+    /// Load order, so a client-side sort can be undone.
+    original: Vec<Vec<Value>>,
+    widths: Vec<Pixels>,
+    pub loading: bool,
+    /// `Some` when the grid is editable.
+    pub changes: Option<ChangeSet>,
+    editing: Option<EditingCell>,
+    /// Set for table data: sorting runs `ORDER BY` on the server.
+    server_sort: Option<SortHandler>,
+    /// The column the rows are sorted by, ascending or not. The grid draws
+    /// its own sort arrows, on that column only, as TablePlus does.
+    pub sort: Option<(usize, bool)>,
+    /// Counts the results shown, so a view of row 3 knows when row 3 is
+    /// another row.
+    pub generation: u64,
+    /// Columns that hold a foreign key; their cells get a "follow" arrow.
+    pub foreign: std::collections::HashSet<usize>,
+    follow: Option<FollowHandler>,
+}
+
+/// Called with `(row, col)` when the arrow on a foreign-key cell is clicked.
+pub type FollowHandler = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
+
+impl ResultGrid {
+    pub fn new() -> Self {
+        Self {
+            columns: vec![],
+            rows: vec![],
+            original: vec![],
+            widths: vec![],
+            loading: false,
+            changes: None,
+            editing: None,
+            server_sort: None,
+            sort: None,
+            generation: 0,
+            foreign: Default::default(),
+            follow: None,
+        }
+    }
+
+    pub fn with_follow(mut self, handler: FollowHandler) -> Self {
+        self.follow = Some(handler);
+        self
+    }
+
+    pub fn with_server_sort(mut self, handler: SortHandler) -> Self {
+        self.server_sort = Some(handler);
+        self
+    }
+
+    /// Show a result. `editable` starts an empty change set for it.
+    pub fn set_result(&mut self, result: &QueryResult, editable: bool) {
+        // Rows from the server come back in the order asked for; anything
+        // else arrives unsorted.
+        if self.server_sort.is_none() || self.columns != result.columns {
+            self.sort = None;
+        }
+        self.generation += 1;
+        self.columns = result.columns.clone();
+        self.rows = result.rows.clone();
+        self.original = result.rows.clone();
+        self.widths = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(ix, name)| {
+                // Size each column to its header and the first rows, within bounds.
+                let longest = result
+                    .rows
+                    .iter()
+                    .take(100)
+                    .map(|row| row[ix].to_string().chars().count().min(60))
+                    .chain(std::iter::once(name.chars().count() + 3))
+                    .max()
+                    .unwrap_or(4);
+                px((longest as f32 * 7.5 + 24.).clamp(64., 400.))
+            })
+            .collect();
+        self.loading = false;
+        self.editing = None;
+        self.changes = editable.then(|| ChangeSet::new(self.rows.len(), self.columns.len()));
+    }
+
+    pub fn has_changes(&self) -> bool {
+        self.changes.as_ref().is_some_and(|c| !c.is_empty())
+    }
+
+    pub fn is_editable(&self) -> bool {
+        self.changes.is_some()
+    }
+
+    /// What a cell shows now, pending changes included. `None` is `DEFAULT`.
+    pub fn current(&self, row: usize, col: usize) -> Option<Value> {
+        let pending = self.changes.as_ref().and_then(|c| c.cell(row, col));
+        match pending {
+            Some(Cell::Value(value)) => Some(value.clone()),
+            Some(Cell::Default) => None,
+            None => self.rows.get(row).and_then(|r| r.get(col)).cloned(),
+        }
+    }
+
+    /// Rows as they read now, for copying. `DEFAULT` cells copy as NULL.
+    pub fn current_rows(&self, rows: impl IntoIterator<Item = usize>) -> Vec<Vec<Value>> {
+        rows.into_iter()
+            .map(|row| {
+                (0..self.columns.len())
+                    .map(|col| self.current(row, col).unwrap_or(Value::Null))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Set a cell's pending value.
+    pub fn set_cell(&mut self, row: usize, col: usize, cell: Cell) {
+        let original = self.rows.get(row).and_then(|r| r.get(col)).cloned();
+        if let Some(changes) = &mut self.changes {
+            changes.set(row, col, cell, original.as_ref());
+        }
+    }
+
+    /// Start editing a cell in place.
+    pub fn begin_edit(
+        &mut self,
+        row: usize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let Some(changes) = &self.changes else {
+            return;
+        };
+        if changes.is_deleted(row) || col >= self.columns.len() {
+            return;
+        }
+        let text = match self.current(row, col) {
+            Some(Value::Null) | None => String::new(),
+            Some(value @ Value::Blob(_)) => {
+                // Binary values can't be edited as text.
+                let _ = value;
+                return;
+            }
+            Some(value) => value.to_string(),
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            move |state: &mut TableState<Self>, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    state.delegate_mut().commit_edit(cx);
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        state.focus_handle(cx).focus(window, cx);
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        self.editing = Some(EditingCell {
+            row,
+            col,
+            input,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// Tab / Shift-Tab while editing: keep the value and edit the
+    /// neighbouring cell, like a spreadsheet.
+    fn move_edit(
+        state: &mut TableState<Self>,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let grid = state.delegate_mut();
+        let Some(editing) = grid.editing.as_ref() else {
+            return;
+        };
+        let (row, col) = (editing.row, editing.col);
+        grid.commit_edit(cx);
+        let next = if forward {
+            Some(col + 1).filter(|c| *c < grid.columns.len())
+        } else {
+            col.checked_sub(1)
+        };
+        match next {
+            Some(next) => {
+                grid.begin_edit(row, next, window, cx);
+                state.set_selected_cell(row, next, cx);
+            }
+            None => state.focus_handle(cx).focus(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Keep what was typed in the cell.
+    pub fn commit_edit(&mut self, cx: &mut App) {
+        let Some(editing) = self.editing.take() else {
+            return;
+        };
+        let text = editing.input.read(cx).value().to_string();
+        self.set_text(editing.row, editing.col, text);
+    }
+
+    /// Set a cell from typed text; whether that changed it. Text that reads
+    /// as a number stays a number when the column held numbers, so the SQL
+    /// writes `42`, not `'42'`. Empty text keeps NULL as NULL and DEFAULT as
+    /// DEFAULT, rather than turning either into ''.
+    pub fn set_text(&mut self, row: usize, col: usize, text: String) -> bool {
+        let unchanged = match self.current(row, col) {
+            None | Some(Value::Null) => text.is_empty(),
+            Some(value) => value.to_string() == text,
+        };
+        if unchanged {
+            return false;
+        }
+        let original = self.rows.get(row).and_then(|r| r.get(col));
+        let value = match original {
+            Some(Value::Int(_)) => text.trim().parse().map(Value::Int).unwrap_or(Value::Text(text)),
+            Some(Value::Float(_)) => text
+                .trim()
+                .parse()
+                .map(Value::Float)
+                .unwrap_or(Value::Text(text)),
+            Some(Value::Bool(_)) => match text.trim().to_ascii_lowercase().as_str() {
+                "true" | "t" | "1" => Value::Bool(true),
+                "false" | "f" | "0" => Value::Bool(false),
+                _ => Value::Text(text),
+            },
+            _ => Value::Text(text),
+        };
+        self.set_cell(row, col, Cell::Value(value));
+        true
+    }
+
+    pub fn cancel_edit(&mut self) {
+        self.editing = None;
+    }
+
+    /// Sort by `col`: ascending, then descending, then back to load order.
+    fn toggle_sort(state: &mut TableState<Self>, col: usize, window: &mut Window, cx: &mut Context<TableState<Self>>) {
+        let grid = state.delegate_mut();
+        let order = match grid.sort {
+            Some((c, true)) if c == col => Some((col, false)),
+            Some((c, false)) if c == col => None,
+            _ => Some((col, true)),
+        };
+        if let Some(handler) = grid.server_sort.clone() {
+            // The owner reloads, and sets the arrow once it has (it may
+            // first ask to discard pending edits).
+            window.defer(cx, move |window, cx| handler(order, window, cx));
+            return;
+        }
+        grid.sort = order;
+        match order {
+            Some((col, true)) => grid.rows.sort_by(|a, b| a[col].cmp_for_sort(&b[col])),
+            Some((col, false)) => grid.rows.sort_by(|a, b| b[col].cmp_for_sort(&a[col])),
+            None => grid.rows = grid.original.clone(),
+        }
+        cx.notify();
+    }
+
+    fn cell_text(&self, row: usize, col: usize) -> (String, bool) {
+        match self.current(row, col) {
+            None => ("DEFAULT".into(), true),
+            Some(Value::Null) => ("NULL".into(), true),
+            Some(value) => {
+                let mut text = value.to_string();
+                // Keep a cell on one line; the whole value is in the row panel.
+                if let Some(newline) = text.find('\n') {
+                    text.truncate(newline);
+                    text.push('…');
+                }
+                if text.len() > 300 {
+                    let mut cut = 300;
+                    while !text.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    text.truncate(cut);
+                    text.push('…');
+                }
+                (text, false)
+            }
+        }
+    }
+}
+
+impl TableDelegate for ResultGrid {
+    fn columns_count(&self, _: &App) -> usize {
+        self.columns.len()
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        match &self.changes {
+            Some(changes) => changes.row_count(),
+            None => self.rows.len(),
+        }
+    }
+
+    fn column(&self, col_ix: usize, _: &App) -> Column {
+        Column::new(SharedString::from(col_ix.to_string()), self.columns[col_ix].clone())
+            .width(self.widths.get(col_ix).copied().unwrap_or(px(120.)))
+            .p_0()
+    }
+
+    /// The column's name, and an arrow when the rows are sorted by it.
+    /// Clicking the header sorts: ascending, descending, then load order.
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let arrow = match self.sort {
+            Some((col, true)) if col == col_ix => Some(IconName::ChevronUp),
+            Some((col, false)) if col == col_ix => Some(IconName::ChevronDown),
+            _ => None,
+        };
+        h_flex()
+            .id(("th", col_ix))
+            .size_full()
+            .px_2()
+            .gap_1()
+            .justify_between()
+            .child(div().overflow_hidden().text_ellipsis().child(self.columns[col_ix].clone()))
+            .children(arrow.map(|icon| Icon::new(icon).xsmall().text_color(cx.theme().muted_foreground)))
+            .on_click(cx.listener(move |state, _, window, cx| {
+                // Sorting is not selecting the column.
+                cx.stop_propagation();
+                Self::toggle_sort(state, col_ix, window, cx);
+            }))
+    }
+
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let (inserted, deleted) = match &self.changes {
+            Some(c) => (c.is_inserted(row_ix), c.is_deleted(row_ix)),
+            None => (false, false),
+        };
+        div()
+            .id(("row", row_ix))
+            .group(ROW_GROUP)
+            .when(inserted, |d| d.bg(cx.theme().success.opacity(0.14)))
+            .when(deleted, |d| {
+                d.bg(cx.theme().danger.opacity(0.14))
+                    .text_color(cx.theme().muted_foreground)
+                    .line_through()
+            })
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        if let Some(editing) = &self.editing
+            && editing.row == row_ix
+            && editing.col == col_ix
+        {
+            return div()
+                .size_full()
+                .key_context("CellEditor")
+                .on_action(cx.listener(|state, _: &CancelCellEdit, window, cx| {
+                    state.delegate_mut().cancel_edit();
+                    state.focus_handle(cx).focus(window, cx);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|state, _: &NextCell, window, cx| {
+                    Self::move_edit(state, true, window, cx)
+                }))
+                .on_action(cx.listener(|state, _: &PrevCell, window, cx| {
+                    Self::move_edit(state, false, window, cx)
+                }))
+                .child(
+                    Input::new(&editing.input)
+                        .small()
+                        .appearance(false)
+                        .h_full(),
+                )
+                .into_any_element();
+        }
+
+        let (text, muted) = self.cell_text(row_ix, col_ix);
+        let modified = self
+            .changes
+            .as_ref()
+            .is_some_and(|c| c.is_modified(row_ix, col_ix));
+        let numeric = self
+            .current(row_ix, col_ix)
+            .is_some_and(|v| v.is_numeric());
+        div()
+            .size_full()
+            .px_2()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .when(numeric, |d| d.justify_end())
+            .when(muted, |d| d.italic().text_color(cx.theme().muted_foreground))
+            .when(modified, |d| d.bg(cx.theme().warning.opacity(0.25)))
+            .child(div().flex_1().overflow_hidden().text_ellipsis().child(text))
+            .when_some(
+                self.follow
+                    .clone()
+                    .filter(|_| self.foreign.contains(&col_ix) && !muted),
+                |d, follow| {
+                    d.gap_1().child(
+                        div()
+                            .id(("follow", row_ix * 10_000 + col_ix))
+                            .flex_shrink_0()
+                            // Only on the row under the pointer, so the
+                            // column stays quiet.
+                            .opacity(0.)
+                            .group_hover(ROW_GROUP, |s| s.opacity(1.))
+                            .cursor_pointer()
+                            .rounded(px(3.))
+                            .text_color(cx.theme().muted_foreground)
+                            .hover(|d| d.text_color(cx.theme().primary).bg(cx.theme().accent))
+                            .child(Icon::new(IconName::ArrowRight).xsmall())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                follow(row_ix, col_ix, window, cx)
+                            }),
+                    )
+                },
+            )
+            .into_any_element()
+    }
+
+    fn context_menu(
+        &mut self,
+        _row_ix: usize,
+        menu: PopupMenu,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        let menu = if self.is_editable() {
+            menu.menu("Set NULL", Box::new(SetNull))
+                .menu("Set Empty String", Box::new(SetEmpty))
+                .menu("Set DEFAULT", Box::new(SetDefault))
+                .separator()
+                .menu("Duplicate Row", Box::new(DuplicateRow))
+                .menu("Delete Row", Box::new(DeleteRows))
+                .separator()
+        } else {
+            menu
+        };
+        menu.menu("Copy Row as TSV", Box::new(CopyRowsTsv))
+            .menu("Copy Row as JSON", Box::new(CopyRowsJson))
+            .menu("Copy Row as SQL INSERT", Box::new(CopyRowsSql))
+    }
+
+    fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
+        Some(self.cell_text(row_ix, col_ix).0.into())
+    }
+
+    fn loading(&self, _: &App) -> bool {
+        self.loading
+    }
+}
+
+/// The data grid as every view shows it: compact 24-point rows, striped,
+/// like TablePlus.
+/// The group name rows carry, for styles that show on row hover.
+const ROW_GROUP: &str = "grid-row";
+
+pub fn data_table(state: &Entity<TableState<ResultGrid>>, cx: &App) -> impl IntoElement {
+    // Text at the "Font size" preference, rows just tall enough for it:
+    // 24 points at the default 13, as compact as TablePlus's.
+    let text = crate::state::data_font_size(cx);
+    div().size_full().text_size(text).child(
+        DataTable::new(state)
+            .stripe(true)
+            .bordered(false)
+            .with_size(gpui_kit::component::Size::Size(text + px(11.)))
+            .header_row_height(text + px(13.)),
+    )
+}

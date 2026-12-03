@@ -1,0 +1,130 @@
+//! Show statements for review before they run, and run a batch of them.
+
+use std::rc::Rc;
+
+use anyhow::{Context as _, Result};
+use gpui_kit::{
+    component::{ActiveTheme as _, WindowExt as _, v_flex},
+    prelude::FluentBuilder as _,
+    *,
+};
+use tm_core::{Database, Dialect};
+
+/// Lines of SQL a review shows before eliding the rest.
+const PREVIEW_LINES: usize = 400;
+
+/// The statements as a script, cut short when very long.
+pub fn script(statements: &[String], dialect: Dialect) -> String {
+    let end = match dialect {
+        Dialect::Redis => "",
+        Dialect::SqlServer => "\nGO",
+        _ => ";",
+    };
+    let text: String = statements.iter().map(|s| format!("{s}{end}\n")).collect();
+    let lines = text.lines().count();
+    if lines <= PREVIEW_LINES {
+        return text;
+    }
+    let mut short: String = text.lines().take(PREVIEW_LINES).collect::<Vec<_>>().join("\n");
+    short.push_str(&format!("\n-- … {} more lines", lines - PREVIEW_LINES));
+    short
+}
+
+/// A scrolling block of monospaced SQL.
+pub fn sql_block(id: &'static str, text: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+    div()
+        .id(id)
+        .max_h(px(360.))
+        .overflow_y_scroll()
+        .p_2()
+        .rounded(px(6.))
+        .bg(cx.theme().muted)
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_xs()
+        .child(text.into())
+}
+
+/// Ask before running `statements`, showing them; `on_ok` runs them.
+pub fn confirm(
+    window: &mut Window,
+    cx: &mut App,
+    title: impl Into<SharedString>,
+    note: Option<SharedString>,
+    statements: &[String],
+    dialect: Dialect,
+    ok_text: &'static str,
+    danger: bool,
+    on_ok: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let title: SharedString = title.into();
+    let text: SharedString = script(statements, dialect).into();
+    let on_ok = Rc::new(on_ok);
+    window.open_alert_dialog(cx, move |alert, _, cx| {
+        let on_ok = on_ok.clone();
+        alert
+            .confirm()
+            .title(title.clone())
+            .w(px(640.))
+            .description(
+                v_flex()
+                    .gap_2()
+                    .when_some(note.clone(), |d, note| {
+                        d.child(
+                            div()
+                                .text_sm()
+                                .text_color(if danger { cx.theme().danger } else { cx.theme().warning })
+                                .child(note),
+                        )
+                    })
+                    .child(sql_block("review-sql", text.clone(), cx)),
+            )
+            .ok_text(ok_text)
+            .on_ok(move |_, window, cx| {
+                on_ok(window, cx);
+                true
+            })
+    });
+}
+
+/// Whether the engine can roll back DDL along with everything else, so a
+/// failed batch leaves nothing half done.
+fn transactional_ddl(dialect: Dialect) -> bool {
+    matches!(dialect, Dialect::Postgres | Dialect::Sqlite | Dialect::DuckDb | Dialect::SqlServer)
+}
+
+/// Run a batch of structure changes: in one transaction where DDL can be
+/// rolled back, otherwise one at a time, saying how far it got on error.
+/// Blocking; call from a background task.
+pub fn run_batch(db: &dyn Database, statements: &[String]) -> Result<u64> {
+    if transactional_ddl(db.dialect()) {
+        return db.execute_in_transaction(statements);
+    }
+    let mut affected = 0;
+    for (ix, statement) in statements.iter().enumerate() {
+        let result = db.execute(statement).with_context(|| {
+            if ix == 0 {
+                "nothing was changed".to_string()
+            } else {
+                format!("the first {ix} of {} statements were applied", statements.len())
+            }
+        })?;
+        affected += result.affected.unwrap_or(0);
+    }
+    Ok(affected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::script;
+    use tm_core::Dialect;
+
+    #[test]
+    fn scripts_end_statements_for_the_engine() {
+        let statements = vec!["SELECT 1".to_string(), "SELECT 2".to_string()];
+        assert_eq!(script(&statements, Dialect::Postgres), "SELECT 1;\nSELECT 2;\n");
+        assert_eq!(script(&statements, Dialect::SqlServer), "SELECT 1\nGO\nSELECT 2\nGO\n");
+        assert_eq!(script(&statements, Dialect::Redis), "SELECT 1\nSELECT 2\n");
+        let many: Vec<String> = (0..500).map(|n| format!("SELECT {n}")).collect();
+        assert!(script(&many, Dialect::Mysql).ends_with("-- … 100 more lines"));
+    }
+}
