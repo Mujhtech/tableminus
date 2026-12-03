@@ -168,7 +168,12 @@ pub fn save(source: Rc<ExportSource>, format: Format, all: bool, window: &mut Wi
                 .await;
             cx.update(|window, cx| {
                 let note = match result {
-                    Ok(()) => Toast::success(format!("Exported {rows} row{} to {}", plural(rows), path.display())),
+                    // The file's name: its folder is where it was just chosen.
+                    Ok(()) => Toast::success(format!(
+                        "Exported {rows} row{} to {}",
+                        plural(rows),
+                        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())
+                    )),
                     Err(err) => Toast::error(format!("Export failed: {err}")),
                 };
                 window.push_toast(note, cx);
