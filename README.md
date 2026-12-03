@@ -63,9 +63,12 @@ Steps are separated by `;` and run a moment apart:
   `shot-other:NAME` writes the other windows as `NAME-1.png`…;
 - on the connections screen: `picker` opens the engine picker, `form` the
   first connection's form, `fold:GROUP` folds a group, `connect:NAME` connects
-  to a saved connection, `export-connections:PATH` and
+  to a saved connection, `file:PATH` opens a database file,
+  `export-connections:PATH` and
   `import-connections:PATH` skip the file prompts; `TM_DEV=settings` opens
-  Preferences instead;
+  Preferences instead; at any time, `another` shows the connections screen to
+  open another connection in the window, and `session:N` switches to the Nth
+  open one (from 0);
 - once a file or connection is open: `open:NAME` (a table, else a function or
   sequence), `structure` (or `structure:info`, `structure:ddl`…), `query:SQL`,
   `sort:COLUMN`, `select:ROW`, `edit:ROW,COLUMN,TEXT`, `paste:TEXT` (⌘V of
@@ -98,7 +101,8 @@ is sometimes skipped, so start with `wait`.
 - **Connections**: tags with colours (production asks before writing), groups,
   SSH tunnels (key, agent or password), TLS options, connect from a URL,
   import / export (without passwords), passwords in the macOS keychain, one
-  connection per window (⌘N)
+  connection per window (⌘N), or several in one window as tabs (⌘⇧O opens
+  another, ⌃⌘] and ⌃⌘[ switch)
 - **Sidebar**: a tree of schemas (each folds; the default one starts open),
   then tables, views, functions, procedures and sequences, each folding too;
   history, favourites; right-click a table to open its structure,

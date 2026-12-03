@@ -17,6 +17,7 @@ mod inspector;
 mod new_table;
 pub mod picker;
 mod query_tab;
+mod sessions;
 pub mod settings;
 mod sql_dialog;
 mod toast;
@@ -25,7 +26,8 @@ mod table_tab;
 mod workspace;
 
 use gpui_kit::{
-    component::ActiveTheme as _,
+    component::{ActiveTheme as _, WindowExt as _},
+    prelude::FluentBuilder as _,
     *,
 };
 use toast::{Toast, ToastExt as _};
@@ -77,15 +79,23 @@ pub fn error_text(err: &anyhow::Error) -> String {
     parts.join(": ")
 }
 
-enum Screen {
-    Connections(Entity<ConnectionsView>),
-    Workspace(Entity<Workspace>),
+/// One open connection: its workspace and what it reports.
+struct Session {
+    workspace: Entity<Workspace>,
+    _subscriptions: Vec<Subscription>,
 }
 
-/// The window's root: the connections screen, or an open workspace.
+/// The window's root: the connections open in it, a tab each, and the
+/// connections screen, shown when none is open or while another is chosen.
 pub struct AppView {
-    screen: Screen,
-    _subscription: Option<Subscription>,
+    sessions: Vec<Session>,
+    active: usize,
+    /// The connections screen, while it shows.
+    connections: Option<Entity<ConnectionsView>>,
+    _connections: Option<Subscription>,
+    /// The open connections as tabs, shown under each workspace's toolbar.
+    tabs: Entity<sessions::SessionTabs>,
+    _tabs: Subscription,
     /// Follow the system's light / dark setting.
     _appearance: Subscription,
 }
@@ -95,18 +105,29 @@ impl AppView {
     /// path/to/file.sqlite` opens the file straight away, and a debug
     /// script runs there. Later windows (⌘N) start on the connections.
     pub fn new(first: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let view = cx.new(|cx| ConnectionsView::new(window, cx));
-        if let Some(path) = std::env::args().nth(1).filter(|_| first) {
-            view.update(cx, |view, cx| view.open_file(path, cx));
-        }
+        let tabs = cx.new(|_| sessions::SessionTabs::default());
+        let tabs_events = cx.subscribe_in(&tabs, window, |this, _, event: &sessions::SessionTabsEvent, window, cx| {
+            match event {
+                sessions::SessionTabsEvent::Select(ix) => this.activate(*ix, window, cx),
+                sessions::SessionTabsEvent::Close(ix) => this.close_session(*ix, window, cx),
+                sessions::SessionTabsEvent::Add => this.open_another(window, cx),
+            }
+        });
         let mut this = Self {
-            screen: Screen::Connections(view.clone()),
-            _subscription: None,
+            sessions: Vec::new(),
+            active: 0,
+            connections: None,
+            _connections: None,
+            tabs,
+            _tabs: tabs_events,
             _appearance: cx.observe_window_appearance(window, |_, window, cx| {
                 crate::state::apply_appearance(Some(window), cx);
             }),
         };
-        this.watch_connections(&view, window, cx);
+        let view = this.show_connections(window, cx);
+        if let Some(path) = std::env::args().nth(1).filter(|_| first) {
+            view.update(cx, |view, cx| view.open_file(path, cx));
+        }
         if let Some(steps) = dev::script().filter(|_| first) {
             this.run_dev_script(steps, window, cx);
         }
@@ -203,12 +224,13 @@ impl AppView {
         // starts from the open tab, as if it had focus; elsewhere from the
         // focused view.
         if let Some(name) = step.strip_prefix("action:") {
-            match (cx.build_action(name, None), &self.screen) {
-                (Ok(action), Screen::Workspace(view)) => {
-                    let focus = view.read(cx).dev_focus(cx);
+            let workspace = self.connections.is_none().then(|| self.sessions.get(self.active)).flatten();
+            match (cx.build_action(name, None), workspace) {
+                (Ok(action), Some(session)) => {
+                    let focus = session.workspace.read(cx).dev_focus(cx);
                     focus.dispatch_action(action.as_ref(), window, cx);
                 }
-                (Ok(action), _) => window.dispatch_action(action, cx),
+                (Ok(action), None) => window.dispatch_action(action, cx),
                 (Err(err), _) => eprintln!("action {name}: {err:#}"),
             }
             return;
@@ -222,49 +244,172 @@ impl AppView {
             window.push_toast(note, cx);
             return;
         }
-        match &self.screen {
-            Screen::Connections(view) => view.update(cx, |view, cx| view.run_dev_step(step, window, cx)),
-            Screen::Workspace(view) => view.update(cx, |view, cx| view.run_dev_step(step, window, cx)),
+        // `another`: the connections screen, to open one more;
+        // `session:N`: the Nth open connection, from 0.
+        if step == "another" {
+            self.open_another(window, cx);
+            return;
+        }
+        if let Some(ix) = step.strip_prefix("session:").and_then(|n| n.parse().ok()) {
+            self.activate(ix, window, cx);
+            return;
+        }
+        if let Some(view) = self.connections.clone() {
+            view.update(cx, |view, cx| view.run_dev_step(step, window, cx));
+        } else if let Some(session) = self.sessions.get(self.active) {
+            let workspace = session.workspace.clone();
+            workspace.update(cx, |view, cx| view.run_dev_step(step, window, cx));
         }
     }
 
-    fn show_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| ConnectionsView::new(window, cx));
-        self.watch_connections(&view, window, cx);
-        self.screen = Screen::Connections(view);
+    /// Show the connections screen: on its own when nothing is open, or
+    /// over the open connections, with a way back, to open another.
+    fn show_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<ConnectionsView> {
+        let back = self.sessions.get(self.active).map(|s| SharedString::from(s.workspace.read(cx).name()));
+        let view = cx.new(|cx| ConnectionsView::new(window, cx).with_back(back));
+        self._connections = Some(cx.subscribe_in(&view, window, |this, _, event: &ConnectionsEvent, window, cx| {
+            match event {
+                ConnectionsEvent::Connected(config, db) => this.add_session(config.clone(), db.clone(), window, cx),
+                ConnectionsEvent::Back => this.hide_connections(window, cx),
+            }
+        }));
+        self.connections = Some(view.clone());
+        window.set_window_title("TableMinus");
+        cx.notify();
+        view
+    }
+
+    fn hide_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        self.connections = None;
+        self._connections = None;
+        let ix = self.active;
+        self.activate(ix, window, cx);
+    }
+
+    fn open_another(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connections.is_none() {
+            self.show_connections(window, cx);
+        }
+    }
+
+    fn add_session(&mut self, config: tm_core::ConnectionConfig, db: std::sync::Arc<dyn tm_core::Database>, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = cx.new(|cx| Workspace::new(config, db, window, cx));
+        workspace.update(cx, |workspace, _| workspace.set_sessions(self.tabs.clone()));
+        let events = cx.subscribe_in(&workspace, window, |this, workspace, event: &WorkspaceEvent, window, cx| {
+            let Some(ix) = this.sessions.iter().position(|s| &s.workspace == workspace) else {
+                return;
+            };
+            match event {
+                WorkspaceEvent::Disconnect => this.close_session(ix, window, cx),
+                WorkspaceEvent::OpenAnother => this.open_another(window, cx),
+            }
+        });
+        // Its pending changes show on its tab.
+        let changes = cx.observe(&workspace, |this, _, cx| this.sync_tabs(cx));
+        self.sessions.push(Session {
+            workspace,
+            _subscriptions: vec![events, changes],
+        });
+        self.connections = None;
+        self._connections = None;
+        let ix = self.sessions.len() - 1;
+        self.activate(ix, window, cx);
+    }
+
+    fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get(ix) else {
+            return;
+        };
+        let workspace = session.workspace.clone();
+        self.active = ix;
+        self.connections = None;
+        self._connections = None;
+        window.set_window_title(&format!("{} — TableMinus", workspace.read(cx).name()));
+        workspace.read(cx).focus_handle(cx).focus(window, cx);
+        self.sync_tabs(cx);
         cx.notify();
     }
 
-    fn watch_connections(
-        &mut self,
-        view: &Entity<ConnectionsView>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self._subscription = Some(cx.subscribe_in(
-            view,
-            window,
-            |this, _, event: &ConnectionsEvent, window, cx| match event {
-                ConnectionsEvent::Connected(config, db) => {
-                    let workspace =
-                        cx.new(|cx| Workspace::new(config.clone(), db.clone(), window, cx));
-                    window.set_window_title(&format!("{} — TableMinus", config.name));
-                    workspace.read(cx).focus_handle(cx).focus(window, cx);
-                    this._subscription = Some(cx.subscribe_in(
-                        &workspace,
-                        window,
-                        |this, _, event: &WorkspaceEvent, window, cx| match event {
-                            WorkspaceEvent::Disconnect => {
-                                window.set_window_title("TableMinus");
-                                this.show_connections(window, cx)
-                            }
-                        },
-                    ));
-                    this.screen = Screen::Workspace(workspace);
-                    cx.notify();
+    /// Disconnect the connection at `ix`, after asking if it has changes
+    /// not yet committed.
+    fn close_session(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get(ix) else {
+            return;
+        };
+        let pending = session.workspace.read(cx).pending_changes(cx);
+        if pending == 0 {
+            self.remove_session(ix, window, cx);
+            return;
+        }
+        let name = session.workspace.read(cx).name();
+        let weak = cx.entity().downgrade();
+        let workspace = session.workspace.downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (weak, workspace) = (weak.clone(), workspace.clone());
+            alert
+                .confirm()
+                .title(format!("Close {name}?"))
+                .description(format!("{pending} pending change{} will be lost.", plural(pending)))
+                .ok_text("Close")
+                .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    let workspace = workspace.clone();
+                    weak.update(cx, |this, cx| {
+                        if let Some(ix) = this.sessions.iter().position(|s| s.workspace.downgrade() == workspace) {
+                            this.remove_session(ix, window, cx);
+                        }
+                    })
+                    .ok();
+                    true
+                })
+        });
+    }
+
+    fn remove_session(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.sessions.len() {
+            return;
+        }
+        self.sessions.remove(ix);
+        if self.sessions.is_empty() {
+            self.active = 0;
+            self.sync_tabs(cx);
+            self.show_connections(window, cx);
+            return;
+        }
+        let next = if self.active > ix { self.active - 1 } else { self.active.min(self.sessions.len() - 1) };
+        self.activate(next, window, cx);
+    }
+
+    /// Step through the open connections, wrapping round.
+    fn cycle(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.sessions.len();
+        if count < 2 || self.connections.is_some() {
+            return;
+        }
+        let ix = (self.active as isize + step).rem_euclid(count as isize) as usize;
+        self.activate(ix, window, cx);
+    }
+
+    fn sync_tabs(&mut self, cx: &mut Context<Self>) {
+        let items: Vec<sessions::SessionItem> = self
+            .sessions
+            .iter()
+            .map(|s| {
+                let workspace = s.workspace.read(cx);
+                let config = workspace.config();
+                sessions::SessionItem {
+                    name: workspace.name().into(),
+                    driver: config.driver,
+                    tag: config.tag,
+                    pending: workspace.pending_changes(cx) > 0,
                 }
-            },
-        ));
+            })
+            .collect();
+        let active = self.active;
+        self.tabs.update(cx, |tabs, cx| tabs.set(items, active, cx));
     }
 }
 
@@ -275,9 +420,13 @@ impl Render for AppView {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(match &self.screen {
-                Screen::Connections(view) => view.clone().into_any_element(),
-                Screen::Workspace(view) => view.clone().into_any_element(),
+            .on_action(cx.listener(|this, _: &actions::OpenConnection, window, cx| this.open_another(window, cx)))
+            .on_action(cx.listener(|this, _: &actions::NextConnection, window, cx| this.cycle(1, window, cx)))
+            .on_action(cx.listener(|this, _: &actions::PrevConnection, window, cx| this.cycle(-1, window, cx)))
+            .map(|d| match (&self.connections, self.sessions.get(self.active)) {
+                (Some(view), _) => d.child(view.clone()),
+                (None, Some(session)) => d.child(session.workspace.clone()),
+                (None, None) => d,
             })
             .children(toast::layer(window, cx))
     }

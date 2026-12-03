@@ -34,6 +34,11 @@ actions!(
     [
         /// Open another window, with its own connection.
         NewWindow,
+        /// Open another connection in this window, beside the others.
+        OpenConnection,
+        /// The window's next open connection.
+        NextConnection,
+        PrevConnection,
         /// Preferences.
         OpenSettings,
     ]
@@ -104,6 +109,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-l", ToggleConsole, Some("Workspace")),
         KeyBinding::new("cmd-shift-n", NewTable, Some("Workspace")),
         KeyBinding::new("cmd-n", NewWindow, None),
+        KeyBinding::new("cmd-shift-o", OpenConnection, None),
+        KeyBinding::new("cmd-ctrl-]", NextConnection, None),
+        KeyBinding::new("cmd-ctrl-[", PrevConnection, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         // Deeper than the Root's tab-focus binding, so these win while a
         // cell is being edited.

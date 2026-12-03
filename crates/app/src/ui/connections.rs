@@ -26,6 +26,8 @@ use crate::state::AppState;
 
 pub enum ConnectionsEvent {
     Connected(ConnectionConfig, Arc<dyn Database>),
+    /// Back to the connection open before this screen showed.
+    Back,
 }
 
 impl EventEmitter<ConnectionsEvent> for ConnectionsView {}
@@ -171,10 +173,19 @@ pub struct ConnectionsView {
     folded: std::collections::HashSet<String>,
     /// The window has no title bar of its own: bare areas move it.
     drag: super::chrome::WindowDrag,
+    /// The connection to go back to, when this screen opens another.
+    back: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl ConnectionsView {
+    /// Offer a way back to `name`, an open connection, while another is
+    /// chosen.
+    pub fn with_back(mut self, name: Option<SharedString>) -> Self {
+        self.back = name;
+        self
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search for connection…"));
         let url = cx.new(|cx| {
@@ -189,6 +200,7 @@ impl ConnectionsView {
             }),
         ];
         Self {
+            back: None,
             connections: AppState::store(cx).connections(),
             search,
             url,
@@ -224,6 +236,8 @@ impl ConnectionsView {
     pub(super) fn run_dev_step(&mut self, step: &str, window: &mut Window, cx: &mut Context<Self>) {
         match step {
             "picker" => self.open_picker(window, cx),
+            // `file:PATH`: open a database file, as from the command line.
+            _ if step.starts_with("file:") => self.open_file(step["file:".len()..].to_string(), cx),
             _ if step.starts_with("fold:") => self.toggle_group(&step["fold:".len()..], cx),
             // `connect:NAME`: a saved connection, as a double-click.
             _ if step.starts_with("connect:") => {
@@ -715,7 +729,7 @@ impl ConnectionsView {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let link = |id: &'static str, icon: IconName, label: &'static str, cx: &mut Context<Self>| {
+        let link = |id: &'static str, icon: IconName, label: SharedString, cx: &mut Context<Self>| {
             h_flex()
                 .id(id)
                 .w_full()
@@ -729,7 +743,7 @@ impl ConnectionsView {
                 // A link is a control: pressing it never moves the window.
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .child(Icon::new(icon).small().text_color(cx.theme().muted_foreground))
-                .child(label)
+                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
         };
         let pane = v_flex()
             .id("welcome")
@@ -763,20 +777,26 @@ impl ConnectionsView {
             .child(
                 v_flex()
                     .gap_0p5()
+                    .when_some(self.back.clone(), |d, name| {
+                        d.child(
+                            link("back", IconName::ArrowLeft, format!("Back to {name}").into(), cx)
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionsEvent::Back))),
+                        )
+                    })
                     .child(
-                        link("create-connection", IconName::Plus, "Create a new connection…", cx)
+                        link("create-connection", IconName::Plus, "Create a new connection…".into(), cx)
                             .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx))),
                     )
                     .child(
-                        link("open-file", IconName::FolderOpen, "Open a database file…", cx)
+                        link("open-file", IconName::FolderOpen, "Open a database file…".into(), cx)
                             .on_click(cx.listener(|this, _, window, cx| this.browse_file(None, window, cx))),
                     )
                     .child(
-                        link("import-connections", IconName::Import, "Import connections…", cx)
+                        link("import-connections", IconName::Import, "Import connections…".into(), cx)
                             .on_click(cx.listener(|this, _, _, cx| this.import_connections(cx))),
                     )
                     .child(
-                        link("export-connections", IconName::Upload, "Export connections…", cx)
+                        link("export-connections", IconName::Upload, "Export connections…".into(), cx)
                             .on_click(cx.listener(|this, _, _, cx| this.export_connections(cx))),
                     ),
             )

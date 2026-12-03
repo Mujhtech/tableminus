@@ -97,6 +97,7 @@ fn menus() -> Vec<Menu> {
             name: "File".into(),
             items: vec![
                 MenuItem::action("New Window", NewWindow),
+                MenuItem::action("Open Another Connection…", OpenConnection),
                 MenuItem::action("New Query", NewQuery),
                 MenuItem::action("New Table…", NewTable),
                 MenuItem::action("Open…", QuickOpen),
@@ -168,6 +169,9 @@ fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Next Tab", NextTab),
                 MenuItem::action("Previous Tab", PrevTab),
+                MenuItem::separator(),
+                MenuItem::action("Next Connection", NextConnection),
+                MenuItem::action("Previous Connection", PrevConnection),
             ],
             disabled: false,
         },

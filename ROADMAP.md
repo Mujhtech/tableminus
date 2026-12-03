@@ -99,6 +99,7 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [x] Connect from a URL (`postgres://…`, `sqlserver://…?TrustServerCertificate=true`, …)
 - [x] Import / export connections as JSON, without passwords; a connection already in the list is skipped
 - [x] Each connection in its own window (⌘N)
+- [x] Several connections in one window, from any engine, as tabs under the toolbar (as TablePlus's window tabs): ⌘⇧O or the toolbar opens another, a click or ⌃⌘] / ⌃⌘[ switches, closing one with uncommitted changes asks first
 - [x] Switch database / schema / keyspace / dataset (⌘K): every driver lists them (checked on screen with Redis)
 - [x] Open anything (⌘P): tables, views, functions, procedures, sequences
 

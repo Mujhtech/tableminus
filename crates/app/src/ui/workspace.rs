@@ -41,6 +41,8 @@ use crate::state::AppState;
 
 pub enum WorkspaceEvent {
     Disconnect,
+    /// Open another connection beside this one.
+    OpenAnother,
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
@@ -133,6 +135,8 @@ pub struct Workspace {
     busy: bool,
     /// The toolbar's Commit is running every open table's changes.
     committing: bool,
+    /// The window's open connections, as tabs under the toolbar.
+    sessions: Option<Entity<super::sessions::SessionTabs>>,
     _watch_busy: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -178,6 +182,7 @@ impl Workspace {
             drag: Default::default(),
             busy: false,
             committing: false,
+            sessions: None,
             _watch_busy: Task::ready(()),
             _subscriptions: subscriptions,
         };
@@ -654,8 +659,22 @@ impl Workspace {
             .collect()
     }
 
+    /// The connection's name, as its tab and the window title show it.
+    pub fn name(&self) -> String {
+        self.config.name.clone()
+    }
+
+    pub fn config(&self) -> &ConnectionConfig {
+        &self.config
+    }
+
+    /// Show the window's open connections under the toolbar.
+    pub fn set_sessions(&mut self, sessions: Entity<super::sessions::SessionTabs>) {
+        self.sessions = Some(sessions);
+    }
+
     /// Rows with pending changes, across every open table.
-    fn pending_changes(&self, cx: &App) -> usize {
+    pub fn pending_changes(&self, cx: &App) -> usize {
         self.table_tabs().iter().map(|tab| tab.read(cx).data_changes(cx)).sum()
     }
 
@@ -927,6 +946,13 @@ impl Workspace {
                             .icon(IconName::Plug)
                             .tooltip("Back to connections")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::Disconnect))),
+                    )
+                    .child(
+                        Button::new("another")
+                            .ghost()
+                            .icon(IconName::PlugZap)
+                            .tooltip_with_action("Open another connection", &OpenConnection, None)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::OpenAnother))),
                     )
                     .child(
                         Button::new("new-query")
@@ -1900,6 +1926,7 @@ impl Render for Workspace {
                 }
             }))
             .child(self.render_toolbar(window, cx))
+            .children(self.sessions.clone())
             .child(
                 div().flex_1().overflow_hidden().child(
                     h_resizable("workspace-split")
