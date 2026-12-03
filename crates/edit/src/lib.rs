@@ -138,6 +138,11 @@ impl ChangeSet {
     /// Change a cell. Setting a loaded cell back to its original value drops
     /// the pending change.
     pub fn set(&mut self, row: usize, col: usize, cell: Cell, original: Option<&Value>) {
+        // Past the grid's edge there is nothing to change: an update there
+        // would point at a row the page never had.
+        if row >= self.row_count() || col >= self.columns {
+            return;
+        }
         if self.is_inserted(row) {
             if let Some(cells) = self.inserts.get_mut(row - self.loaded_rows) {
                 cells[col] = cell;
@@ -384,6 +389,20 @@ fn literal(dialect: Dialect, cell: &Cell) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_past_the_grid_change_nothing() {
+        let mut empty = ChangeSet::new(0, 2);
+        empty.set(0, 1, Cell::Value(Value::from("urgent")), None);
+        assert!(empty.is_empty());
+
+        let mut changes = ChangeSet::new(1, 2);
+        changes.set(1, 0, Cell::Value(Value::from("x")), None);
+        changes.set(0, 2, Cell::Value(Value::from("x")), None);
+        assert!(changes.is_empty());
+        changes.set(0, 1, Cell::Value(Value::from("x")), None);
+        assert_eq!(changes.len(), 1);
+    }
 
     fn fixture() -> (TableInfo, Vec<String>, Vec<Vec<Value>>) {
         (
