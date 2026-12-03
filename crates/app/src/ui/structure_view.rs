@@ -130,10 +130,13 @@ impl StructureView {
     }
 
     pub fn set_structure(&mut self, structure: TableStructure, cx: &mut Context<Self>) {
-        let ddl = structure
-            .ddl
-            .clone()
-            .unwrap_or_else(|| "-- This server doesn't describe the table as SQL.".into());
+        // SQLite keeps a table's SQL as it was typed, often on one line:
+        // that is laid out one column per line. Other layouts stay as given.
+        let ddl = match structure.ddl.clone() {
+            Some(ddl) if !ddl.trim().contains('\n') => tm_sql::format(&ddl),
+            Some(ddl) => ddl,
+            None => "-- This server doesn't describe the table as SQL.".into(),
+        };
         let triggers = if structure.triggers.is_empty() {
             "-- No triggers".to_string()
         } else {
