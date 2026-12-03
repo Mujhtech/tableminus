@@ -165,6 +165,8 @@ pub struct ConnectionsView {
     selected: Option<u64>,
     status: Option<(bool, SharedString)>,
     connecting: Option<u64>,
+    /// The connection under way only tests the form's settings.
+    testing: bool,
     /// Groups the user folded.
     folded: std::collections::HashSet<String>,
     /// The window has no title bar of its own: bare areas move it.
@@ -196,6 +198,7 @@ impl ConnectionsView {
             selected: None,
             status: None,
             connecting: None,
+            testing: false,
             folded: AppState::store(cx).ui_state().folded_groups.into_iter().collect(),
             drag: Default::default(),
             _subscriptions: subscriptions,
@@ -654,6 +657,7 @@ impl ConnectionsView {
     /// Connect in the background; on success, hand the connection to the app.
     fn connect(&mut self, config: ConnectionConfig, test_only: bool, cx: &mut Context<Self>) {
         self.connecting = Some(config.id);
+        self.testing = test_only;
         self.status = Some((true, format!("Connecting to {}…", config.name).into()));
         cx.notify();
         let task = cx.background_spawn({
@@ -1355,7 +1359,7 @@ impl ConnectionsView {
                                 cx.notify();
                             })),
                     )
-                    .child(Button::new("test").label("Test").on_click(cx.listener(
+                    .child(Button::new("test").label("Test").loading(self.connecting.is_some() && self.testing).on_click(cx.listener(
                         |this, _, _, cx| {
                             if let Some(config) = this.form_config(cx) {
                                 this.connect(config, true, cx);
@@ -1371,7 +1375,7 @@ impl ConnectionsView {
                         Button::new("connect")
                             .primary()
                             .label("Connect")
-                            .loading(self.connecting.is_some())
+                            .loading(self.connecting.is_some() && !self.testing)
                             .on_click(cx.listener(|this, _, _, cx| this.connect_form(cx))),
                     ),
             )
