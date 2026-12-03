@@ -1,0 +1,18 @@
+[package]
+name = "tm-driver-cassandra"
+description = "Cassandra / ScyllaDB driver for TableMinus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+scylla = { version = "1.10.0", features = ["rustls-023"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = { version = "1", features = ["std"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
+tm-core.workspace = true
+tm-sql.workspace = true
+futures = "0.3"
+async-trait = "0.1"
