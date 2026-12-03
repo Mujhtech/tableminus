@@ -1,0 +1,42 @@
+[package]
+name = "tm-connect"
+description = "Open a connection: SSH tunnel first when configured, then the right driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# One feature per driver, all on by default. Turning one off (for a faster
+# build without DuckDB's C++, say) makes connecting with it an error.
+[features]
+default = ["sqlite", "postgres", "mysql", "duckdb", "clickhouse", "cassandra", "redis", "mongo", "d1", "bigquery", "snowflake", "sqlserver", "oracle"]
+sqlite = ["dep:tm-driver-sqlite"]
+postgres = ["dep:tm-driver-postgres"]
+mysql = ["dep:tm-driver-mysql"]
+duckdb = ["dep:tm-driver-duckdb"]
+clickhouse = ["dep:tm-driver-clickhouse"]
+cassandra = ["dep:tm-driver-cassandra"]
+redis = ["dep:tm-driver-redis"]
+mongo = ["dep:tm-driver-mongo"]
+d1 = ["dep:tm-driver-d1"]
+bigquery = ["dep:tm-driver-bigquery"]
+snowflake = ["dep:tm-driver-snowflake"]
+sqlserver = ["dep:tm-driver-sqlserver"]
+oracle = ["dep:tm-driver-oracle"]
+
+[dependencies]
+anyhow.workspace = true
+tm-core.workspace = true
+tm-driver-bigquery = { workspace = true, optional = true }
+tm-driver-cassandra = { workspace = true, optional = true }
+tm-driver-clickhouse = { workspace = true, optional = true }
+tm-driver-d1 = { workspace = true, optional = true }
+tm-driver-duckdb = { workspace = true, optional = true }
+tm-driver-mongo = { workspace = true, optional = true }
+tm-driver-mysql = { workspace = true, optional = true }
+tm-driver-postgres = { workspace = true, optional = true }
+tm-driver-redis = { workspace = true, optional = true }
+tm-driver-snowflake = { workspace = true, optional = true }
+tm-driver-oracle = { workspace = true, optional = true }
+tm-driver-sqlite = { workspace = true, optional = true }
+tm-driver-sqlserver = { workspace = true, optional = true }
+tm-ssh.workspace = true
