@@ -508,10 +508,27 @@ impl ConnectionsView {
     fn import_from(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
         match tm_store::Store::read_exported(path) {
             Ok(imported) => {
-                let n = imported.len();
-                self.connections.extend(imported);
+                // A connection already here (all but its id and password
+                // alike) isn't added twice.
+                let same = |a: &ConnectionConfig, b: &ConnectionConfig| {
+                    ConnectionConfig { id: 0, password: String::new(), ..a.clone() }
+                        == ConnectionConfig { id: 0, password: String::new(), ..b.clone() }
+                };
+                let total = imported.len();
+                let new: Vec<ConnectionConfig> = imported
+                    .into_iter()
+                    .filter(|c| !self.connections.iter().any(|existing| same(existing, c)))
+                    .collect();
+                let n = new.len();
+                self.connections.extend(new);
                 self.persist(cx);
-                self.status = Some((true, format!("Imported {n} connection{}; add their passwords", if n == 1 { "" } else { "s" }).into()));
+                let plural = |n: usize| if n == 1 { "" } else { "s" };
+                let message = match (n, total - n) {
+                    (0, _) => "Every connection in the file is already here".to_string(),
+                    (n, 0) => format!("Imported {n} connection{}; add their passwords", plural(n)),
+                    (n, known) => format!("Imported {n} connection{}, {known} already here; add their passwords", plural(n)),
+                };
+                self.status = Some((true, message.into()));
             }
             Err(err) => self.status = Some((false, format!("{}", super::error_text(&err)).into())),
         }
