@@ -1,8 +1,11 @@
 //! A small blocking HTTP client for the drivers that talk to HTTP APIs
-//! (ClickHouse, Cloudflare D1, BigQuery, Snowflake), plus a mock server for
-//! their tests.
+//! (ClickHouse, Cloudflare D1, BigQuery, Snowflake) and for the AI
+//! assistant's providers, plus a mock server for their tests.
 
-use std::time::Duration;
+use std::{
+    io::{BufRead as _, BufReader},
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result};
 use serde_json::Value;
@@ -93,6 +96,36 @@ impl Http {
         read(request.send(body).with_context(|| format!("POST {}", host(url)))?)
     }
 
+    /// POST `body` and hand each line of a successful response to `line`
+    /// as it arrives, as server-sent events come; `line` returns false to
+    /// stop reading. A response that failed comes back whole, in `text`.
+    pub fn post_json_lines(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &Value,
+        line: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Response> {
+        let mut request = self.agent.post(url);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let mut response = request.send_json(body).with_context(|| format!("POST {}", host(url)))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return read(response);
+        }
+        let headers = header_list(&response);
+        let reader = BufReader::new(response.body_mut().as_reader());
+        for text in reader.lines() {
+            let text = text.with_context(|| format!("reading from {}", host(url)))?;
+            if !line(&text) {
+                break;
+            }
+        }
+        Ok(Response { status, headers, text: String::new() })
+    }
+
     pub fn post_form(&self, url: &str, form: &[(&str, &str)]) -> Result<Response> {
         let request = self.agent.post(url);
         read(
@@ -103,13 +136,17 @@ impl Http {
     }
 }
 
-fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Response> {
-    let status = response.status().as_u16();
-    let headers = response
+fn header_list(response: &ureq::http::Response<ureq::Body>) -> Vec<(String, String)> {
+    response
         .headers()
         .iter()
         .map(|(name, value)| (name.as_str().to_string(), value.to_str().unwrap_or_default().to_string()))
-        .collect();
+        .collect()
+}
+
+fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Response> {
+    let status = response.status().as_u16();
+    let headers = header_list(&response);
     let text = response
         .body_mut()
         .with_config()
@@ -156,5 +193,28 @@ mod tests {
         let requests = server.requests();
         assert_eq!((requests[0].method.as_str(), requests[0].url.as_str()), ("POST", "/x?a=1"));
         assert_eq!(encode("a b/é"), "a%20b%2F%C3%A9");
+    }
+
+    #[test]
+    fn streams_lines_and_stops_when_asked() {
+        let server = mock::Server::start(|request| match request.url.as_str() {
+            "/fail" => (401, r#"{"error": "no key"}"#.to_string()),
+            _ => (200, "data: 1\n\ndata: 2\ndata: 3\n".to_string()),
+        });
+        let http = Http::new();
+        let mut seen = Vec::new();
+        let response = http
+            .post_json_lines(&format!("{}/s", server.url()), &[], &serde_json::json!({}), &mut |line| {
+                seen.push(line.to_string());
+                line != "data: 2"
+            })
+            .unwrap();
+        assert!(response.ok());
+        assert_eq!(seen, ["data: 1", "", "data: 2"]);
+
+        let failed = http
+            .post_json_lines(&format!("{}/fail", server.url()), &[], &serde_json::json!({}), &mut |_| true)
+            .unwrap();
+        assert_eq!((failed.status, failed.text.as_str()), (401, r#"{"error": "no key"}"#));
     }
 }
