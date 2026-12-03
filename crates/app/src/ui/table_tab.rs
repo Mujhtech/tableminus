@@ -683,12 +683,19 @@ impl TableTab {
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let page_size = self.page_size;
         let first = self.page * page_size;
-        let range = if self.shown == 0 {
-            "No rows".to_string()
-        } else {
-            format!("Rows {}–{}", first + 1, first + self.shown)
+        // "Rows 1–300 of 5000"; "5 rows" when they all fit; never "of 0".
+        let all = first == 0 && self.total.is_some_and(|t| t as usize == self.shown);
+        let range = match self.shown {
+            0 => "No rows".to_string(),
+            1 if all => "1 row".to_string(),
+            n if all => format!("{n} rows"),
+            n => format!("Rows {}–{}", first + 1, first + n),
         };
-        let total = self.total.map(|t| format!(" of {t}")).unwrap_or_default();
+        let total = self
+            .total
+            .filter(|&t| t > 0 && !all)
+            .map(|t| format!(" of {t}"))
+            .unwrap_or_default();
         let page_count = self
             .total
             .map(|total| (total as usize).div_ceil(page_size).max(1));
