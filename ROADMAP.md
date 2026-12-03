@@ -67,9 +67,9 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [x] Query history (searchable, per connection)
 - [x] Saved queries (favourites)
 - [x] Format SQL (⌘I)
-- [~] Autocomplete: keywords, tables, columns, `alias.` columns (engine tested; not yet checked on screen)
+- [x] Autocomplete: keywords, tables, columns, `alias.` columns
 - [x] Cancel a running query (⌘.)
-- [~] EXPLAIN view (⌘⇧E; plan as rows, per engine; not yet checked on screen)
+- [x] EXPLAIN view (⌘⇧E; plan as rows, per engine)
 
 ### M3: Editing data
 - [x] Double-click a cell to edit; Tab / ⇧Tab / Enter / Esc
@@ -82,9 +82,9 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
   result (editable where the grid is), or the selected column, index or
   foreign key of a table's structure
 - [x] Copy rows as TSV, CSV, JSON or SQL `INSERT`
-- [~] Filter builder (⌘F): column, operator, value; several filters combined (SQL tested; UI not yet checked on screen)
+- [x] Filter builder (⌘F): column, operator, value; several filters combined
 - [x] Server-side sort (ORDER BY) instead of sorting one page
-- [~] Follow a foreign key to the referenced row (arrow in FK cells; not yet checked on screen)
+- [x] Follow a foreign key to the referenced row (arrow in FK cells)
 
 ### M4: Connections like TablePlus
 - [x] SSH tunnel (key, agent or password via system `ssh`; tested live against an OpenSSH server)
