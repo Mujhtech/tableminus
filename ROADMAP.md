@@ -94,7 +94,7 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [x] Safe mode: confirm writes on production connections (grid commits and SQL)
 - [x] Connection groups
 - [x] Connect from a URL (`postgres://…`, `sqlserver://…?TrustServerCertificate=true`, …)
-- [~] Import / export connections as JSON, without passwords (store tested; not yet checked on screen)
+- [x] Import / export connections as JSON, without passwords; a connection already in the list is skipped
 - [x] Each connection in its own window (⌘N)
 - [~] Switch database / schema / keyspace / dataset (⌘K): every driver lists them; not yet checked on screen
 - [~] Open anything (⌘P): tables, views, functions, procedures, sequences
