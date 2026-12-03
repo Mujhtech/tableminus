@@ -401,7 +401,12 @@ impl StructureView {
         let unique = Rc::new(Cell::new(false));
         let weak = cx.entity().downgrade();
         let dialect = self.db.dialect();
-        window.open_dialog(cx, move |dialog, _, _| {
+        // The name comes filled in: typing starts in the columns.
+        let focus = Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if focus.replace(false) {
+                columns.update(cx, |input, cx| input.focus(window, cx));
+            }
             let (name, columns, unique, weak, table) =
                 (name.clone(), columns.clone(), unique.clone(), weak.clone(), table.clone());
             let checked = unique.get();
