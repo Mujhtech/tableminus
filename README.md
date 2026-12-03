@@ -57,7 +57,8 @@ Steps are separated by `;` and run a moment apart:
   `type:TEXT` (types into what has focus), `key:KEYS` (`key:enter`,
   `key:cmd-enter`, `key:down down`), `click:X,Y` (clicks at a point of the
   window, in points from its top left; `dblclick:X,Y` double-clicks;
-  `click-other:X,Y` clicks in the first other window, such as Preferences),
+  `click-other:X,Y` clicks in the first other window, such as Preferences;
+  `hover:X,Y` only moves the window's pointer there, to show a tooltip),
   and `shot:NAME`, which writes the
   window as `NAME.png` into `TM_SHOTS` (default: the current directory);
   `shot-other:NAME` writes the other windows as `NAME-1.png`…;

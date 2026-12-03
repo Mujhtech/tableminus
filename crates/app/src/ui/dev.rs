@@ -12,7 +12,8 @@
 //!   (`key:enter`, `key:cmd-enter`, `key:down down`), and `click:X,Y`
 //!   clicks at a point of the window, in points from its top left
 //!   (`dblclick:X,Y` double-clicks; `click-other:X,Y` clicks in the first
-//!   other window, such as Preferences).
+//!   other window, such as Preferences; `hover:X,Y` only moves there, for
+//!   a tooltip).
 //!   Shots need the `shots` feature; they render the frame off screen, so the
 //!   window need not be visible.
 //! - connections screen: `picker`, `form`, `fold:GROUP`, `connect:NAME`,
@@ -105,12 +106,29 @@ pub fn double_click(at: &str, window: &mut Window, cx: &mut App) {
     click_times(at, 2, window, cx);
 }
 
-fn click_times(at: &str, times: usize, window: &mut Window, cx: &mut App) {
-    let point_at = at
+/// `X,Y` in points, from the window's top left.
+fn position(at: &str) -> Option<Point<Pixels>> {
+    let position = at
         .split_once(',')
         .and_then(|(x, y)| Some(point(px(x.trim().parse().ok()?), px(y.trim().parse().ok()?))));
-    let Some(position) = point_at else {
-        eprintln!("click {at}: want X,Y");
+    if position.is_none() {
+        eprintln!("{at}: want X,Y");
+    }
+    position
+}
+
+/// Move the window's idea of the pointer to `X,Y`, as for a tooltip. The
+/// real pointer stays put.
+pub fn hover(at: &str, window: &mut Window, cx: &mut App) {
+    let Some(position) = position(at) else {
+        return;
+    };
+    let event = MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() };
+    window.dispatch_event(PlatformInput::MouseMove(event), cx);
+}
+
+fn click_times(at: &str, times: usize, window: &mut Window, cx: &mut App) {
+    let Some(position) = position(at) else {
         return;
     };
     let modifiers = Modifiers::default();
