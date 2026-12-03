@@ -62,6 +62,15 @@ impl Spin {
     }
 }
 
+/// The default schema's name, for tables that come without one.
+pub fn default_schema(dialect: tm_core::Dialect) -> &'static str {
+    match dialect {
+        tm_core::Dialect::Postgres => "public",
+        tm_core::Dialect::SqlServer => "dbo",
+        _ => "main",
+    }
+}
+
 /// "s" after a count other than one.
 pub fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }

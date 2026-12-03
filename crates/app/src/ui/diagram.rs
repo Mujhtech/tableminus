@@ -9,11 +9,11 @@
 
 use std::{
     cell::Cell,
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -63,12 +63,19 @@ pub struct DiagramTab {
     db: Arc<dyn Database>,
     /// Where positions are kept ([`UiState::place`]).
     place: String,
+    /// Every table, of every schema.
     tables: Vec<TableInfo>,
-    /// Schemas among the tables; a menu picks one when there are several.
-    schemas: Vec<String>,
+    /// The schemas that hold tables, the default first; a menu picks one
+    /// when there are several. `None` is the default schema where tables
+    /// come without its name.
+    schemas: Vec<Option<String>>,
+    /// The one shown: only its tables are read and drawn.
     schema: Option<String>,
-    loaded: Option<Arc<Loaded>>,
-    /// Tables beyond [`MAX_TABLES`].
+    /// The name of the default schema, for tables that come without one.
+    default_schema: &'static str,
+    /// Each schema's tables with their columns and keys, once read.
+    loaded: HashMap<Option<String>, Arc<Loaded>>,
+    /// Tables of the schema beyond [`MAX_TABLES`].
     left_out: usize,
     diagram: Diagram,
     positions: Vec<(f32, f32)>,
@@ -76,6 +83,8 @@ pub struct DiagramTab {
     order: Vec<usize>,
     /// Read so far, of how many.
     loading: Option<(Arc<AtomicUsize>, usize)>,
+    /// Set to stop a read that is no longer wanted.
+    stop: Arc<AtomicBool>,
     error: Option<SharedString>,
     zoom: f32,
     /// Where the diagram's origin is, from the view's top left.
@@ -94,19 +103,30 @@ pub struct DiagramTab {
 }
 
 impl DiagramTab {
-    pub fn new(db: Arc<dyn Database>, place: String, tables: Vec<TableInfo>, cx: &mut Context<Self>) -> Self {
+    /// The diagram of `schema` (or the default one, when it holds no
+    /// tables).
+    pub fn new(
+        db: Arc<dyn Database>,
+        place: String,
+        tables: Vec<TableInfo>,
+        schema: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let default_schema = super::default_schema(db.dialect());
         let mut this = Self {
             db,
             place,
             tables: vec![],
             schemas: vec![],
-            schema: None,
-            loaded: None,
+            schema,
+            default_schema,
+            loaded: HashMap::new(),
             left_out: 0,
             diagram: Diagram::default(),
             positions: vec![],
             order: vec![],
             loading: None,
+            stop: Arc::new(AtomicBool::new(false)),
             error: None,
             zoom: 1.,
             pan: point(px(40.), px(40.)),
@@ -124,25 +144,64 @@ impl DiagramTab {
         this
     }
 
-    /// Read the tables' columns and keys again (⌘R), with the sidebar's
-    /// current list.
+    /// Read the shown schema's columns and keys again (⌘R), with the
+    /// sidebar's current list; other schemas are read again when shown.
     pub fn set_tables(&mut self, tables: Vec<TableInfo>, cx: &mut Context<Self>) {
         let tables: Vec<TableInfo> = tables.into_iter().filter(|t| t.kind == TableKind::Table).collect();
-        let mut schemas: Vec<String> = tables.iter().filter_map(|t| t.schema.clone()).collect();
-        schemas.sort();
-        schemas.dedup();
-        if self.schema.as_ref().is_some_and(|s| !schemas.contains(s)) {
-            self.schema = None;
+        let mut schemas: Vec<Option<String>> = Vec::new();
+        for table in &tables {
+            if !schemas.contains(&table.schema) {
+                schemas.push(table.schema.clone());
+            }
+        }
+        // The default schema first, then by name.
+        let default = self.default_schema;
+        schemas.sort_by_key(|s| (s.as_deref().is_some_and(|s| s != default), s.clone()));
+        if !schemas.contains(&self.schema) {
+            self.schema = schemas.first().cloned().flatten();
         }
         self.schemas = schemas;
         self.tables = tables;
+        self.loaded.clear();
         self.load(cx);
     }
 
+    /// The schema's name, as the menu shows it.
+    fn schema_label(&self, schema: &Option<String>) -> String {
+        schema.clone().unwrap_or_else(|| self.default_schema.to_string())
+    }
+
+    /// Show `schema`, reading its tables the first time.
+    fn show_schema(&mut self, schema: Option<String>, cx: &mut Context<Self>) {
+        if schema == self.schema && (self.loading.is_some() || self.loaded.contains_key(&schema)) {
+            return;
+        }
+        self.schema = schema;
+        self.drag = None;
+        if self.loaded.contains_key(&self.schema) {
+            self.stop_loading();
+            self.rebuild(cx);
+        } else {
+            self.load(cx);
+        }
+    }
+
+    fn stop_loading(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.loading = None;
+        self._load = Task::ready(());
+        self._progress = Task::ready(());
+    }
+
+    /// Read the shown schema's tables, one by one in the background.
     fn load(&mut self, cx: &mut Context<Self>) {
-        let tables: Vec<TableInfo> = self.tables.iter().take(MAX_TABLES).cloned().collect();
-        self.left_out = self.tables.len().saturating_sub(MAX_TABLES);
+        self.stop_loading();
+        let all: Vec<&TableInfo> = self.tables.iter().filter(|t| t.schema == self.schema).collect();
+        self.left_out = all.len().saturating_sub(MAX_TABLES);
+        let tables: Vec<TableInfo> = all.into_iter().take(MAX_TABLES).cloned().collect();
         let done = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop = stop.clone();
         self.loading = Some((done.clone(), tables.len()));
         self.error = None;
         let db = self.db.clone();
@@ -150,6 +209,9 @@ impl DiagramTab {
             let mut loaded = Vec::with_capacity(tables.len());
             let mut failed = None;
             for table in tables {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 match db.columns(&table) {
                     Ok(columns) => {
                         let keys = db.foreign_keys(&table).unwrap_or_default();
@@ -161,14 +223,18 @@ impl DiagramTab {
             }
             (loaded, failed)
         });
+        let schema = self.schema.clone();
         self._load = cx.spawn(async move |this, cx| {
             let (loaded, failed) = task.await;
             this.update(cx, |this, cx| {
+                if this.schema != schema {
+                    return;
+                }
                 this.loading = None;
                 if loaded.is_empty() {
                     this.error = failed.map(Into::into);
                 }
-                this.loaded = Some(Arc::new(loaded));
+                this.loaded.insert(schema, Arc::new(loaded));
                 this.rebuild(cx);
             })
             .ok();
@@ -189,18 +255,13 @@ impl DiagramTab {
         cx.notify();
     }
 
-    /// The diagram of the loaded tables in the schema shown, with the
-    /// cards where they were left.
+    /// The diagram of the shown schema, with the cards where they were
+    /// left.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        let Some(loaded) = self.loaded.clone() else {
+        let Some(loaded) = self.loaded.get(&self.schema).cloned() else {
             return;
         };
-        let shown: Loaded = loaded
-            .iter()
-            .filter(|(t, _, _)| self.schema.is_none() || t.schema == self.schema)
-            .cloned()
-            .collect();
-        self.diagram = Diagram::new(shown);
+        self.diagram = Diagram::new(loaded.as_ref().clone());
         self.positions = self.diagram.arrange();
         let saved = AppState::store(cx).ui_state().diagram_positions.remove(&self.place).unwrap_or_default();
         for (table, position) in self.diagram.tables.iter().zip(self.positions.iter_mut()) {
@@ -220,6 +281,11 @@ impl DiagramTab {
 
     /// Select `table` and bring it to the middle of the view.
     pub fn show_table(&mut self, table: &TableInfo, cx: &mut Context<Self>) {
+        if table.schema != self.schema && self.schemas.contains(&table.schema) {
+            self.reveal = Some(table.clone());
+            self.show_schema(table.schema.clone(), cx);
+            return;
+        }
         if self.loading.is_some() {
             self.reveal = Some(table.clone());
             return;
@@ -257,7 +323,13 @@ impl DiagramTab {
     fn arrange(&mut self, cx: &mut Context<Self>) {
         let store = AppState::store(cx);
         let mut state = store.ui_state();
-        if state.diagram_positions.remove(&self.place).is_some() {
+        if let Some(saved) = state.diagram_positions.get_mut(&self.place) {
+            for table in &self.diagram.tables {
+                saved.remove(&table.key());
+            }
+            if saved.is_empty() {
+                state.diagram_positions.remove(&self.place);
+            }
             store.save_ui_state(&state).ok();
         }
         self.positions = self.diagram.arrange();
@@ -496,7 +568,8 @@ impl DiagramTab {
         let tables = self.diagram.tables.len();
         let view = cx.entity().downgrade();
         let schema = self.schema.clone();
-        let schemas = self.schemas.clone();
+        let schemas: Vec<(String, Option<String>)> =
+            self.schemas.iter().map(|s| (self.schema_label(s), s.clone())).collect();
         h_flex()
             .h(px(super::chrome::STRIP_HEIGHT))
             .flex_shrink_0()
@@ -510,23 +583,18 @@ impl DiagramTab {
                     Button::new("diagram-schema")
                         .ghost()
                         .small()
-                        .label(schema.clone().unwrap_or_else(|| "All schemas".into()))
+                        .icon(IconName::FolderOpen)
+                        .label(self.schema_label(&self.schema))
                         .dropdown_caret(true)
                         .dropdown_menu(move |menu, _, _| {
-                            let item = |label: String, choice: Option<String>| {
-                                let view = view.clone();
+                            schemas.iter().fold(menu, |menu, (label, choice)| {
+                                let (view, choice) = (view.clone(), choice.clone());
                                 let checked = choice == schema;
-                                PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
+                                menu.item(PopupMenuItem::new(label.clone()).checked(checked).on_click(move |_, _, cx| {
                                     let choice = choice.clone();
-                                    view.update(cx, |this, cx| {
-                                        this.schema = choice;
-                                        this.rebuild(cx);
-                                    })
-                                    .ok();
-                                })
-                            };
-                            let menu = menu.item(item("All schemas".into(), None)).separator();
-                            schemas.iter().fold(menu, |menu, s| menu.item(item(s.clone(), Some(s.clone()))))
+                                    view.update(cx, |this, cx| this.show_schema(choice, cx)).ok();
+                                }))
+                            })
                         }),
                 )
             })
@@ -544,6 +612,10 @@ impl DiagramTab {
                             super::plural(tables),
                             super::plural(links)
                         );
+                        let outside = self.diagram.outside;
+                        if outside > 0 && self.schemas.len() > 1 {
+                            text.push_str(&format!(" · {outside} to other schemas"));
+                        }
                         if self.left_out > 0 {
                             text.push_str(&format!(" · the first {MAX_TABLES} tables"));
                         }
@@ -625,7 +697,6 @@ impl DiagramTab {
         let active = focus == Some(ix);
         let dim = related.is_some_and(|r| !r.contains(&ix));
         let s = |v: f32| px(v * z);
-        let schema = (self.schemas.len() > 1 && self.schema.is_none()).then(|| table.info.schema.clone()).flatten();
         v_flex()
             .absolute()
             .left(self.pan.x + s(x))
@@ -651,12 +722,15 @@ impl DiagramTab {
                     .text_size(s(13.))
                     .font_semibold()
                     .child(Icon::new(IconName::Table).size(s(13.)).text_color(theme.primary))
-                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(
-                        match schema {
-                            Some(schema) => format!("{schema}.{}", table.info.name),
-                            None => table.info.name.clone(),
-                        },
-                    )),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(table.info.name.clone()),
+                    ),
             )
             .children(table.columns.iter().enumerate().map(|(c, column)| {
                 let linked = ends.contains(&(ix, c));

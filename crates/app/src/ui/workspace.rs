@@ -21,7 +21,7 @@ use gpui_kit::{
     *,
 };
 use super::toast::{Toast, ToastExt as _};
-use tm_core::{Console, ConnectionConfig, Database, Dialect, Logged, ObjectInfo, ObjectKind, TableInfo, TableKind, Tag};
+use tm_core::{Console, ConnectionConfig, Database, Logged, ObjectInfo, ObjectKind, TableInfo, TableKind, Tag};
 use tm_sql::SchemaTable;
 use tm_store::{Favorite, HistoryEntry, UiState};
 
@@ -670,6 +670,8 @@ impl Workspace {
     }
 
     /// The ER diagram's tab, opened once; with `table`, that table shown.
+    /// It shows one schema at a time: the table's, else that of the table
+    /// open, else the default.
     fn open_diagram(&mut self, table: Option<TableInfo>, window: &mut Window, cx: &mut Context<Self>) {
         if !self.config.driver.has_foreign_keys() {
             let name = self.config.driver.label();
@@ -682,7 +684,12 @@ impl Workspace {
             None => {
                 let place = super::diagram::place(&self.config);
                 let (db, tables) = (self.db.clone(), self.tables.clone());
-                let tab = cx.new(|cx| DiagramTab::new(db, place, tables, cx));
+                let schema = match (&table, self.tabs.get(self.active)) {
+                    (Some(table), _) => table.schema.clone(),
+                    (None, Some(TabItem::Table(tab))) => tab.read(cx).table.schema.clone(),
+                    _ => None,
+                };
+                let tab = cx.new(|cx| DiagramTab::new(db, place, tables, schema, cx));
                 self._subscriptions.push(cx.subscribe_in(
                     &tab,
                     window,
@@ -1432,11 +1439,7 @@ impl Workspace {
         let objects: Vec<(usize, &ObjectInfo)> =
             self.objects.iter().enumerate().filter(|(_, o)| matches(o.display_name())).collect();
         // Tables in the default schema may come without its name.
-        let unnamed = match self.db.dialect() {
-            Dialect::Postgres => "public",
-            Dialect::SqlServer => "dbo",
-            _ => "main",
-        };
+        let unnamed = super::default_schema(self.db.dialect());
         let name_of = |schema: &Option<String>| schema.clone().unwrap_or_else(|| unnamed.to_string());
         // Every schema the database has, empty ones too, as TablePlus lists
         // them (a search shows only those with a match); then any only seen
@@ -2034,7 +2037,9 @@ impl Workspace {
             "assistant" => self.toggle_assistant(window, cx),
             // `diagram`, or `diagram:TABLE` to show one table in it.
             "diagram" => {
-                let table = (!arg.is_empty()).then(|| self.tables.iter().find(|t| t.name == arg).cloned()).flatten();
+                let table = (!arg.is_empty())
+                    .then(|| self.tables.iter().find(|t| t.name == arg || t.display_name() == arg).cloned())
+                    .flatten();
                 self.open_diagram(table, window, cx);
             }
             // `ask:TEXT`: a message to the assistant, as typed.
