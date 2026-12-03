@@ -1,12 +1,16 @@
 //! The right panel, as in TablePlus: the details of whatever is selected in
 //! the active tab. A row of table data or of query results, or a column,
 //! index or foreign key of a table's structure, shows as one field per
-//! column. Fields can be edited where the grid they come from can.
+//! column. Fields can be edited where the grid they come from can, by
+//! typing or from their menu of values (NULL, DEFAULT, NOW()…).
 
 use gpui_kit::{
+    assets::IconName,
     component::{
-        ActiveTheme as _, Sizable as _, StyledExt as _,
+        ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
+        button::{Button, ButtonVariants as _},
         input::{InputEvent, Textarea, TextareaState},
+        menu::DropdownMenu as _,
         table::TableState,
         v_flex, h_flex,
     },
@@ -15,7 +19,60 @@ use gpui_kit::{
 };
 use tm_core::Value;
 
-use super::grid::ResultGrid;
+use super::grid::{Choice, MenuIn, ResultGrid};
+
+/// What a field shows for a value: its text, or a placeholder naming NULL
+/// or DEFAULT.
+fn field_text(value: &Option<Value>) -> (String, &'static str) {
+    match value {
+        None => (String::new(), "DEFAULT"),
+        Some(Value::Null) => (String::new(), "NULL"),
+        Some(value) => (value.to_string(), ""),
+    }
+}
+
+/// The chevron at a field's right edge that opens its menu of values.
+fn field_menu(
+    grid: &Entity<TableState<ResultGrid>>,
+    input: &Entity<TextareaState>,
+    row: usize,
+    col: usize,
+    cx: &App,
+) -> Option<AnyElement> {
+    let delegate = grid.read(cx).delegate();
+    let mut choices = delegate.choices(row, col, MenuIn::Panel);
+    // The field is already where a value is typed.
+    choices.retain(|c| *c != Choice::Manual);
+    while choices.last() == Some(&Choice::Separator) {
+        choices.pop();
+    }
+    if choices.is_empty() {
+        return None;
+    }
+    let (grid, input) = (grid.clone(), input.clone());
+    let menu = super::grid::choices_menu(choices, delegate.current(row, col), move |choice, window, cx| {
+        grid.update(cx, |state, cx| {
+            state.delegate_mut().choose(row, col, choice);
+            state.refresh(cx);
+            cx.notify();
+        });
+        let (text, placeholder) = field_text(&grid.read(cx).delegate().current(row, col));
+        input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
+            input.set_value(text, window, cx);
+        });
+    });
+    Some(
+        Button::new(("field-menu", col))
+            .ghost()
+            .xsmall()
+            .compact()
+            .tab_stop(false)
+            .icon(Icon::new(IconName::ChevronDown).text_color(cx.theme().muted_foreground))
+            .dropdown_menu_with_anchor(Anchor::TopRight, menu)
+            .into_any_element(),
+    )
+}
 
 /// What the panel shows: the selected row of `grid`.
 pub struct Subject<'a> {
@@ -90,7 +147,15 @@ impl Inspector {
                         ),
                 )
                 .map(|d| match inputs.get(col) {
-                    Some(input) => d.child(Textarea::new(input).small()),
+                    Some(input) => {
+                        let menu = field_menu(subject.grid, input, row, col, cx);
+                        d.child(
+                            div()
+                                .relative()
+                                .child(Textarea::new(input).small().when(menu.is_some(), |t| t.pr(px(26.))))
+                                .children(menu.map(|menu| div().absolute().top(px(3.)).right(px(3.)).child(menu))),
+                        )
+                    }
                     None => d.child(
                         div()
                             .px_2()
@@ -138,11 +203,7 @@ impl Inspector {
         if delegate.is_editable() {
             let values: Vec<Option<Value>> = (0..delegate.columns.len()).map(|col| delegate.current(row, col)).collect();
             for (col, value) in values.into_iter().enumerate() {
-                let (text, placeholder) = match &value {
-                    None => (String::new(), "DEFAULT"),
-                    Some(Value::Null) => (String::new(), "NULL"),
-                    Some(value) => (value.to_string(), ""),
-                };
+                let (text, placeholder) = field_text(&value);
                 let blob = matches!(value, Some(Value::Blob(_)));
                 let input = cx.new(|cx| {
                     let mut input = TextareaState::new(window, cx)
