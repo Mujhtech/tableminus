@@ -1543,6 +1543,13 @@ impl Workspace {
                     tab.update(cx, |tab, cx| tab.set_text(row, col, text.to_string(), cx));
                 }
             }
+            // `import:PATH`: the CSV import dialog for a file, without the
+            // file prompt.
+            "import" => {
+                if let Some(TabItem::Table(tab)) = self.tabs.get(self.active) {
+                    tab.update(cx, |tab, cx| tab.import_file(arg.into(), window, cx));
+                }
+            }
             // `drop:TABLE` and `truncate:TABLE`, from the sidebar's menu.
             "drop" | "truncate" => {
                 if let Some(table) = self.tables.iter().find(|t| t.name == arg).cloned() {

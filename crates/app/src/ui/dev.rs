@@ -16,7 +16,8 @@
 //! - an open connection: `open:TABLE`, `structure[:SECTION]`, `query:SQL`,
 //!   `sort:COLUMN_INDEX`, `select:ROW`, `edit:ROW,COLUMN,TEXT`, `panel`,
 //!   `console`, `find` (⌘P), `fold:schema:NAME`, `follow:ROW,COLUMN` (a
-//!   foreign key's arrow), `drop:TABLE`, `truncate:TABLE`, `backup`,
+//!   foreign key's arrow), `drop:TABLE`, `truncate:TABLE`, `import:CSV_PATH`
+//!   (the open table's import dialog), `backup`,
 //!   `newtable` (see [`super::workspace`]).
 //!
 //! A step that holds a `;` writes it `\;`.

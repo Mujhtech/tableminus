@@ -50,6 +50,25 @@ pub fn open(
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
+            cx.update(|window, cx| open_file(db, table, columns, path, confirm, on_done, window, cx)).ok();
+        })
+        .detach();
+}
+
+/// The import dialog for the CSV file at `path`.
+#[allow(clippy::too_many_arguments)]
+pub fn open_file(
+    db: Arc<dyn Database>,
+    table: TableInfo,
+    columns: Vec<ColumnInfo>,
+    path: PathBuf,
+    confirm: bool,
+    on_done: Done,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window
+        .spawn(cx, async move |cx| {
             let read = cx
                 .background_spawn({
                     let path = path.clone();

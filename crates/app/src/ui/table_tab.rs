@@ -925,6 +925,17 @@ impl TableTab {
             })
     }
 
+    /// The import dialog for a file, skipping the file prompt (debug scripts).
+    pub(super) fn import_file(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        let on_done: import::Done = Rc::new(move |_, cx| {
+            weak.update(cx, |tab, cx| tab.load(false, cx)).ok();
+        });
+        let confirm = self.tag.is_guarded() || AppState::settings(cx).always_confirm;
+        let (db, table) = (self.db.clone(), self.table.clone());
+        import::open_file(db, table, self.columns.clone(), path, confirm, on_done, window, cx);
+    }
+
     fn import_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.entity().downgrade();
         let on_done: import::Done = Rc::new(move |_, cx| {
