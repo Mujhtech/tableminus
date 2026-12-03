@@ -27,7 +27,7 @@ pub struct Toast {
 
 impl Toast {
     fn new(kind: Kind, message: impl Into<SharedString>) -> Self {
-        Self { kind, message: message.into() }
+        Self { kind, message: sentence(message.into()) }
     }
 
     pub fn info(message: impl Into<SharedString>) -> Self {
@@ -166,4 +166,35 @@ pub fn layer(window: &Window, cx: &App) -> Option<AnyElement> {
             }))
             .into_any_element(),
     )
+}
+
+/// Errors arrive in lower case ("an index needs at least one column"); a
+/// toast reads as a sentence. A first word that is a name, such as
+/// `pg_dump` or `sqlite3`, keeps its case.
+fn sentence(message: SharedString) -> SharedString {
+    let first = message.split_whitespace().next().unwrap_or("");
+    let plain = !first.is_empty() && first.chars().all(|c| c.is_ascii_lowercase());
+    if !plain {
+        return message;
+    }
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()).into(),
+        None => message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Only what's tested: the module's glob brings GPUI's own `test` macro.
+    use super::sentence;
+
+    #[test]
+    fn messages_read_as_sentences() {
+        assert_eq!(sentence("an index needs a column".into()), "An index needs a column");
+        assert_eq!(sentence("Saved".into()), "Saved");
+        assert_eq!(sentence("pg_dump was not found".into()), "pg_dump was not found");
+        assert_eq!(sentence("sqlite3 failed".into()), "sqlite3 failed");
+        assert_eq!(sentence("".into()), "");
+    }
 }
