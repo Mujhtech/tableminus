@@ -135,7 +135,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         let subscriptions = vec![cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())];
         let console = Console::default();
         let db: Arc<dyn Database> = Arc::new(Logged::new(db, console.clone()));
@@ -1297,7 +1297,14 @@ impl Workspace {
                     .px_2()
                     .pb_1()
                     .gap_1()
-                    .child(div().flex_1().child(Input::new(&self.search).small().cleanable(true)))
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.search)
+                                .small()
+                                .cleanable(true)
+                                .prefix(Icon::new(IconName::Search).small().text_color(cx.theme().muted_foreground)),
+                        ),
+                    )
                     .child(
                         Button::new("new-table")
                             .ghost()
