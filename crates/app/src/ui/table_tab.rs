@@ -603,7 +603,7 @@ impl TableTab {
 
     fn insert_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode == Mode::Structure {
-            self.structure.update(cx, |view, cx| view.add_column(window, cx));
+            self.structure.update(cx, |view, cx| view.insert(window, cx));
             return;
         }
         if !self.editable() {
@@ -665,9 +665,9 @@ impl TableTab {
         });
     }
 
-    fn delete_rows(&mut self, cx: &mut Context<Self>) {
+    fn delete_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode == Mode::Structure {
-            self.structure.update(cx, |view, cx| view.drop_column(cx));
+            self.structure.update(cx, |view, cx| view.delete(window, cx));
             return;
         }
         let Some(row) = self.target_row(cx) else {
@@ -776,7 +776,7 @@ impl TableTab {
                         .small()
                         .icon(IconName::Minus)
                         .tooltip_with_action("Delete row", &DeleteRows, Some("TableTab"))
-                        .on_click(cx.listener(|this, _, _, cx| this.delete_rows(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.delete_rows(window, cx))),
                 )
             })
             .child(
@@ -1017,7 +1017,7 @@ impl Render for TableTab {
             .on_action(cx.listener(|this, _: &PreviewChanges, window, cx| this.preview(window, cx)))
             .on_action(cx.listener(|this, _: &InsertRow, window, cx| this.insert_row(window, cx)))
             .on_action(cx.listener(|this, _: &DuplicateRow, _, cx| this.duplicate_row(cx)))
-            .on_action(cx.listener(|this, _: &DeleteRows, _, cx| this.delete_rows(cx)))
+            .on_action(cx.listener(|this, _: &DeleteRows, window, cx| this.delete_rows(window, cx)))
             .on_action(cx.listener(|this, _: &SetNull, _, cx| {
                 this.set_target(Cell::Value(Value::Null), cx)
             }))

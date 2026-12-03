@@ -260,8 +260,9 @@ impl StructureView {
         rows
     }
 
-    /// ⌘S, Discard, ⌘I and ⌘⌫ in the Columns section, as on table data.
-    /// Elsewhere they do nothing: indexes and keys change through dialogs.
+    /// ⌘S, Discard, ⌘I and ⌘⌫ in the Columns section, as on table data;
+    /// in Indexes, ⌘I and ⌘⌫ add and drop an index. Elsewhere they do
+    /// nothing.
     pub fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.section == Section::Columns && !self.applying {
             self.review_columns(window, cx);
@@ -274,15 +275,25 @@ impl StructureView {
         }
     }
 
-    pub fn add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.section == Section::Columns {
-            self.columns.update(cx, |editor, cx| editor.add_column(window, cx));
+    pub fn insert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editable() {
+            return;
+        }
+        match self.section {
+            Section::Columns => self.columns.update(cx, |editor, cx| editor.add_column(window, cx)),
+            Section::Indexes => self.new_index(window, cx),
+            _ => {}
         }
     }
 
-    pub fn drop_column(&mut self, cx: &mut Context<Self>) {
-        if self.section == Section::Columns {
-            self.columns.update(cx, |editor, cx| editor.delete_selected(cx));
+    pub fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editable() {
+            return;
+        }
+        match self.section {
+            Section::Columns => self.columns.update(cx, |editor, cx| editor.delete_selected(cx)),
+            Section::Indexes => self.drop_index(window, cx),
+            _ => {}
         }
     }
 
@@ -498,7 +509,7 @@ impl StructureView {
                                 .icon(IconName::Plus)
                                 .label("Column")
                                 .tooltip_with_action("Add a column", &InsertRow, Some("TableTab"))
-                                .on_click(cx.listener(|this, _, window, cx| this.add_column(window, cx))),
+                                .on_click(cx.listener(|this, _, window, cx| this.insert(window, cx))),
                         )
                         .child(
                             Button::new("drop-column")
@@ -506,7 +517,7 @@ impl StructureView {
                                 .xsmall()
                                 .icon(IconName::Minus)
                                 .tooltip_with_action("Drop the selected column", &DeleteRows, Some("TableTab"))
-                                .on_click(cx.listener(|this, _, _, cx| this.drop_column(cx))),
+                                .on_click(cx.listener(|this, _, window, cx| this.delete(window, cx))),
                         )
                         .child(
                             div()
@@ -546,6 +557,7 @@ impl StructureView {
                             .xsmall()
                             .icon(IconName::Plus)
                             .label("Index")
+                            .tooltip_with_action("Add an index", &InsertRow, Some("TableTab"))
                             .on_click(cx.listener(|this, _, window, cx| this.new_index(window, cx))),
                     )
                     .child(
@@ -553,7 +565,7 @@ impl StructureView {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Minus)
-                            .tooltip("Drop the selected index")
+                            .tooltip_with_action("Drop the selected index", &DeleteRows, Some("TableTab"))
                             .disabled(self.structure.indexes.is_empty())
                             .on_click(cx.listener(|this, _, window, cx| this.drop_index(window, cx))),
                     )
