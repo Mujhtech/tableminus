@@ -1,6 +1,6 @@
 [package]
 name = "tm-store"
-description = "Saved connections, query history and favourites, passwords in the system keychain"
+description = "Saved connections, query history and favourites, settings; passwords and API keys in the system keychain"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,6 +11,7 @@ dirs.workspace = true
 keyring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tm-ai.workspace = true
 tm-core.workspace = true
 
 [dev-dependencies]

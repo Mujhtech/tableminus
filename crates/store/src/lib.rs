@@ -14,6 +14,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
+use tm_ai::{AiSettings, Provider};
 use tm_core::ConnectionConfig;
 
 pub use secrets::{Keychain, MemorySecrets, Secrets};
@@ -71,6 +72,8 @@ pub struct Settings {
     pub font_size: u8,
     /// Save queries that are run to the History list.
     pub record_history: bool,
+    /// The assistant's provider and model; its key is in the keychain.
+    pub ai: AiSettings,
 }
 
 impl Default for Settings {
@@ -82,6 +85,7 @@ impl Default for Settings {
             always_confirm: false,
             font_size: 13,
             record_history: true,
+            ai: AiSettings::default(),
         }
     }
 }
@@ -182,6 +186,22 @@ impl Store {
 
     pub fn save_settings(&self, settings: &Settings) -> Result<()> {
         self.write_json(SETTINGS, &settings.clone().clamped())
+    }
+
+    /// The API key kept for `provider`, if any.
+    pub fn ai_key(&self, provider: Provider) -> Option<String> {
+        self.secrets.get(&provider.key_account()).filter(|key| !key.trim().is_empty())
+    }
+
+    /// Keep `key` for `provider` in the keychain; an empty one is removed.
+    pub fn set_ai_key(&self, provider: Provider, key: &str) -> Result<()> {
+        let key = key.trim();
+        if key.is_empty() {
+            self.secrets.delete(&provider.key_account());
+            Ok(())
+        } else {
+            self.secrets.set(&provider.key_account(), key)
+        }
     }
 
     pub fn ui_state(&self) -> UiState {
@@ -415,6 +435,25 @@ mod tests {
         // A file from an older version, missing fields.
         std::fs::write(dir.path().join(SETTINGS), r#"{"page_size": 50}"#).unwrap();
         assert_eq!(store.settings(), Settings { page_size: 50, ..Settings::default() });
+    }
+
+    #[test]
+    fn ai_keys_live_in_secrets_and_settings_keep_the_rest() {
+        let (dir, store) = store();
+        assert_eq!(store.ai_key(Provider::Anthropic), None);
+        store.set_ai_key(Provider::Anthropic, " sk-ant-1 ").unwrap();
+        store.set_ai_key(Provider::OpenAi, "sk-o").unwrap();
+        assert_eq!(store.ai_key(Provider::Anthropic).as_deref(), Some("sk-ant-1"));
+        store.set_ai_key(Provider::OpenAi, "").unwrap();
+        assert_eq!(store.ai_key(Provider::OpenAi), None);
+
+        let mut settings = Settings::default();
+        settings.ai.provider = Some(Provider::Ollama);
+        settings.ai.set_model(Provider::Ollama, "llama4");
+        store.save_settings(&settings).unwrap();
+        assert_eq!(store.settings().ai, settings.ai);
+        let file = std::fs::read_to_string(dir.path().join(SETTINGS)).unwrap();
+        assert!(file.contains("\"provider\": \"ollama\"") && !file.contains("sk-ant"));
     }
 
     #[test]
