@@ -109,7 +109,7 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 ### M6: Import, export, backup
 - [x] Export the loaded rows, or every row of the table, read page by page (⌘E)
 - [x] Import CSV into a table: delimiter sniffing, header matching, typed values
-- [~] Back up to SQL and restore from SQL (round trip tested live on Postgres and MySQL; pg_dump / mysqldump / sqlite3 used when installed)
+- [x] Back up to SQL and restore from SQL (round trip tested live on Postgres and MySQL, and on screen with SQLite; pg_dump / mysqldump / sqlite3 used when installed)
 
 ### M7: Polish
 - [x] Dark mode following the system, or set in Preferences
