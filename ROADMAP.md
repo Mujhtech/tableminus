@@ -96,7 +96,7 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [x] Connect from a URL (`postgres://…`, `sqlserver://…?TrustServerCertificate=true`, …)
 - [x] Import / export connections as JSON, without passwords; a connection already in the list is skipped
 - [x] Each connection in its own window (⌘N)
-- [~] Switch database / schema / keyspace / dataset (⌘K): every driver lists them; not yet checked on screen
+- [x] Switch database / schema / keyspace / dataset (⌘K): every driver lists them (checked on screen with Redis)
 - [x] Open anything (⌘P): tables, views, functions, procedures, sequences
 
 ### M5: Structure
