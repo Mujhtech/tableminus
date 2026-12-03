@@ -1,0 +1,12 @@
+[package]
+name = "tm-driver-duckdb"
+description = "DuckDB driver for TableMinus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+duckdb = { version = "1.20001.0", features = ["bundled"] }
+tm-core.workspace = true
+tm-sql.workspace = true
