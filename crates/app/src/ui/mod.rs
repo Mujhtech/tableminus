@@ -102,7 +102,25 @@ impl AppView {
                         cx.update_window(handle, |_, window, cx| dev::shot(&name, window, cx)).ok();
                     }
                     true
+                } else if let Some(text) = step.strip_prefix("type:") {
+                    // Typing goes to the input the last frame registered.
+                    cx.update(|window, cx| {
+                        dev::draw(window, cx);
+                        dev::type_text(text, window, cx);
+                    })
+                    .is_ok()
+                } else if let Some(keys) = step.strip_prefix("key:") {
+                    cx.update(|window, cx| {
+                        dev::draw(window, cx);
+                        dev::press(keys, window, cx);
+                    })
+                    .is_ok()
                 } else {
+                    if step.starts_with("action:") {
+                        // Actions find their handlers in the last drawn frame,
+                        // and a hidden window draws only when asked.
+                        cx.update(|window, cx| dev::draw(window, cx)).ok();
+                    }
                     this.update_in(cx, |this, window, cx| this.run_dev_step(&step, window, cx)).is_ok()
                 };
                 if !done {
@@ -118,11 +136,17 @@ impl AppView {
             window.dispatch_action(Box::new(actions::OpenSettings), cx);
             return;
         }
-        // Any action by name, sent from the focused view: `action:table::AddFilter`.
+        // Any action by name: `action:table::AddFilter`. In a workspace it
+        // starts from the open tab, as if it had focus; elsewhere from the
+        // focused view.
         if let Some(name) = step.strip_prefix("action:") {
-            match cx.build_action(name, None) {
-                Ok(action) => window.dispatch_action(action, cx),
-                Err(err) => eprintln!("action {name}: {err:#}"),
+            match (cx.build_action(name, None), &self.screen) {
+                (Ok(action), Screen::Workspace(view)) => {
+                    let focus = view.read(cx).dev_focus(cx);
+                    focus.dispatch_action(action.as_ref(), window, cx);
+                }
+                (Ok(action), _) => window.dispatch_action(action, cx),
+                (Err(err), _) => eprintln!("action {name}: {err:#}"),
             }
             return;
         }

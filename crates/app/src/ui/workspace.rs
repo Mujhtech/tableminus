@@ -1498,6 +1498,14 @@ impl Focusable for Workspace {
 impl Workspace {
     /// A debug `TM_DEV` step (see [`super::dev`]): `open:TABLE`, `structure`,
     /// `query:SQL`, `console`, `sort:COLUMN_INDEX`, `backup`, `newtable`.
+    /// Where a scripted action starts: the open tab, else the workspace.
+    pub(super) fn dev_focus(&self, cx: &App) -> FocusHandle {
+        match self.tabs.get(self.active) {
+            Some(tab) => tab.focus_handle(cx),
+            None => self.focus_handle.clone(),
+        }
+    }
+
     pub(super) fn run_dev_step(&mut self, step: &str, window: &mut Window, cx: &mut Context<Self>) {
         let (verb, arg) = step.split_once(':').unwrap_or((step, ""));
         match verb {

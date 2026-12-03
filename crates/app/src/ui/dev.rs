@@ -4,9 +4,11 @@
 //!
 //! - anywhere: `wait` (does nothing), `toast:[error |success ]MESSAGE`,
 //!   `prefs` (opens Preferences), `action:NAMESPACE::NAME` (any action, from
-//!   the focused view, e.g. `action:table::AddFilter`), and `shot:NAME`, which writes the
+//!   the open tab, e.g. `action:table::AddFilter`), and `shot:NAME`, which writes the
 //!   window as `NAME.png` into `TM_SHOTS` (default: the current directory);
-//!   `shot-other:NAME` writes the other windows as `NAME-1.png`….
+//!   `shot-other:NAME` writes the other windows as `NAME-1.png`…;
+//!   `type:TEXT` types into what has focus, and `key:KEYS` presses keys
+//!   (`key:enter`, `key:cmd-enter`, `key:down down`).
 //!   Shots need the `shots` feature; they render the frame off screen, so the
 //!   window need not be visible.
 //! - connections screen: `picker`, `form`, `fold:GROUP` (see
@@ -56,6 +58,28 @@ pub fn draw(window: &mut Window, cx: &mut App) {
         window.draw(cx).clear(cx);
     }
     let _ = (window, cx);
+}
+
+/// Type `text` as keystrokes, into whatever has focus.
+pub fn type_text(text: &str, window: &mut Window, cx: &mut App) {
+    for ch in text.chars() {
+        let key = if ch == ' ' { "space".to_string() } else { ch.to_lowercase().to_string() };
+        let keystroke = Keystroke { modifiers: Modifiers::default(), key, key_char: Some(ch.to_string()) };
+        window.dispatch_keystroke(keystroke, cx);
+    }
+}
+
+/// Press keys such as `enter`, `cmd-enter` or `down`; several with spaces.
+pub fn press(keys: &str, window: &mut Window, cx: &mut App) {
+    for key in keys.split_whitespace() {
+        // Scripts run a handful of steps: leaking each key's text is fine.
+        match Keystroke::parse(Box::leak(key.to_string().into_boxed_str())) {
+            Ok(keystroke) => {
+                window.dispatch_keystroke(keystroke, cx);
+            }
+            Err(err) => eprintln!("key {key}: {err}"),
+        }
+    }
 }
 
 /// Write the window, as it renders now, to `TM_SHOTS/NAME.png`.

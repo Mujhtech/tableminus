@@ -52,10 +52,12 @@ Steps are separated by `;` and run a moment apart:
 
 - anywhere: `wait` (does nothing), `toast:MESSAGE` (or `toast:error …`,
   `toast:success …`), `prefs` (opens Preferences), `action:NAMESPACE::NAME`
-  (any action from the focused view, e.g. `action:table::AddFilter`), and
+  (any action, sent from the open tab, e.g. `action:table::AddFilter`), and
   `shot:NAME`, which
   writes the window as `NAME.png` into `TM_SHOTS` (default: the current
   directory); `shot-other:NAME` writes the other windows as `NAME-1.png`…;
+  `type:TEXT` types into what has focus, and `key:KEYS` presses keys
+  (`key:enter`, `key:cmd-enter`, `key:down down`);
 - on the connections screen: `picker` opens the engine picker, `form` the
   first connection's form, `fold:GROUP` folds a group; `TM_DEV=settings` opens Preferences instead;
 - once a file or connection is open: `open:TABLE`, `structure`, `query:SQL`,
