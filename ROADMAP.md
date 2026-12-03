@@ -107,7 +107,7 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [x] Table info: rows (exact or estimate), size, comment, engine details
 
 ### M6: Import, export, backup
-- [~] Export the loaded rows, or every row of the table, read page by page (⌘E)
+- [x] Export the loaded rows, or every row of the table, read page by page (⌘E)
 - [x] Import CSV into a table: delimiter sniffing, header matching, typed values
 - [~] Back up to SQL and restore from SQL (round trip tested live on Postgres and MySQL; pg_dump / mysqldump / sqlite3 used when installed)
 
