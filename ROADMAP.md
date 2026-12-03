@@ -22,9 +22,10 @@ Each concern is its own crate, so it can be tested and reused without the UI.
 | `tm-export` | Export of result sets: CSV, TSV, JSON, SQL `INSERT`, Markdown |
 | `tm-import` | CSV import: parsing, column matching, typed batched INSERTs |
 | `tm-dump` | Backup to SQL (through any driver, or pg_dump / mysqldump / sqlite3) and restore |
-| `tm-store` | Saved connections, query history, favourites, passwords in the system keychain |
+| `tm-store` | Saved connections, query history, favourites, settings; passwords and AI keys in the system keychain |
 | `tm-ssh` | SSH tunnels that local drivers connect through |
-| `tm-http` | Blocking HTTPS + JSON client for the HTTP-based drivers, and a mock server for their tests |
+| `tm-http` | Blocking HTTPS + JSON client for the HTTP-based drivers and the AI providers (replies streamed by line), and a mock server for their tests |
+| `tm-ai` | The assistant's providers (Anthropic, OpenAI-compatible, Gemini): streamed chat, model lists, and its prompts |
 | `tm-driver-sqlite` | SQLite driver (rusqlite, bundled) |
 | `tm-driver-postgres` | PostgreSQL and CockroachDB driver (TLS via `sslmode`) |
 | `tm-driver-mysql` | MySQL / MariaDB driver |
@@ -143,3 +144,16 @@ services).
 - [x] Editing documents and keys in the grid (Mongo `updateOne`, Redis `SET`/`HSET`; tested live)
 - [x] SQL Server / Azure SQL (tested live against SQL Server 2022)
 - [~] Oracle (builds; not yet run against a server)
+
+### M9: Assistant
+Learned from pgbot: the model sees the schema, never the rows, and is
+told not to guess names. Tested against mocks of each API and, on screen,
+a local OpenAI-compatible mock; not yet against the real services.
+
+- [x] Preferences → AI: provider (Anthropic, OpenAI, Gemini, OpenRouter, Ollama, LM Studio, any OpenAI-compatible server), API key in the Keychain, address, model picked from the provider's list
+- [x] Assistant beside Details (⌘⇧A): a chat per connection, streamed Markdown, Stop, Retry, New chat
+- [x] Queries in answers: Copy, and Insert into the open query tab; never run by themselves
+- [x] Fix with AI on a failed statement; Replace puts the fix in its place
+- [x] Explain with AI (⌥⌘E), with the plan after Explain
+- [ ] Ask from a table tab (its columns and filter as context)
+- [ ] Keep conversations between launches

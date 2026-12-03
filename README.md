@@ -76,7 +76,8 @@ Steps are separated by `;` and run a moment apart:
   TEXT into the selected cell, `\t` and `\n` for tabs and newlines, without
   the clipboard), `panel` (the details
   panel), `console`, `find` (⌘P), `fold:schema:NAME` (folds a schema),
-  `follow:ROW,COLUMN` (a foreign key's arrow), `drop:TABLE`, `truncate:TABLE`,
+  `follow:ROW,COLUMN` (a foreign key's arrow), `assistant` (the assistant
+  panel), `ask:TEXT` (sends TEXT to it), `drop:TABLE`, `truncate:TABLE`,
   `import:CSV_PATH` (the open table's import dialog), `export:csv,all,PATH`
   (Save in its export dialog; `page` for the rows shown; any format's
   extension), `backup` (the dialog), `backup-to:PATH` and `restore:PATH`
@@ -127,10 +128,17 @@ is sometimes skipped, so start with `wait`.
   the page or the whole table as CSV, TSV, JSON, SQL `INSERT` or Markdown;
   back up to SQL (through the driver, or pg_dump / mysqldump / sqlite3) and
   restore from an SQL file
+- **Assistant** (⌘⇧A, beside Details): a chat about the connection's schema
+  (it sees table and column names and types, never rows); **Fix with AI** on
+  a failed statement, with Replace to put the fix in its place; **Explain with
+  AI** (⌥⌘E), with the plan after Explain. Queries in answers run only when
+  you run them. Set a provider in Preferences → AI: Anthropic (Claude Opus
+  5.5 by default), OpenAI, Gemini, OpenRouter, or Ollama, LM Studio and any
+  OpenAI-compatible server; keys go to the Keychain
 - **Console** of everything sent to the server (⌘⇧L); **Preferences** (⌘,):
-  appearance, theme (TableMinus, One, GitHub, Solarized, Gruvbox, Catppuccin,
-  Tokyo Night; each light and dark), font size, rows per page, safe mode,
-  history
+  General (appearance, theme (TableMinus, One, GitHub, Solarized, Gruvbox,
+  Catppuccin, Tokyo Night; each light and dark), font size, rows per page,
+  safe mode, history) and AI
 - ⌘P open anything, ⌘K switch database, ⌘T new query, ⌘W close tab, ⌘R
   reload, ⌘0 sidebar
 
@@ -148,9 +156,10 @@ crates/
   export/           CSV, TSV, JSON, SQL, Markdown
   import/           CSV -> batched INSERTs
   dump/             backup to SQL and restore
-  store/            connections, history, favourites, keychain
+  store/            connections, history, favourites, settings, keychain
   ssh/              SSH tunnels through the system ssh
-  http/             HTTPS + JSON client (and mock server) for HTTP drivers
+  http/             HTTPS + JSON client (and mock server) for HTTP drivers and AI
+  ai/               the assistant's providers and prompts
   driver-sqlite/    driver-postgres/    driver-mysql/    driver-duckdb/
   driver-clickhouse/  driver-cassandra/  driver-redis/   driver-mongo/
   driver-d1/        driver-bigquery/    driver-snowflake/
