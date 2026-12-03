@@ -1375,19 +1375,63 @@ impl Workspace {
                 .into_any_element();
         }
 
+        // As in Zed: a tab shows its close button when active or hovered;
+        // a table with uncommitted edits shows a dot there instead.
         let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
+            let group = SharedString::from(format!("tab-{ix}"));
+            let dirty = matches!(tab, TabItem::Table(t) if t.read(cx).has_changes(cx));
+            let shown = ix == self.active && !dirty;
+            let close = Button::new(("close-tab", ix))
+                .ghost()
+                .xsmall()
+                .icon(IconName::X)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_tab(ix, window, cx);
+                }));
+            // A short line parts two inactive tabs; the active one has its
+            // own borders. The tab styles its own (transparent) border and
+            // clips what passes it, so the line is drawn on that border, from
+            // the suffix, which sits flush against it.
+            let parted = ix != self.active && ix + 1 != self.active && ix + 1 < self.tabs.len();
             Tab::new()
+                .group(group.clone())
                 .label(tab.title(cx))
                 .prefix(Icon::new(tab.icon(cx)).small().ml_2())
                 .suffix(
-                    Button::new(("close-tab", ix))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::X)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close_tab(ix, window, cx);
-                        })),
+                    div()
+                        .relative()
+                        .size(px(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(dirty, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .size(px(7.))
+                                    .rounded_full()
+                                    .bg(cx.theme().muted_foreground)
+                                    .group_hover(group.clone(), |s| s.invisible()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .when(!shown, |d| d.invisible())
+                                .group_hover(group, |s| s.visible())
+                                .child(close),
+                        )
+                        .when(parted, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top(px(2.))
+                                    .right(px(-1.))
+                                    .w(px(1.))
+                                    .h(px(16.))
+                                    .bg(cx.theme().border),
+                            )
+                        }),
                 )
         });
 

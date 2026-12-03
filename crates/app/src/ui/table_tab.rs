@@ -161,7 +161,7 @@ impl TableTab {
         self.table.kind == TableKind::Table && self.db.can_edit()
     }
 
-    fn has_changes(&self, cx: &App) -> bool {
+    pub(super) fn has_changes(&self, cx: &App) -> bool {
         self.data.read(cx).delegate().has_changes()
     }
 
