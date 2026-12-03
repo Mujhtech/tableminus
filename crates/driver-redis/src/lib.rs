@@ -262,6 +262,7 @@ impl Database for Redis {
             nullable: name == "ttl",
             default: None,
             primary_key: name == "key",
+            comment: None,
         };
         Ok(vec![
             column("key", "string"),

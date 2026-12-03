@@ -1,6 +1,6 @@
-//! An editable grid of column definitions: name, type, NULL, default and
-//! key. The Structure view edits a table's columns with it; the New Table
-//! dialog starts it empty.
+//! An editable grid of column definitions: name, type, NULL, default, key
+//! and, on engines that keep one, comment. The Structure view edits a
+//! table's columns with it; the New Table dialog starts it empty.
 
 use std::rc::Rc;
 
@@ -14,17 +14,20 @@ use tm_schema::{ColumnDef, ColumnEdit};
 
 use super::grid::{Choice, ChoicesFn, ResultGrid};
 
-const HEADERS: [&str; 5] = ["column", "type", "nullable", "default", "primary key"];
+const HEADERS: [&str; 6] = ["column", "type", "nullable", "default", "primary key", "comment"];
 const NAME: usize = 0;
 const TYPE: usize = 1;
 const NULLABLE: usize = 2;
 const DEFAULT: usize = 3;
 const PRIMARY_KEY: usize = 4;
+const COMMENT: usize = 5;
 
 pub struct ColumnEditor {
     pub grid: Entity<TableState<ResultGrid>>,
     /// The columns as loaded, in grid order.
     original: Vec<ColumnDef>,
+    /// Whether the engine keeps column comments, so the grid shows them.
+    comments: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -95,27 +98,32 @@ impl ColumnEditor {
             _subscriptions: vec![subscription, cx.observe(&grid, |_, _, cx| cx.notify())],
             grid,
             original: vec![],
+            comments: tm_schema::has_column_comments(dialect),
         }
+    }
+
+    /// A grid row for a column: its cells, with the comment where shown.
+    fn cells(&self, c: &ColumnInfo) -> Vec<Value> {
+        let mut cells = vec![
+            Value::from(c.name.as_str()),
+            Value::from(c.data_type.as_str()),
+            yes(c.nullable),
+            c.default.clone().into(),
+            yes(c.primary_key),
+        ];
+        if self.comments {
+            cells.push(Value::from(c.comment.clone().unwrap_or_default()));
+        }
+        cells
     }
 
     /// Show `columns`, editable or not; pending edits are dropped.
     pub fn set_columns(&mut self, columns: &[ColumnInfo], editable: bool, cx: &mut Context<Self>) {
         self.original = columns.iter().map(ColumnDef::from).collect();
+        let shown = if self.comments { HEADERS.len() } else { COMMENT };
         let result = QueryResult {
-            columns: HEADERS.iter().map(|h| h.to_string()).collect(),
-            rows: self
-                .original
-                .iter()
-                .map(|c| {
-                    vec![
-                        Value::from(c.name.as_str()),
-                        Value::from(c.data_type.as_str()),
-                        yes(c.nullable),
-                        c.default.clone().into(),
-                        yes(c.primary_key),
-                    ]
-                })
-                .collect(),
+            columns: HEADERS[..shown].iter().map(|h| h.to_string()).collect(),
+            rows: columns.iter().map(|c| self.cells(c)).collect(),
             ..Default::default()
         };
         self.grid.update(cx, |state, cx| {
@@ -123,7 +131,7 @@ impl ColumnEditor {
             grid.set_result(&result, editable);
             // Room for a type such as varchar(255) and a default such as
             // CURRENT_TIMESTAMP beside their chevrons; YES and NO need little.
-            grid.min_widths(&[140., 150., 0., 160.]);
+            grid.min_widths(&[140., 150., 0., 160., 0., 220.]);
             grid.set_width(NULLABLE, 96.);
             grid.set_width(PRIMARY_KEY, 112.);
             state.refresh(cx);
@@ -154,15 +162,14 @@ impl ColumnEditor {
 
     /// A new row, its name ready to type.
     pub fn add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let blank = ColumnInfo {
+            nullable: true,
+            ..Default::default()
+        };
+        let cells = self.cells(&blank).into_iter().map(Cell::Value).collect();
         let row = self.grid.update(cx, |state, cx| {
             let changes = state.delegate_mut().changes.as_mut()?;
-            let row = changes.insert_values(vec![
-                Cell::Value(Value::from("")),
-                Cell::Value(Value::from("")),
-                Cell::Value(yes(true)),
-                Cell::Value(Value::Null),
-                Cell::Value(yes(false)),
-            ]);
+            let row = changes.insert_values(cells);
             state.refresh(cx);
             state.scroll_to_row(row, cx);
             state.set_selected_cell(row, NAME, cx);
@@ -180,18 +187,14 @@ impl ColumnEditor {
 
     /// Add `columns` as new rows (the New Table dialog's starting point).
     pub fn add_rows(&mut self, columns: &[ColumnInfo], cx: &mut Context<Self>) {
+        let rows: Vec<Vec<Cell>> =
+            columns.iter().map(|c| self.cells(c).into_iter().map(Cell::Value).collect()).collect();
         self.grid.update(cx, |state, cx| {
             let Some(changes) = state.delegate_mut().changes.as_mut() else {
                 return;
             };
-            for c in columns {
-                changes.insert_values(vec![
-                    Cell::Value(Value::from(c.name.as_str())),
-                    Cell::Value(Value::from(c.data_type.as_str())),
-                    Cell::Value(yes(c.nullable)),
-                    Cell::Value(c.default.clone().into()),
-                    Cell::Value(yes(c.primary_key)),
-                ]);
+            for cells in rows {
+                changes.insert_values(cells);
             }
             state.refresh(cx);
         });
@@ -225,11 +228,12 @@ impl ColumnEditor {
                     Some(value) => value.to_string().trim().to_string(),
                 };
                 let current = (!changes.is_deleted(row)).then(|| ColumnDef {
-                    name: text(0),
-                    data_type: text(1),
-                    nullable: is_yes(grid.current(row, 2)),
-                    default: Some(text(3)).filter(|d| !d.is_empty()),
-                    primary_key: is_yes(grid.current(row, 4)),
+                    name: text(NAME),
+                    data_type: text(TYPE),
+                    nullable: is_yes(grid.current(row, NULLABLE)),
+                    default: Some(text(DEFAULT)).filter(|d| !d.is_empty()),
+                    primary_key: is_yes(grid.current(row, PRIMARY_KEY)),
+                    comment: Some(text(COMMENT)).filter(|c| self.comments && !c.is_empty()),
                 });
                 ColumnEdit {
                     original: self.original.get(row).cloned(),

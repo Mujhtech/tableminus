@@ -330,7 +330,7 @@ impl Database for Snowflake {
             .collect();
         let rows = self.query(&format!(
             "SELECT column_name, data_type, is_nullable, column_default, numeric_precision, numeric_scale, \
-               character_maximum_length FROM information_schema.columns \
+               character_maximum_length, comment FROM information_schema.columns \
              WHERE table_schema = {} AND table_name = {} ORDER BY ordinal_position",
             d.quote_str(&self.schema_of(table)),
             d.quote_str(&table.name)
@@ -351,6 +351,7 @@ impl Database for Snowflake {
                     data_type,
                     nullable: text(2) == "YES",
                     default: (!row[3].is_null()).then(|| text(3)),
+                    comment: tm_core::comment(Some(text(7))),
                     name,
                 }
             })

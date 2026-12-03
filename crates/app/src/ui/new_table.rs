@@ -46,10 +46,13 @@ fn starter_columns(dialect: Dialect) -> Vec<ColumnInfo> {
         nullable: false,
         default: None,
         primary_key: true,
+        comment: None,
     }]
 }
 
 pub fn open(db: Arc<dyn Database>, schema: Option<String>, on_created: Created, window: &mut Window, cx: &mut App) {
+    // Wider where the columns have a comment to fill in too.
+    let width = px(if tm_schema::has_column_comments(db.dialect()) { 900. } else { 720. });
     let view = cx.new(|cx| NewTable::new(db, schema, on_created, window, cx));
     let focus = std::cell::Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
@@ -60,7 +63,7 @@ pub fn open(db: Arc<dyn Database>, schema: Option<String>, on_created: Created, 
         // Enter in the name reviews the table; in a column cell it only
         // ends the edit. Either way the dialog stays open.
         let on_enter = view.clone();
-        dialog.title("New table").w(px(720.)).child(view.clone()).on_ok(move |_, window, cx| {
+        dialog.title("New table").w(width).child(view.clone()).on_ok(move |_, window, cx| {
             let in_name = on_enter.read(cx).name.read(cx).focus_handle(cx).is_focused(window);
             if in_name {
                 on_enter.update(cx, |this, cx| this.create(window, cx));
@@ -136,7 +139,8 @@ impl NewTable {
             }
         };
         let weak = cx.entity().downgrade();
-        let to_run = vec![statement];
+        let mut to_run = vec![statement];
+        to_run.extend(tm_schema::column_comments(dialect, &table, &definitions));
         sql_dialog::confirm(window, cx, "Create table?", None, &to_run.clone(), dialect, "Create", false, move |window, cx| {
             let (statements, table) = (to_run.clone(), table.clone());
             weak.update(cx, |this, cx| this.run(statements, table, window, cx)).ok();

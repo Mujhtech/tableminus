@@ -442,6 +442,7 @@ impl Database for BigQuery {
                     data_type: type_name(field),
                     nullable: field["mode"] != "REQUIRED",
                     default: field["defaultValueExpression"].as_str().map(String::from),
+                    comment: tm_core::comment(field["description"].as_str().map(String::from)),
                     name,
                 }
             })

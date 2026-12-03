@@ -213,8 +213,12 @@ impl Database for Oracle {
             .collect();
         Ok(self
             .strings(
-                "SELECT column_name, data_type, char_length, data_precision, data_scale, nullable, data_default \
-                 FROM all_tab_columns WHERE owner = :1 AND table_name = :2 ORDER BY column_id",
+                "SELECT c.column_name, c.data_type, c.char_length, c.data_precision, c.data_scale, c.nullable, \
+                        c.data_default, cc.comments \
+                 FROM all_tab_columns c \
+                 LEFT JOIN all_col_comments cc ON cc.owner = c.owner AND cc.table_name = c.table_name \
+                        AND cc.column_name = c.column_name \
+                 WHERE c.owner = :1 AND c.table_name = :2 ORDER BY c.column_id",
                 &[&owner, &name],
             )?
             .into_iter()
@@ -224,6 +228,7 @@ impl Database for Oracle {
                 data_type: type_text(&row[1], &row[2], &row[3], &row[4]),
                 nullable: row[5] == "Y",
                 default: Some(row[6].trim().to_string()).filter(|d| !d.is_empty()),
+                comment: tm_core::comment(Some(row[7].clone())),
             })
             .collect())
     }

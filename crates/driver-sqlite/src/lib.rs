@@ -114,6 +114,7 @@ impl Database for Sqlite {
                     nullable: row.get::<_, i64>(2)? == 0,
                     default: row.get(3)?,
                     primary_key: row.get::<_, i64>(4)? > 0,
+                    comment: None,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

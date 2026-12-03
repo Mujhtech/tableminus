@@ -109,8 +109,8 @@ is sometimes skipped, so start with `wait`.
 - **Details panel** (⌘⇧D, on the right): every field of the selected row,
   editable where the grid is; in a table's structure, the selected column,
   index or foreign key; in a SQL tab, the selected result row
-- **Structure**: edit columns (add, rename, change, drop) and indexes with the
-  DDL shown before it runs; triggers, table info (rows, size), DDL; new table
+- **Structure**: edit columns (add, rename, change, drop; comments too, where
+  the engine keeps them) and indexes with the DDL shown before it runs; triggers, table info (rows, size), DDL; new table
 - **SQL tabs**: highlighted editor, run statement under cursor (⌘↩) or all
   (⌘⇧↩), one result tab per statement, EXPLAIN (⌘⇧E), format (⌘I), cancel
   (⌘.), save to favourites (⌘⇧S)

@@ -103,6 +103,7 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 ### M5: Structure
 - [x] Columns, indexes, foreign keys, triggers and DDL from every driver (tested live)
 - [x] Edit structure: add, rename, change, drop columns; add and drop indexes; DDL review before it runs (DDL tested live on Postgres, MySQL, SQL Server, ClickHouse); ⌘I, ⌘⌫ and ⌘S as on data
+- [x] Column comments: shown and edited in the structure and New Table, on Postgres, MySQL, DuckDB, ClickHouse, SQL Server, Oracle, Snowflake and BigQuery (tested live on DuckDB)
 - [x] Create, drop and truncate tables (sidebar menu, New Table dialog)
 - [x] Functions, procedures and sequences in the sidebar, opening their definition (checked on screen with DuckDB macros and sequences)
 - [x] Table info: rows (exact or estimate), size, comment, engine details

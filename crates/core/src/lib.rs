@@ -69,13 +69,20 @@ impl TableInfo {
 }
 
 /// One column of a table, as the Structure view and the editor need it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ColumnInfo {
     pub name: String,
     pub data_type: String,
     pub nullable: bool,
     pub default: Option<String>,
     pub primary_key: bool,
+    /// The column's comment (description), on engines that keep one.
+    pub comment: Option<String>,
+}
+
+/// A comment as an engine reports it: none when blank.
+pub fn comment(text: Option<String>) -> Option<String> {
+    text.filter(|c| !c.trim().is_empty())
 }
 
 /// An index on a table. Expression indexes list their expression as a column.

@@ -182,7 +182,8 @@ impl Database for Postgres {
         let mut client = self.client.lock().unwrap();
         let rows = client.query(
             "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
-                    pg_get_expr(d.adbin, d.adrelid), COALESCE(a.attnum = ANY(i.indkey), false) \
+                    pg_get_expr(d.adbin, d.adrelid), COALESCE(a.attnum = ANY(i.indkey), false), \
+                    col_description(a.attrelid, a.attnum) \
              FROM pg_attribute a \
              JOIN pg_class c ON c.oid = a.attrelid \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -200,6 +201,7 @@ impl Database for Postgres {
                 nullable: row.get(2),
                 default: row.get(3),
                 primary_key: row.get(4),
+                comment: tm_core::comment(row.get(5)),
             })
             .collect())
     }

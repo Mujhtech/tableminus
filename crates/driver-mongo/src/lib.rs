@@ -783,6 +783,7 @@ impl Database for Mongo {
                     data_type: types.join(" | "),
                     nullable: missing,
                     default: None,
+                    comment: None,
                     name,
                 }
             })

@@ -146,9 +146,10 @@ impl Database for Mysql {
 
     fn columns(&self, table: &TableInfo) -> Result<Vec<ColumnInfo>> {
         let mut conn = self.conn.lock().unwrap();
-        let rows: Vec<(String, String, String, Option<String>, String)> = conn.exec(
+        let rows: Vec<(String, String, String, Option<String>, String, Option<String>)> = conn.exec(
             "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), \
-                    CAST(IS_NULLABLE AS CHAR), CAST(COLUMN_DEFAULT AS CHAR), CAST(COLUMN_KEY AS CHAR) \
+                    CAST(IS_NULLABLE AS CHAR), CAST(COLUMN_DEFAULT AS CHAR), CAST(COLUMN_KEY AS CHAR), \
+                    CAST(COLUMN_COMMENT AS CHAR) \
              FROM information_schema.COLUMNS \
              WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ? \
              ORDER BY ORDINAL_POSITION",
@@ -156,12 +157,13 @@ impl Database for Mysql {
         )?;
         Ok(rows
             .into_iter()
-            .map(|(name, data_type, nullable, default, key)| ColumnInfo {
+            .map(|(name, data_type, nullable, default, key, comment)| ColumnInfo {
                 name,
                 data_type,
                 nullable: nullable == "YES",
                 default,
                 primary_key: key == "PRI",
+                comment: tm_core::comment(comment),
             })
             .collect())
     }

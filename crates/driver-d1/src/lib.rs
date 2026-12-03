@@ -179,6 +179,7 @@ impl Database for D1 {
                 nullable: row[3] == "0",
                 default: (!row[4].is_empty()).then(|| row[4].clone()),
                 primary_key: row[5] != "0",
+                comment: None,
             })
             .collect())
     }

@@ -255,7 +255,7 @@ impl Database for ClickHouse {
 
     fn columns(&self, table: &TableInfo) -> Result<Vec<ColumnInfo>> {
         let rows = self.strings(&format!(
-            "SELECT name, type, default_kind, default_expression, is_in_primary_key FROM system.columns \
+            "SELECT name, type, default_kind, default_expression, is_in_primary_key, comment FROM system.columns \
              WHERE database = {} AND table = {} ORDER BY position",
             self.database_of(table),
             Dialect::ClickHouse.quote_str(&table.name)
@@ -271,6 +271,7 @@ impl Database for ClickHouse {
                     kind => format!("{kind} {}", row[3]),
                 }),
                 primary_key: row[4] == "1" || row[4] == "true",
+                comment: tm_core::comment(Some(row[5].clone())),
             })
             .collect())
     }

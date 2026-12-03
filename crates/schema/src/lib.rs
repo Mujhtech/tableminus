@@ -22,6 +22,14 @@ pub struct ColumnDef {
     pub nullable: bool,
     pub default: Option<String>,
     pub primary_key: bool,
+    /// Plain text, not SQL; `None` for no comment.
+    pub comment: Option<String>,
+}
+
+impl ColumnDef {
+    fn comment(&self) -> Option<&str> {
+        self.comment.as_deref().map(str::trim).filter(|c| !c.is_empty())
+    }
 }
 
 impl From<&ColumnInfo> for ColumnDef {
@@ -32,6 +40,7 @@ impl From<&ColumnInfo> for ColumnDef {
             nullable: column.nullable,
             default: column.default.clone(),
             primary_key: column.primary_key,
+            comment: column.comment.clone(),
         }
     }
 }
@@ -49,8 +58,8 @@ pub enum Change {
     Add(ColumnDef),
     Drop(String),
     Rename { from: String, to: String },
-    /// Type, nullability or default; `from` and `to` carry the same name
-    /// (the new one, when renamed too).
+    /// Type, nullability, default or comment; `from` and `to` carry the
+    /// same name (the new one, when renamed too).
     Alter { from: ColumnDef, to: ColumnDef },
 }
 
@@ -93,6 +102,7 @@ pub fn changes(edits: &[ColumnEdit]) -> Vec<Change> {
                         || a.nullable != b.nullable
                         || a.default.as_deref().map(str::trim).filter(|d| !d.is_empty())
                             != b.default.as_deref().map(str::trim).filter(|d| !d.is_empty())
+                        || a.comment() != b.comment()
                 };
                 if differs(&renamed_old, new) {
                     alters.push(Change::Alter {
@@ -107,8 +117,97 @@ pub fn changes(edits: &[ColumnEdit]) -> Vec<Change> {
     renames.into_iter().chain(alters).chain(drops).chain(adds).collect()
 }
 
-/// `name type [NOT NULL] [DEFAULT x]` for CREATE TABLE and ADD COLUMN.
+/// Whether the engine keeps a comment on each column.
+pub fn has_column_comments(d: Dialect) -> bool {
+    matches!(
+        d,
+        Dialect::Postgres
+            | Dialect::Mysql
+            | Dialect::DuckDb
+            | Dialect::ClickHouse
+            | Dialect::SqlServer
+            | Dialect::Oracle
+            | Dialect::Snowflake
+            | Dialect::BigQuery
+    )
+}
+
+/// Whether a column's definition carries its comment; elsewhere the
+/// comment takes a statement of its own ([`set_comment`]).
+fn inline_comment(d: Dialect) -> bool {
+    matches!(d, Dialect::Mysql | Dialect::ClickHouse)
+}
+
+/// The statement that sets a column's comment, or removes it (`None`).
+/// SQL Server adds a description or updates the one it `had`.
+fn set_comment(d: Dialect, table: &TableInfo, column: &str, comment: Option<&str>, had: bool) -> Option<String> {
+    let t = d.qualified(table);
+    let c = d.quote_ident(column);
+    let text = comment.map(|text| d.quote_str(text));
+    Some(match d {
+        Dialect::Postgres | Dialect::DuckDb => {
+            format!("COMMENT ON COLUMN {t}.{c} IS {}", text.as_deref().unwrap_or("NULL"))
+        }
+        Dialect::Oracle => format!("COMMENT ON COLUMN {t}.{c} IS {}", text.as_deref().unwrap_or("''")),
+        Dialect::Snowflake => match text {
+            Some(text) => format!("ALTER TABLE {t} ALTER COLUMN {c} COMMENT {text}"),
+            None => format!("ALTER TABLE {t} ALTER COLUMN {c} UNSET COMMENT"),
+        },
+        Dialect::ClickHouse => format!("ALTER TABLE {t} COMMENT COLUMN {c} {}", text.as_deref().unwrap_or("''")),
+        Dialect::BigQuery => format!(
+            "ALTER TABLE {t} ALTER COLUMN {c} SET OPTIONS (description = {})",
+            text.as_deref().unwrap_or("NULL")
+        ),
+        Dialect::SqlServer => {
+            let n = |text: &str| format!("N{}", d.quote_str(text));
+            let target = format!(
+                "@level0type = N'SCHEMA', @level0name = {}, @level1type = N'TABLE', @level1name = {}, \
+                 @level2type = N'COLUMN', @level2name = {}",
+                n(table.schema.as_deref().unwrap_or("dbo")),
+                n(&table.name),
+                n(column)
+            );
+            match (comment, had) {
+                (Some(text), true) => format!(
+                    "EXEC sp_updateextendedproperty @name = N'MS_Description', @value = {}, {target}",
+                    n(text)
+                ),
+                (Some(text), false) => format!(
+                    "EXEC sp_addextendedproperty @name = N'MS_Description', @value = {}, {target}",
+                    n(text)
+                ),
+                (None, true) => format!("EXEC sp_dropextendedproperty @name = N'MS_Description', {target}"),
+                (None, false) => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// The statements that give new `columns` of `table` their comments, after
+/// CREATE TABLE, on engines whose definitions can't carry them.
+pub fn column_comments(d: Dialect, table: &TableInfo, columns: &[ColumnDef]) -> Vec<String> {
+    if !has_column_comments(d) || inline_comment(d) {
+        return vec![];
+    }
+    columns
+        .iter()
+        .filter(|c| !c.name.trim().is_empty())
+        .filter_map(|c| set_comment(d, table, &c.name, Some(c.comment()?), false))
+        .collect()
+}
+
+/// `name type [NOT NULL] [DEFAULT x]` for CREATE TABLE and ADD COLUMN, and
+/// ` COMMENT '…'` where the engine takes it there.
 fn definition(d: Dialect, column: &ColumnDef) -> String {
+    let comment = match column.comment() {
+        Some(text) if inline_comment(d) => format!(" COMMENT {}", d.quote_str(text)),
+        _ => String::new(),
+    };
+    format!("{}{comment}", bare_definition(d, column))
+}
+
+fn bare_definition(d: Dialect, column: &ColumnDef) -> String {
     let name = d.quote_ident(&column.name);
     let default = column
         .default
@@ -191,22 +290,12 @@ pub fn alter_table(d: Dialect, table: &TableInfo, changes: &[Change]) -> Result<
                 return refuse("MongoDB fields have no declared type; update the documents instead");
             }
 
-            (_, Change::Add(column)) => out.push(match d {
-                Dialect::Cassandra => format!("ALTER TABLE {t} ADD {}", definition(d, column)),
-                // WITH VALUES: existing rows get the default, as elsewhere.
-                Dialect::SqlServer if column.default.as_deref().is_some_and(|x| !x.trim().is_empty()) => {
-                    format!("ALTER TABLE {t} ADD {} WITH VALUES", definition(d, column))
+            (_, Change::Add(column)) => {
+                out.push(add_column(d, table, column)?);
+                if let Some(comment) = column.comment().filter(|_| !inline_comment(d)) {
+                    out.extend(set_comment(d, table, &column.name, Some(comment), false));
                 }
-                Dialect::SqlServer => format!("ALTER TABLE {t} ADD {}", definition(d, column)),
-                Dialect::Oracle => format!("ALTER TABLE {t} ADD ({})", definition(d, column)),
-                Dialect::Sqlite if !column.nullable && column.default.as_deref().is_none_or(|x| x.trim().is_empty()) => {
-                    return refuse(format!("SQLite can only add NOT NULL column `{}` with a default", column.name));
-                }
-                Dialect::BigQuery if !column.nullable => {
-                    return refuse(format!("BigQuery can't add a REQUIRED column (`{}`) to an existing table", column.name));
-                }
-                _ => format!("ALTER TABLE {t} ADD COLUMN {}", definition(d, column)),
-            }),
+            }
 
             (_, Change::Drop(name)) => match d {
                 Dialect::Cassandra => out.push(format!("ALTER TABLE {t} DROP {}", q(name))),
@@ -232,6 +321,27 @@ pub fn alter_table(d: Dialect, table: &TableInfo, changes: &[Change]) -> Result<
         }
     }
     Ok(out)
+}
+
+/// `ALTER TABLE … ADD` for a new column.
+fn add_column(d: Dialect, table: &TableInfo, column: &ColumnDef) -> Result<String, SchemaError> {
+    let t = d.qualified(table);
+    Ok(match d {
+        Dialect::Cassandra => format!("ALTER TABLE {t} ADD {}", definition(d, column)),
+        // WITH VALUES: existing rows get the default, as elsewhere.
+        Dialect::SqlServer if column.default.as_deref().is_some_and(|x| !x.trim().is_empty()) => {
+            format!("ALTER TABLE {t} ADD {} WITH VALUES", definition(d, column))
+        }
+        Dialect::SqlServer => format!("ALTER TABLE {t} ADD {}", definition(d, column)),
+        Dialect::Oracle => format!("ALTER TABLE {t} ADD ({})", definition(d, column)),
+        Dialect::Sqlite if !column.nullable && column.default.as_deref().is_none_or(|x| x.trim().is_empty()) => {
+            return refuse(format!("SQLite can only add NOT NULL column `{}` with a default", column.name));
+        }
+        Dialect::BigQuery if !column.nullable => {
+            return refuse(format!("BigQuery can't add a REQUIRED column (`{}`) to an existing table", column.name));
+        }
+        _ => format!("ALTER TABLE {t} ADD COLUMN {}", definition(d, column)),
+    })
 }
 
 fn sqlserver_drop_default(table: &TableInfo, column: &str) -> String {
@@ -352,6 +462,10 @@ fn alter_column(d: Dialect, table: &TableInfo, from: &ColumnDef, to: &ColumnDef)
         Dialect::Cassandra => return refuse("Cassandra can't change a column's type"),
         Dialect::Redis | Dialect::Mongo => return refuse("this engine has no column types"),
     }
+    // MySQL's restated definition carries the comment.
+    if from.comment() != to.comment() && d != Dialect::Mysql {
+        out.extend(set_comment(d, table, &to.name, to.comment(), from.comment().is_some()));
+    }
     Ok(out)
 }
 
@@ -466,7 +580,12 @@ mod tests {
             nullable,
             default: default.map(String::from),
             primary_key: false,
+            comment: None,
         }
+    }
+
+    fn noted(column: ColumnDef, comment: &str) -> ColumnDef {
+        ColumnDef { comment: Some(comment.into()), ..column }
     }
 
     fn table() -> TableInfo {
@@ -632,5 +751,80 @@ mod tests {
             }
             db.execute(&drop_table(d, &table).unwrap()).unwrap();
         }
+    }
+
+    #[test]
+    fn comments_alone_are_changes() {
+        let edits = vec![ColumnEdit {
+            original: Some(col("email", "text", true, None)),
+            current: Some(noted(col("email", "text", true, None), "Where receipts go")),
+        }];
+        assert_eq!(
+            changes(&edits),
+            vec![Change::Alter {
+                from: col("email", "text", true, None),
+                to: noted(col("email", "text", true, None), "Where receipts go"),
+            }]
+        );
+        // A blank comment is no comment.
+        let blank = vec![ColumnEdit {
+            original: Some(col("email", "text", true, None)),
+            current: Some(noted(col("email", "text", true, None), "  ")),
+        }];
+        assert!(changes(&blank).is_empty());
+    }
+
+    #[test]
+    fn comment_statements() {
+        let t = TableInfo { schema: Some("app".into()), ..table() };
+        let plain = col("email", "text", true, None);
+        let noted_ = noted(plain.clone(), "It's the login");
+        let set = |d: Dialect, from: &ColumnDef, to: &ColumnDef| {
+            alter_table(d, &t, &[Change::Alter { from: from.clone(), to: to.clone() }]).unwrap()
+        };
+        assert_eq!(set(Dialect::Postgres, &plain, &noted_), vec![r#"COMMENT ON COLUMN "app"."users"."email" IS 'It''s the login'"#]);
+        assert_eq!(set(Dialect::Postgres, &noted_, &plain), vec![r#"COMMENT ON COLUMN "app"."users"."email" IS NULL"#]);
+        assert_eq!(set(Dialect::Mysql, &plain, &noted_), vec!["ALTER TABLE `app`.`users` MODIFY COLUMN `email` text COMMENT 'It''s the login'"]);
+        assert_eq!(set(Dialect::ClickHouse, &noted_, &plain), vec!["ALTER TABLE `app`.`users` COMMENT COLUMN `email` ''"]);
+        assert_eq!(set(Dialect::Snowflake, &noted_, &plain), vec![r#"ALTER TABLE "app"."users" ALTER COLUMN "email" UNSET COMMENT"#]);
+        assert_eq!(
+            set(Dialect::BigQuery, &plain, &noted_),
+            vec![r"ALTER TABLE `app`.`users` ALTER COLUMN `email` SET OPTIONS (description = 'It\'s the login')"]
+        );
+        let sqlserver = set(Dialect::SqlServer, &plain, &noted_);
+        assert!(sqlserver[0].starts_with("EXEC sp_addextendedproperty @name = N'MS_Description', @value = N'It''s the login'"));
+        assert!(sqlserver[0].ends_with("@level2type = N'COLUMN', @level2name = N'email'"));
+        let renoted = noted(plain.clone(), "Login");
+        assert!(set(Dialect::SqlServer, &noted_, &renoted)[0].starts_with("EXEC sp_updateextendedproperty"));
+        assert!(set(Dialect::SqlServer, &noted_, &plain)[0].starts_with("EXEC sp_dropextendedproperty"));
+        // A type change and a comment together.
+        let retyped = noted(col("email", "varchar(200)", true, None), "Login");
+        assert_eq!(
+            set(Dialect::Postgres, &plain, &retyped),
+            vec![
+                r#"ALTER TABLE "app"."users" ALTER COLUMN "email" TYPE varchar(200) USING "email"::varchar(200)"#,
+                r#"COMMENT ON COLUMN "app"."users"."email" IS 'Login'"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn new_columns_keep_their_comments() {
+        let id = ColumnDef { primary_key: true, ..col("id", "int", false, None) };
+        let columns = vec![id, noted(col("email", "text", true, None), "Login")];
+        assert_eq!(
+            create_table(Dialect::Mysql, &table(), &columns).unwrap(),
+            "CREATE TABLE `users` (\n  `id` int NOT NULL,\n  `email` text COMMENT 'Login',\n  PRIMARY KEY (`id`)\n)"
+        );
+        assert!(column_comments(Dialect::Mysql, &table(), &columns).is_empty());
+        assert_eq!(column_comments(Dialect::Postgres, &table(), &columns), vec![r#"COMMENT ON COLUMN "users"."email" IS 'Login'"#]);
+        assert_eq!(
+            alter_table(Dialect::Postgres, &table(), &[Change::Add(columns[1].clone())]).unwrap(),
+            vec![r#"ALTER TABLE "users" ADD COLUMN "email" text"#, r#"COMMENT ON COLUMN "users"."email" IS 'Login'"#]
+        );
+        assert_eq!(
+            alter_table(Dialect::ClickHouse, &table(), &[Change::Add(columns[1].clone())]).unwrap(),
+            vec!["ALTER TABLE `users` ADD COLUMN `email` Nullable(text) COMMENT 'Login'"]
+        );
     }
 }

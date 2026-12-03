@@ -248,7 +248,7 @@ impl Database for DuckDb {
             .filter_map(|row| row.into_iter().next().flatten())
             .collect();
         let rows = self.strings(&format!(
-            "SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns \
+            "SELECT column_name, data_type, is_nullable, column_default, column_comment FROM information_schema.columns \
              WHERE table_schema = {schema} AND table_name = {name} ORDER BY ordinal_position"
         ))?;
         Ok(rows
@@ -261,6 +261,7 @@ impl Database for DuckDb {
                     data_type: row[1].clone().unwrap_or_default(),
                     nullable: row[2].as_deref() == Some("YES"),
                     default: row[3].clone(),
+                    comment: tm_core::comment(row[4].clone()),
                 }
             })
             .collect())
@@ -499,6 +500,12 @@ mod tests {
         db
     }
 
+    /// `COMMENT ON COLUMN`, as tm-schema writes it for DuckDB.
+    fn tm_schema_comment(table: &TableInfo, column: &str, text: &str) -> String {
+        let d = Dialect::DuckDb;
+        format!("COMMENT ON COLUMN {}.{} IS {}", d.qualified(table), d.quote_ident(column), d.quote_str(text))
+    }
+
     #[test]
     fn decodes_values() {
         let result = db().execute("SELECT * FROM child").unwrap();
@@ -540,6 +547,12 @@ mod tests {
         let columns = db.columns(&child).unwrap();
         assert!(columns[0].primary_key && !columns[1].primary_key);
         assert_eq!(columns[2].data_type, "VARCHAR[]");
+        assert_eq!(columns[2].comment, None);
+        // Comments as the Structure view sets them.
+        let parent = TableInfo::new("parent");
+        let edit = tm_schema_comment(&parent, "name", "Shown on invoices");
+        db.execute(&edit).unwrap();
+        assert_eq!(db.columns(&parent).unwrap()[1].comment.as_deref(), Some("Shown on invoices"));
         let indexes = db.indexes(&child).unwrap();
         assert!(indexes[0].primary && indexes[0].columns == ["id"]);
         assert!(indexes.iter().any(|i| i.name == "child_parent"));

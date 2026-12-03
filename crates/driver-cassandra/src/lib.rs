@@ -361,6 +361,7 @@ impl Database for Cassandra {
                 name: c.name,
                 data_type: c.data_type,
                 default: None,
+                comment: None,
             })
             .collect())
     }

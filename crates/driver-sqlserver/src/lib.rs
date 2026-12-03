@@ -249,9 +249,12 @@ impl Database for SqlServer {
             .strings(
                 "SELECT c.name, TYPE_NAME(c.user_type_id), c.max_length, c.precision, c.scale, \
                         c.is_nullable, dc.definition, \
-                        CASE WHEN pk.column_id IS NULL THEN 0 ELSE 1 END, c.is_identity \
+                        CASE WHEN pk.column_id IS NULL THEN 0 ELSE 1 END, c.is_identity, \
+                        CAST(ep.value AS nvarchar(max)) \
                  FROM sys.columns c \
                  LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id \
+                 LEFT JOIN sys.extended_properties ep ON ep.class = 1 AND ep.major_id = c.object_id \
+                        AND ep.minor_id = c.column_id AND ep.name = 'MS_Description' \
                  LEFT JOIN (SELECT ic.object_id, ic.column_id FROM sys.indexes i \
                             JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
                             WHERE i.is_primary_key = 1) pk \
@@ -271,6 +274,7 @@ impl Database for SqlServer {
                     nullable: row[5] == "true",
                     default: (!row[6].is_empty()).then(|| row[6].clone()),
                     primary_key: row[7] == "1",
+                    comment: tm_core::comment(Some(row[9].clone())),
                 }
             })
             .collect())
