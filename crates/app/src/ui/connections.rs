@@ -216,6 +216,14 @@ impl ConnectionsView {
         match step {
             "picker" => self.open_picker(cx),
             _ if step.starts_with("fold:") => self.toggle_group(&step["fold:".len()..], cx),
+            // `connect:NAME`: a saved connection, as a double-click.
+            _ if step.starts_with("connect:") => {
+                let name = &step["connect:".len()..];
+                if let Some(config) = self.connections.iter().find(|c| c.name == name).cloned() {
+                    self.selected = Some(config.id);
+                    self.connect(config, false, cx);
+                }
+            }
             // Without the file prompts: `export-connections:PATH` writes every
             // connection, `import-connections:PATH` adds a file's.
             _ if step.starts_with("export-connections:") => {

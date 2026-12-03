@@ -11,7 +11,7 @@
 //!   (`key:enter`, `key:cmd-enter`, `key:down down`).
 //!   Shots need the `shots` feature; they render the frame off screen, so the
 //!   window need not be visible.
-//! - connections screen: `picker`, `form`, `fold:GROUP`,
+//! - connections screen: `picker`, `form`, `fold:GROUP`, `connect:NAME`,
 //!   `export-connections:PATH`, `import-connections:PATH` (see
 //!   [`super::connections`]).
 //! - an open connection: `open:NAME` (a table or a routine),

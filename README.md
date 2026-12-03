@@ -58,9 +58,10 @@ Steps are separated by `;` and run a moment apart:
   window as `NAME.png` into `TM_SHOTS` (default: the current directory);
   `shot-other:NAME` writes the other windows as `NAME-1.png`…;
 - on the connections screen: `picker` opens the engine picker, `form` the
-  first connection's form, `fold:GROUP` folds a group,
-  `export-connections:PATH` and `import-connections:PATH` skip the file
-  prompts; `TM_DEV=settings` opens Preferences instead;
+  first connection's form, `fold:GROUP` folds a group, `connect:NAME` connects
+  to a saved connection, `export-connections:PATH` and
+  `import-connections:PATH` skip the file prompts; `TM_DEV=settings` opens
+  Preferences instead;
 - once a file or connection is open: `open:NAME` (a table, else a function or
   sequence), `structure` (or `structure:info`, `structure:ddl`…), `query:SQL`,
   `sort:COLUMN`, `select:ROW`, `edit:ROW,COLUMN,TEXT`, `panel` (the details
