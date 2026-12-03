@@ -1512,9 +1512,15 @@ impl Workspace {
     pub(super) fn run_dev_step(&mut self, step: &str, window: &mut Window, cx: &mut Context<Self>) {
         let (verb, arg) = step.split_once(':').unwrap_or((step, ""));
         match verb {
+            // `open:NAME`: a table or view, else a function, procedure or
+            // sequence (by name or `schema.name`), as a click in the sidebar.
             "open" => {
                 if let Some(table) = self.tables.iter().find(|t| t.name == arg).cloned() {
                     self.open_table(table, window, cx);
+                } else if let Some(object) =
+                    self.objects.iter().find(|o| o.name == arg || o.display_name() == arg).cloned()
+                {
+                    self.open_object(object, window, cx);
                 }
             }
             // `structure`, or `structure:SECTION` (`info`, `ddl`, `indexes`…).
