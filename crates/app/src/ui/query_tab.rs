@@ -39,6 +39,8 @@ use crate::state::AppState;
 pub enum QueryTabEvent {
     /// History or favourites changed; the sidebar should reload them.
     Saved,
+    /// Fix with AI, or Explain with AI.
+    Ask(super::assistant::Ask),
 }
 
 impl EventEmitter<QueryTabEvent> for QueryTab {}
@@ -60,6 +62,10 @@ pub struct QueryTab {
     inspector: Inspector,
     running: bool,
     status: Option<(bool, SharedString)>,
+    /// The statement that failed in the last run, and what the server said.
+    failure: Option<(String, String)>,
+    /// The last plan shown: its statement, and the plan as text.
+    plan: Option<(String, String)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -107,8 +113,41 @@ impl QueryTab {
             inspector: Inspector::default(),
             running: false,
             status: None,
+            failure: None,
+            plan: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The selection, else the statement under the cursor.
+    fn current_statement(&self, cx: &App) -> Option<String> {
+        let editor = self.editor.read(cx);
+        let text = editor.value().to_string();
+        let selection = editor.selected_range();
+        let sql = if !selection.is_empty() && text.get(selection.clone()).is_some() {
+            text[selection].to_string()
+        } else {
+            text[tm_sql::statement_at(&text, editor.cursor(), self.db.dialect())?].to_string()
+        };
+        let sql = sql.trim().trim_end_matches(';').trim().to_string();
+        (!sql.is_empty()).then_some(sql)
+    }
+
+    /// Fix with AI: the statement that failed, and the error.
+    fn ask_fix(&mut self, cx: &mut Context<Self>) {
+        if let Some((query, error)) = self.failure.clone() {
+            cx.emit(QueryTabEvent::Ask(super::assistant::Ask::Fix { query, error }));
+        }
+    }
+
+    /// Explain with AI: the statement under the cursor, with its plan when
+    /// the plan shown is that statement's.
+    fn ask_explain(&mut self, cx: &mut Context<Self>) {
+        let Some(query) = self.current_statement(cx) else {
+            return;
+        };
+        let plan = self.plan.as_ref().filter(|(sql, _)| *sql == query).map(|(_, plan)| plan.clone());
+        cx.emit(QueryTabEvent::Ask(super::assistant::Ask::Explain { query, plan }));
     }
 
     /// Put `sql` in the editor: in place of `replaces` where that is still
@@ -262,6 +301,7 @@ impl QueryTab {
         let statements = outcomes.len();
         let mut affected = 0;
         let mut error = None;
+        self.failure = None;
         let mut results = Vec::new();
         for (ix, (statement, outcome)) in outcomes.into_iter().enumerate() {
             match outcome {
@@ -286,6 +326,7 @@ impl QueryTab {
                 }
                 Ok(result) => affected += result.affected.unwrap_or(0),
                 Err(message) => {
+                    self.failure = Some((statement.trim().to_string(), message.clone()));
                     error = Some(if statements > 1 {
                         format!("Statement {}: {message}", ix + 1)
                     } else {
@@ -326,22 +367,9 @@ impl QueryTab {
         if self.running {
             return;
         }
-        let editor = self.editor.read(cx);
-        let text = editor.value().to_string();
-        let selection = editor.selected_range();
-        let dialect = self.db.dialect();
-        let sql = if !selection.is_empty() && text.get(selection.clone()).is_some() {
-            text[selection].to_string()
-        } else {
-            match tm_sql::statement_at(&text, editor.cursor(), dialect) {
-                Some(range) => text[range].to_string(),
-                None => return,
-            }
-        };
-        let sql = sql.trim().trim_end_matches(';').to_string();
-        if sql.is_empty() {
+        let Some(sql) = self.current_statement(cx) else {
             return;
-        }
+        };
         self.running = true;
         self.status = Some((true, "Explaining…".into()));
         cx.notify();
@@ -349,12 +377,16 @@ impl QueryTab {
         let task = cx.background_spawn(async move {
             let started = Instant::now();
             let result = db.explain(&sql).map_err(|e| super::error_text(&e));
-            (vec![(format!("EXPLAIN {sql}"), result)], started.elapsed())
+            let plan = result.as_ref().ok().map(|result| (sql.clone(), plan_text(result)));
+            (vec![(format!("EXPLAIN {sql}"), result)], started.elapsed(), plan)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (outcomes, elapsed) = task.await;
+            let (outcomes, elapsed, plan) = task.await;
             this.update_in(cx, |this, window, cx| {
                 this.running = false;
+                if plan.is_some() {
+                    this.plan = plan;
+                }
                 this.show_outcomes(outcomes, elapsed, window, cx);
                 cx.notify();
             })
@@ -503,6 +535,8 @@ impl QueryTab {
     }
 
     fn render_results(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // The assistant's buttons show once a provider is set.
+        let ai = AppState::settings(cx).ai.provider.is_some();
         let tabs = self
             .results
             .iter()
@@ -583,6 +617,16 @@ impl QueryTab {
                                 .on_click(cx.listener(|this, _, window, cx| this.explain(window, cx))),
                         )
                     })
+                    .when(!self.running && ai, |d| {
+                        d.child(
+                            Button::new("explain-ai")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Sparkles)
+                                .tooltip_with_action("Explain the query with AI", &ExplainWithAi, Some("QueryTab"))
+                                .on_click(cx.listener(|this, _, _, cx| this.ask_explain(cx))),
+                        )
+                    })
                     .when(self.db.dialect().is_sql(), |d| {
                         d.child(
                             Button::new("format")
@@ -640,11 +684,35 @@ impl QueryTab {
                                     let message = message.clone();
                                     move |window, cx| Tooltip::new(message.clone()).build(window, cx)
                                 })
-                                .child(message),
+                                // One line: some servers' errors span several.
+                                .child(message.split_whitespace().collect::<Vec<_>>().join(" ")),
+                        )
+                    })
+                    .when(ai && !self.running && self.failure.is_some() && self.status.as_ref().is_some_and(|(ok, _)| !ok), |d| {
+                        d.child(
+                            Button::new("fix-ai")
+                                .small()
+                                .ghost()
+                                .icon(IconName::Sparkles)
+                                .label("Fix with AI")
+                                .tooltip("Ask the assistant why it failed, and for a query that works")
+                                .on_click(cx.listener(|this, _, _, cx| this.ask_fix(cx))),
                         )
                     }),
             )
     }
+}
+
+/// A plan as text for the assistant: one line per row, cells apart.
+fn plan_text(result: &QueryResult) -> String {
+    let mut lines = Vec::new();
+    if result.columns.len() > 1 {
+        lines.push(result.columns.join(" | "));
+    }
+    for row in &result.rows {
+        lines.push(row.iter().map(|value| value.to_string()).collect::<Vec<_>>().join(" | "));
+    }
+    lines.join("\n")
 }
 
 /// Whether the text is a script that must reach the server whole: on
@@ -697,6 +765,7 @@ impl Render for QueryTab {
             }))
             .on_action(cx.listener(|this, _: &CancelQuery, _, cx| this.cancel(cx)))
             .on_action(cx.listener(|this, _: &Explain, window, cx| this.explain(window, cx)))
+            .on_action(cx.listener(|this, _: &ExplainWithAi, _, cx| this.ask_explain(cx)))
             .on_action(cx.listener(|this, _: &gpui_kit::component::input::Copy, window, cx| {
                 let copied = this.active_grid().is_some_and(|grid| super::grid::copy_cell(&grid, cx));
                 if !copied {

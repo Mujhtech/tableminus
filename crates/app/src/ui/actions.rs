@@ -93,6 +93,9 @@ actions!(
         CancelQuery,
         /// Show how the server would run the statement under the cursor.
         Explain,
+        /// Ask the assistant what the statement under the cursor does,
+        /// with its plan when shown.
+        ExplainWithAi,
     ]
 );
 
@@ -148,5 +151,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-s", SaveFavorite, Some("QueryTab")),
         KeyBinding::new("cmd-.", CancelQuery, Some("QueryTab")),
         KeyBinding::new("cmd-shift-e", Explain, Some("QueryTab")),
+        KeyBinding::new("cmd-alt-e", ExplainWithAi, Some("QueryTab")),
     ]);
 }

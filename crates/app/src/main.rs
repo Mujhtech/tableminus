@@ -143,6 +143,7 @@ fn menus() -> Vec<Menu> {
             items: vec![
                 MenuItem::action("Run All", RunAll),
                 MenuItem::action("Explain", Explain),
+                MenuItem::action("Explain with AI", ExplainWithAi),
                 MenuItem::action("Stop", CancelQuery),
                 MenuItem::action("Format SQL", FormatSql),
                 MenuItem::action("Save to Favorites", SaveFavorite),

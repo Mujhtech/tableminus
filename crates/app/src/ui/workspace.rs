@@ -872,8 +872,16 @@ impl Workspace {
         let config = self.config.clone();
         let schema = self.schema.clone();
         let tab = cx.new(|cx| QueryTab::new(db, config, schema, title, sql, window, cx));
-        self._subscriptions.push(cx.subscribe(&tab, |this, _, event, cx| match event {
+        self._subscriptions.push(cx.subscribe_in(&tab, window, |this, tab, event, window, cx| match event {
             QueryTabEvent::Saved => this.load_saved(cx),
+            QueryTabEvent::Ask(ask) => {
+                let ask = ask.clone();
+                this.show_inspector = true;
+                this.show_assistant = true;
+                let tab = tab.downgrade();
+                this.assistant.update(cx, |assistant, cx| assistant.ask(ask, tab, window, cx));
+                cx.notify();
+            }
         }));
         self.tabs.push(TabItem::Query(tab));
         let ix = self.tabs.len() - 1;
