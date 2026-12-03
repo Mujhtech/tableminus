@@ -84,14 +84,26 @@ impl AppView {
         cx.spawn_in(window, async move |this, cx| {
             for step in steps {
                 cx.background_executor().timer(dev::STEP).await;
-                let done = match step.strip_prefix("shot:") {
+                let pause = std::time::Duration::from_millis(400);
+                let done = if let Some(name) = step.strip_prefix("shot:") {
                     // Drawn outside any view's update: drawing reads them all.
-                    Some(name) => {
-                        cx.update(|window, cx| dev::draw(window, cx)).ok();
-                        cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
-                        cx.update(|window, cx| dev::shot(name, window, cx)).is_ok()
+                    cx.update(|window, cx| dev::draw(window, cx)).ok();
+                    cx.background_executor().timer(pause).await;
+                    cx.update(|window, cx| dev::shot(name, window, cx)).is_ok()
+                } else if let Some(name) = step.strip_prefix("shot-other:") {
+                    // Every other window (Preferences), as NAME-1.png, NAME-2.png….
+                    let here = cx.window_handle();
+                    let others: Vec<AnyWindowHandle> =
+                        cx.update(|_, cx| cx.windows()).unwrap_or_default().into_iter().filter(|h| *h != here).collect();
+                    for (ix, handle) in others.into_iter().enumerate() {
+                        let name = format!("{name}-{}", ix + 1);
+                        cx.update_window(handle, |_, window, cx| dev::draw(window, cx)).ok();
+                        cx.background_executor().timer(pause).await;
+                        cx.update_window(handle, |_, window, cx| dev::shot(&name, window, cx)).ok();
                     }
-                    None => this.update_in(cx, |this, window, cx| this.run_dev_step(&step, window, cx)).is_ok(),
+                    true
+                } else {
+                    this.update_in(cx, |this, window, cx| this.run_dev_step(&step, window, cx)).is_ok()
                 };
                 if !done {
                     return;
@@ -102,6 +114,10 @@ impl AppView {
     }
 
     fn run_dev_step(&mut self, step: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if step == "prefs" {
+            window.dispatch_action(Box::new(actions::OpenSettings), cx);
+            return;
+        }
         if let Some(message) = step.strip_prefix("toast:") {
             let note = match message.split_once(' ') {
                 Some(("error", rest)) => Toast::error(rest.to_string()),

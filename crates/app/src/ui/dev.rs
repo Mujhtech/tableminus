@@ -3,8 +3,9 @@
 //! apart, on whichever screen the window shows:
 //!
 //! - anywhere: `wait` (does nothing), `toast:[error |success ]MESSAGE`,
-//!   and `shot:NAME`, which writes the
-//!   window as `NAME.png` into `TM_SHOTS` (default: the current directory).
+//!   `prefs` (opens Preferences), and `shot:NAME`, which writes the
+//!   window as `NAME.png` into `TM_SHOTS` (default: the current directory);
+//!   `shot-other:NAME` writes the other windows as `NAME-1.png`….
 //!   Shots need the `shots` feature; they render the frame off screen, so the
 //!   window need not be visible.
 //! - connections screen: `picker`, `form`, `fold:GROUP` (see

@@ -51,8 +51,9 @@ without a mouse. A run with it does not bring the app forward.
 Steps are separated by `;` and run a moment apart:
 
 - anywhere: `wait` (does nothing), `toast:MESSAGE` (or `toast:error …`,
-  `toast:success …`), and `shot:NAME`, which writes the window as `NAME.png`
-  into `TM_SHOTS` (default: the current directory);
+  `toast:success …`), `prefs` (opens Preferences), and `shot:NAME`, which
+  writes the window as `NAME.png` into `TM_SHOTS` (default: the current
+  directory); `shot-other:NAME` writes the other windows as `NAME-1.png`…;
 - on the connections screen: `picker` opens the engine picker, `form` the
   first connection's form, `fold:GROUP` folds a group; `TM_DEV=settings` opens Preferences instead;
 - once a file or connection is open: `open:TABLE`, `structure`, `query:SQL`,
