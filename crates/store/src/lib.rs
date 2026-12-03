@@ -1,0 +1,495 @@
+//! What TableMinus remembers between launches: saved connections, query
+//! history and favourite queries, as JSON files in the config directory, and
+//! connection passwords in the system keychain.
+
+mod secrets;
+
+use std::{
+    collections::HashSet,
+    fs::{self, OpenOptions},
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context as _, Result};
+use serde::{Deserialize, Serialize};
+use tm_core::ConnectionConfig;
+
+pub use secrets::{Keychain, MemorySecrets, Secrets};
+
+const CONNECTIONS: &str = "connections.json";
+const HISTORY: &str = "history.jsonl";
+const FAVORITES: &str = "favorites.json";
+const SETTINGS: &str = "settings.json";
+/// History is trimmed back to this many entries when it grows past twice that.
+const HISTORY_LIMIT: usize = 5_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Preferences (TableMinus → Settings…).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub appearance: Appearance,
+    /// Rows per page in table tabs.
+    pub page_size: usize,
+    /// Ask before committing grid edits or running writes on every
+    /// connection, not only those tagged Production.
+    pub always_confirm: bool,
+    /// Editor and grid font size, in points.
+    pub font_size: u8,
+    /// Save queries that are run to the History list.
+    pub record_history: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            appearance: Appearance::System,
+            page_size: 300,
+            always_confirm: false,
+            font_size: 13,
+            record_history: true,
+        }
+    }
+}
+
+impl Settings {
+    /// Values within the ranges the app supports.
+    pub fn clamped(mut self) -> Self {
+        self.page_size = self.page_size.clamp(10, 100_000);
+        self.font_size = self.font_size.clamp(9, 24);
+        self
+    }
+}
+
+/// One query that was run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub connection_id: u64,
+    pub sql: String,
+    /// Seconds since the Unix epoch.
+    pub at: u64,
+    pub elapsed_ms: u64,
+    pub ok: bool,
+}
+
+impl HistoryEntry {
+    pub fn now(connection_id: u64, sql: impl Into<String>, elapsed_ms: u64, ok: bool) -> Self {
+        Self {
+            connection_id,
+            sql: sql.into(),
+            at: unix_now(),
+            elapsed_ms,
+            ok,
+        }
+    }
+}
+
+/// A saved query. `connection_id: None` makes it available everywhere.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Favorite {
+    pub id: u64,
+    pub name: String,
+    pub sql: String,
+    #[serde(default)]
+    pub connection_id: Option<u64>,
+}
+
+pub struct Store {
+    dir: PathBuf,
+    secrets: Box<dyn Secrets>,
+}
+
+impl Store {
+    /// The platform config directory (`~/Library/Application Support` on
+    /// macOS), with passwords in the system keychain.
+    pub fn open_default() -> Self {
+        let dir = dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("tableminus");
+        Self::at(dir, Box::new(Keychain::new("TableMinus")))
+    }
+
+    pub fn at(dir: impl Into<PathBuf>, secrets: Box<dyn Secrets>) -> Self {
+        Self {
+            dir: dir.into(),
+            secrets,
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    fn read_json<T: for<'de> Deserialize<'de> + Default>(&self, name: &str) -> T {
+        fs::read_to_string(self.path(name))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// Write via a temporary file and rename, so a crash never leaves half a file.
+    fn write_json<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+        fs::create_dir_all(&self.dir)
+            .with_context(|| format!("creating {}", self.dir.display()))?;
+        let path = self.path(name);
+        let temp = path.with_extension("tmp");
+        fs::write(&temp, serde_json::to_string_pretty(value)?)?;
+        fs::rename(&temp, &path)?;
+        Ok(())
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.read_json::<Settings>(SETTINGS).clamped()
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> Result<()> {
+        self.write_json(SETTINGS, &settings.clone().clamped())
+    }
+
+    /// Saved connections with their passwords filled in.
+    pub fn connections(&self) -> Vec<ConnectionConfig> {
+        let mut connections: Vec<ConnectionConfig> = self.read_json(CONNECTIONS);
+        for connection in &mut connections {
+            // A password still in the file predates the keychain; keep it,
+            // and the next save moves it.
+            if connection.password.is_empty() {
+                connection.password = self.secrets.get(&account(connection.id)).unwrap_or_default();
+            }
+            if let Some(ssh) = &mut connection.ssh {
+                ssh.password = self.secrets.get(&ssh_account(connection.id)).unwrap_or_default();
+            }
+        }
+        connections
+    }
+
+    /// Save connections. Passwords go to the keychain; if that fails, a
+    /// password stays in the file so it isn't lost.
+    pub fn save_connections(&self, connections: &[ConnectionConfig]) -> Result<()> {
+        let previous: HashSet<u64> = self
+            .read_json::<Vec<ConnectionConfig>>(CONNECTIONS)
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        let mut on_disk = Vec::with_capacity(connections.len());
+        for connection in connections {
+            let mut stored = connection.clone();
+            let saved = if connection.password.is_empty() {
+                self.secrets.delete(&account(connection.id));
+                true
+            } else {
+                self.secrets.set(&account(connection.id), &connection.password).is_ok()
+            };
+            if saved {
+                stored.password.clear();
+            }
+            // The SSH password is never written to the file (serde skips
+            // it); without a keychain it is asked for again.
+            match connection.ssh.as_ref().map(|s| s.password.as_str()) {
+                Some(password) if !password.is_empty() => {
+                    self.secrets.set(&ssh_account(connection.id), password).ok();
+                }
+                _ => self.secrets.delete(&ssh_account(connection.id)),
+            }
+            on_disk.push(stored);
+        }
+        let current: HashSet<u64> = connections.iter().map(|c| c.id).collect();
+        for removed in previous.difference(&current) {
+            self.secrets.delete(&account(*removed));
+            self.secrets.delete(&ssh_account(*removed));
+        }
+        self.write_json(CONNECTIONS, &on_disk)
+    }
+
+    /// Write connections to a file to move them to another Mac. Passwords
+    /// stay behind in the keychain.
+    pub fn export_connections(&self, connections: &[ConnectionConfig], path: &Path) -> Result<()> {
+        let bare: Vec<ConnectionConfig> = connections
+            .iter()
+            .map(|c| ConnectionConfig {
+                password: String::new(),
+                ..c.clone()
+            })
+            .collect();
+        fs::write(path, serde_json::to_string_pretty(&ExportFile { tableminus: 1, connections: bare })?)
+            .with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// Read connections exported by [`export_connections`](Self::export_connections)
+    /// (or a bare JSON array of them), with fresh ids so they never replace
+    /// existing ones.
+    pub fn read_exported(path: &Path) -> Result<Vec<ConnectionConfig>> {
+        let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut connections = match serde_json::from_str::<ExportFile>(&text) {
+            Ok(file) => file.connections,
+            Err(_) => serde_json::from_str::<Vec<ConnectionConfig>>(&text)
+                .context("not a TableMinus connections file")?,
+        };
+        let base = new_id();
+        for (ix, connection) in connections.iter_mut().enumerate() {
+            connection.id = base + ix as u64;
+            connection.password.clear();
+        }
+        Ok(connections)
+    }
+
+    pub fn record_history(&self, entry: &HistoryEntry) -> Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let path = self.path(HISTORY);
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        writeln!(file, "{}", serde_json::to_string(entry)?)?;
+        drop(file);
+
+        let entries = self.all_history();
+        if entries.len() > HISTORY_LIMIT * 2 {
+            self.rewrite_history(&entries[entries.len() - HISTORY_LIMIT..])?;
+        }
+        Ok(())
+    }
+
+    fn all_history(&self) -> Vec<HistoryEntry> {
+        let Ok(file) = fs::File::open(self.path(HISTORY)) else {
+            return Vec::new();
+        };
+        BufReader::new(file)
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|line| serde_json::from_str(&line).ok())
+            .collect()
+    }
+
+    fn rewrite_history(&self, entries: &[HistoryEntry]) -> Result<()> {
+        let path = self.path(HISTORY);
+        let temp = path.with_extension("tmp");
+        let mut text = String::new();
+        for entry in entries {
+            text.push_str(&serde_json::to_string(entry)?);
+            text.push('\n');
+        }
+        fs::write(&temp, text)?;
+        fs::rename(temp, path)?;
+        Ok(())
+    }
+
+    /// A connection's history, newest first.
+    pub fn history(&self, connection_id: u64, limit: usize) -> Vec<HistoryEntry> {
+        let mut entries: Vec<HistoryEntry> = self
+            .all_history()
+            .into_iter()
+            .filter(|e| e.connection_id == connection_id)
+            .collect();
+        entries.reverse();
+        entries.truncate(limit);
+        entries
+    }
+
+    pub fn clear_history(&self, connection_id: u64) -> Result<()> {
+        let keep: Vec<HistoryEntry> = self
+            .all_history()
+            .into_iter()
+            .filter(|e| e.connection_id != connection_id)
+            .collect();
+        self.rewrite_history(&keep)
+    }
+
+    /// Favourites for a connection: its own plus the global ones.
+    pub fn favorites(&self, connection_id: u64) -> Vec<Favorite> {
+        self.read_json::<Vec<Favorite>>(FAVORITES)
+            .into_iter()
+            .filter(|f| f.connection_id.is_none_or(|id| id == connection_id))
+            .collect()
+    }
+
+    /// Add a favourite, or replace the one with the same id.
+    pub fn save_favorite(&self, favorite: Favorite) -> Result<()> {
+        let mut all: Vec<Favorite> = self.read_json(FAVORITES);
+        match all.iter_mut().find(|f| f.id == favorite.id) {
+            Some(existing) => *existing = favorite,
+            None => all.push(favorite),
+        }
+        self.write_json(FAVORITES, &all)
+    }
+
+    pub fn delete_favorite(&self, id: u64) -> Result<()> {
+        let mut all: Vec<Favorite> = self.read_json(FAVORITES);
+        all.retain(|f| f.id != id);
+        self.write_json(FAVORITES, &all)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ExportFile {
+    /// Format version.
+    tableminus: u32,
+    connections: Vec<ConnectionConfig>,
+}
+
+fn account(id: u64) -> String {
+    format!("connection-{id}")
+}
+
+fn ssh_account(id: u64) -> String {
+    format!("connection-{id}-ssh")
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+/// A fresh id for a connection or favourite: milliseconds since the epoch.
+pub fn new_id() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use tm_core::Driver;
+
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path(), Box::new(MemorySecrets::default()));
+        (dir, store)
+    }
+
+    #[test]
+    fn settings_round_trip_and_fill_in_defaults() {
+        let (dir, store) = store();
+        assert_eq!(store.settings(), Settings::default());
+        let settings = Settings { page_size: 5, appearance: Appearance::Dark, ..Settings::default() };
+        store.save_settings(&settings).unwrap();
+        assert_eq!(store.settings().page_size, 10, "clamped");
+        assert_eq!(store.settings().appearance, Appearance::Dark);
+        // A file from an older version, missing fields.
+        std::fs::write(dir.path().join(SETTINGS), r#"{"page_size": 50}"#).unwrap();
+        assert_eq!(store.settings(), Settings { page_size: 50, ..Settings::default() });
+    }
+
+    fn connection(id: u64, password: &str) -> ConnectionConfig {
+        ConnectionConfig {
+            id,
+            name: format!("db{id}"),
+            password: password.into(),
+            ..ConnectionConfig::new(Driver::Postgres)
+        }
+    }
+
+    #[test]
+    fn passwords_live_in_secrets_not_the_file() {
+        let (_dir, store) = store();
+        store
+            .save_connections(&[connection(1, "hunter2"), connection(2, "")])
+            .unwrap();
+        let file = fs::read_to_string(store.path(CONNECTIONS)).unwrap();
+        assert!(!file.contains("hunter2"));
+        let loaded = store.connections();
+        assert_eq!(loaded[0].password, "hunter2");
+        assert_eq!(loaded[1].password, "");
+    }
+
+    #[test]
+    fn removing_a_connection_forgets_its_password() {
+        let (_dir, store) = store();
+        store.save_connections(&[connection(1, "a"), connection(2, "b")]).unwrap();
+        store.save_connections(&[connection(2, "b")]).unwrap();
+        assert_eq!(store.secrets.get("connection-1"), None);
+        assert_eq!(store.secrets.get("connection-2").as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn ssh_passwords_live_in_secrets_too() {
+        let (_dir, store) = store();
+        let mut c = connection(3, "db");
+        c.ssh = Some(tm_core::SshConfig {
+            host: "bastion".into(),
+            password: "tunnelpw".into(),
+            ..Default::default()
+        });
+        store.save_connections(&[c.clone()]).unwrap();
+        let file = fs::read_to_string(store.path(CONNECTIONS)).unwrap();
+        assert!(!file.contains("tunnelpw"), "{file}");
+        assert_eq!(store.connections()[0].ssh.as_ref().unwrap().password, "tunnelpw");
+        store.save_connections(&[]).unwrap();
+        assert_eq!(store.secrets.get("connection-3-ssh"), None);
+    }
+
+    #[test]
+    fn exports_connections_without_passwords() {
+        let (dir, store) = store();
+        let path = dir.path().join("export.json");
+        store.export_connections(&[connection(1, "secret")], &path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("secret"));
+        let imported = Store::read_exported(&path).unwrap();
+        assert_eq!(imported[0].name, "db1");
+        assert_ne!(imported[0].id, 1);
+        assert!(Store::read_exported(&dir.path().join("missing.json")).is_err());
+    }
+
+    #[test]
+    fn plaintext_passwords_from_old_files_migrate() {
+        let (_dir, store) = store();
+        store
+            .write_json(CONNECTIONS, &vec![connection(7, "old")])
+            .unwrap();
+        let loaded = store.connections();
+        assert_eq!(loaded[0].password, "old");
+        store.save_connections(&loaded).unwrap();
+        let file = fs::read_to_string(store.path(CONNECTIONS)).unwrap();
+        assert!(!file.contains("old\""));
+        assert_eq!(store.connections()[0].password, "old");
+    }
+
+    #[test]
+    fn history_is_per_connection_newest_first() {
+        let (_dir, store) = store();
+        store.record_history(&HistoryEntry::now(1, "SELECT 1", 3, true)).unwrap();
+        store.record_history(&HistoryEntry::now(2, "SELECT 2", 3, true)).unwrap();
+        store.record_history(&HistoryEntry::now(1, "SELECT 3", 3, false)).unwrap();
+        let history = store.history(1, 10);
+        assert_eq!(
+            history.iter().map(|e| e.sql.as_str()).collect::<Vec<_>>(),
+            vec!["SELECT 3", "SELECT 1"]
+        );
+        store.clear_history(1).unwrap();
+        assert!(store.history(1, 10).is_empty());
+        assert_eq!(store.history(2, 10).len(), 1);
+    }
+
+    #[test]
+    fn favorites_global_and_per_connection() {
+        let (_dir, store) = store();
+        let favorite = |id, connection_id| Favorite {
+            id,
+            name: format!("q{id}"),
+            sql: "SELECT 1".into(),
+            connection_id,
+        };
+        store.save_favorite(favorite(1, None)).unwrap();
+        store.save_favorite(favorite(2, Some(10))).unwrap();
+        store.save_favorite(favorite(3, Some(11))).unwrap();
+        let ids = |list: Vec<Favorite>| list.into_iter().map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!(ids(store.favorites(10)), vec![1, 2]);
+        store.delete_favorite(1).unwrap();
+        assert_eq!(ids(store.favorites(11)), vec![3]);
+    }
+}
