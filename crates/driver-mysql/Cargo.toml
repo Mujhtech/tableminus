@@ -1,0 +1,12 @@
+[package]
+name = "tm-driver-mysql"
+description = "mysql driver for TableMinus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+mysql.workspace = true
+tm-core.workspace = true
+tm-sql.workspace = true

@@ -1,0 +1,511 @@
+//! MySQL and MariaDB driver (pure Rust client, text protocol).
+
+use std::{sync::Mutex, time::Instant};
+
+use anyhow::{Context as _, Result};
+use mysql::{
+    Conn, Opts, OptsBuilder, SslOpts, TxOpts,
+    consts::ColumnType,
+    prelude::Queryable,
+};
+use tm_core::{
+    ColumnInfo, ConnectionConfig, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, ObjectKind, QueryResult,
+    TableInfo, TableKind, TableStats, TriggerInfo, Value,
+};
+
+/// `character_set` of binary columns (BLOB, VARBINARY, BINARY).
+const BINARY_CHARSET: u16 = 63;
+
+pub struct Mysql {
+    conn: Mutex<Conn>,
+    opts: Opts,
+    connection_id: u32,
+}
+
+impl Mysql {
+    pub fn connect(config: &ConnectionConfig) -> Result<Self> {
+        let host = if config.host.is_empty() {
+            "127.0.0.1"
+        } else {
+            &config.host
+        };
+        let builder = OptsBuilder::new()
+            .ip_or_hostname(Some(host))
+            .tcp_port(if config.port == 0 { 3306 } else { config.port })
+            .user(Some(&config.user))
+            .pass((!config.password.is_empty()).then_some(&config.password))
+            .db_name((!config.database.is_empty()).then_some(&config.database))
+            .tcp_connect_timeout(Some(std::time::Duration::from_secs(10)));
+        let ssl = ssl_opts(config)?;
+        let opts: Opts = builder.clone().ssl_opts(ssl.clone()).into();
+        let conn = match Conn::new(opts.clone()) {
+            Ok(conn) => conn,
+            // `prefer`: TLS when the server has it, as libmysqlclient does.
+            Err(_) if config.option("sslmode") == "prefer" => {
+                let plain: Opts = builder.ssl_opts(None::<SslOpts>).into();
+                let conn = Conn::new(plain.clone()).context("connecting to MySQL")?;
+                return Ok(Self {
+                    connection_id: conn.connection_id(),
+                    conn: Mutex::new(conn),
+                    opts: plain,
+                });
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context("connecting to MySQL")),
+        };
+        Ok(Self {
+            connection_id: conn.connection_id(),
+            conn: Mutex::new(conn),
+            opts,
+        })
+    }
+}
+
+/// TLS as `sslmode` asks: off unless set; `prefer` and `require` encrypt
+/// without checking the certificate, `verify` checks it (against
+/// `sslrootcert` when given).
+fn ssl_opts(config: &ConnectionConfig) -> Result<Option<SslOpts>> {
+    let root = config.option("sslrootcert");
+    let opts = |verify: bool| {
+        let mut opts = SslOpts::default()
+            .with_danger_accept_invalid_certs(!verify)
+            .with_danger_skip_domain_validation(!verify);
+        if !root.is_empty() {
+            opts = opts.with_root_cert_path(Some(std::path::PathBuf::from(root)));
+        }
+        opts
+    };
+    Ok(match config.option("sslmode") {
+        "" | "disable" | "disabled" => None,
+        "prefer" | "preferred" | "require" | "required" => Some(opts(false)),
+        "verify" | "verify-ca" | "verify-full" | "verify_identity" => Some(opts(true)),
+        other => anyhow::bail!("unknown sslmode {other:?} (use disable, prefer, require or verify)"),
+    })
+}
+
+fn decode(value: mysql::Value, column: &mysql::Column) -> Value {
+    use ColumnType::*;
+    match value {
+        mysql::Value::NULL => Value::Null,
+        mysql::Value::Bytes(bytes) => match column.column_type() {
+            MYSQL_TYPE_TINY | MYSQL_TYPE_SHORT | MYSQL_TYPE_INT24 | MYSQL_TYPE_LONG
+            | MYSQL_TYPE_LONGLONG | MYSQL_TYPE_YEAR => std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .map(Value::Int)
+                // UNSIGNED BIGINT past i64::MAX stays exact as text.
+                .unwrap_or_else(|| Value::Text(String::from_utf8_lossy(&bytes).into_owned())),
+            MYSQL_TYPE_FLOAT | MYSQL_TYPE_DOUBLE => std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .map(Value::Float)
+                .unwrap_or_else(|| Value::Text(String::from_utf8_lossy(&bytes).into_owned())),
+            MYSQL_TYPE_BLOB | MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_MEDIUM_BLOB
+            | MYSQL_TYPE_LONG_BLOB | MYSQL_TYPE_VAR_STRING | MYSQL_TYPE_STRING
+            | MYSQL_TYPE_VARCHAR | MYSQL_TYPE_GEOMETRY | MYSQL_TYPE_BIT
+                if column.character_set() == BINARY_CHARSET =>
+            {
+                Value::Blob(bytes)
+            }
+            _ => Value::Text(String::from_utf8_lossy(&bytes).into_owned()),
+        },
+        mysql::Value::Int(v) => Value::Int(v),
+        mysql::Value::UInt(v) => i64::try_from(v)
+            .map(Value::Int)
+            .unwrap_or_else(|_| Value::Text(v.to_string())),
+        mysql::Value::Float(v) => Value::Float(v as f64),
+        mysql::Value::Double(v) => Value::Float(v),
+        other => Value::Text(other.as_sql(true).trim_matches('\'').to_string()),
+    }
+}
+
+impl Database for Mysql {
+    fn dialect(&self) -> Dialect {
+        Dialect::Mysql
+    }
+
+    fn tables(&self) -> Result<Vec<TableInfo>> {
+        let mut conn = self.conn.lock().unwrap();
+        let rows: Vec<(String, String)> = conn.query(
+            "SELECT CAST(TABLE_NAME AS CHAR), CAST(TABLE_TYPE AS CHAR) \
+             FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() \
+             ORDER BY TABLE_TYPE = 'VIEW', TABLE_NAME",
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|(name, kind)| TableInfo {
+                schema: None,
+                name,
+                kind: if kind == "VIEW" {
+                    TableKind::View
+                } else {
+                    TableKind::Table
+                },
+            })
+            .collect())
+    }
+
+    fn columns(&self, table: &TableInfo) -> Result<Vec<ColumnInfo>> {
+        let mut conn = self.conn.lock().unwrap();
+        let rows: Vec<(String, String, String, Option<String>, String)> = conn.exec(
+            "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), \
+                    CAST(IS_NULLABLE AS CHAR), CAST(COLUMN_DEFAULT AS CHAR), CAST(COLUMN_KEY AS CHAR) \
+             FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ? \
+             ORDER BY ORDINAL_POSITION",
+            (table.schema.clone(), table.name.clone()),
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|(name, data_type, nullable, default, key)| ColumnInfo {
+                name,
+                data_type,
+                nullable: nullable == "YES",
+                default,
+                primary_key: key == "PRI",
+            })
+            .collect())
+    }
+
+    fn indexes(&self, table: &TableInfo) -> Result<Vec<IndexInfo>> {
+        let mut conn = self.conn.lock().unwrap();
+        let rows: Vec<(String, i64, String)> = conn.exec(
+            "SELECT CAST(INDEX_NAME AS CHAR), NON_UNIQUE, \
+                    CAST(COALESCE(COLUMN_NAME, '<expression>') AS CHAR) \
+             FROM information_schema.STATISTICS \
+             WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ? \
+             ORDER BY INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME, SEQ_IN_INDEX",
+            (table.schema.clone(), table.name.clone()),
+        )?;
+        let mut indexes: Vec<IndexInfo> = Vec::new();
+        for (name, non_unique, column) in rows {
+            match indexes.last_mut() {
+                Some(index) if index.name == name => index.columns.push(column),
+                _ => indexes.push(IndexInfo {
+                    primary: name == "PRIMARY",
+                    name,
+                    columns: vec![column],
+                    unique: non_unique == 0,
+                }),
+            }
+        }
+        Ok(indexes)
+    }
+
+    fn foreign_keys(&self, table: &TableInfo) -> Result<Vec<ForeignKey>> {
+        let mut conn = self.conn.lock().unwrap();
+        let rows: Vec<(String, String, String, String, String, String, String)> = conn.exec(
+            "SELECT CAST(k.CONSTRAINT_NAME AS CHAR), CAST(k.COLUMN_NAME AS CHAR), \
+                    CAST(k.REFERENCED_TABLE_SCHEMA AS CHAR), CAST(k.REFERENCED_TABLE_NAME AS CHAR), \
+                    CAST(k.REFERENCED_COLUMN_NAME AS CHAR), \
+                    CAST(r.UPDATE_RULE AS CHAR), CAST(r.DELETE_RULE AS CHAR) \
+             FROM information_schema.KEY_COLUMN_USAGE k \
+             JOIN information_schema.REFERENTIAL_CONSTRAINTS r \
+               ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
+              AND r.TABLE_NAME = k.TABLE_NAME \
+             WHERE k.TABLE_SCHEMA = COALESCE(?, DATABASE()) AND k.TABLE_NAME = ? \
+               AND k.REFERENCED_TABLE_NAME IS NOT NULL \
+             ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION",
+            (table.schema.clone(), table.name.clone()),
+        )?;
+        let current = conn.query_first::<Option<String>, _>("SELECT DATABASE()")?.flatten();
+        let mut keys: Vec<ForeignKey> = Vec::new();
+        for (name, column, ref_schema, ref_table, ref_column, on_update, on_delete) in rows {
+            match keys.last_mut() {
+                Some(key) if key.name == name => {
+                    key.columns.push(column);
+                    key.ref_columns.push(ref_column);
+                }
+                _ => {
+                    let action = |rule: String| {
+                        (rule != "NO ACTION" && rule != "RESTRICT").then_some(rule)
+                    };
+                    keys.push(ForeignKey {
+                        name,
+                        columns: vec![column],
+                        ref_table: TableInfo {
+                            // Same database: leave the schema out, as tables() does.
+                            schema: (Some(&ref_schema) != current.as_ref()).then_some(ref_schema),
+                            ..TableInfo::new(ref_table)
+                        },
+                        ref_columns: vec![ref_column],
+                        on_update: action(on_update),
+                        on_delete: action(on_delete),
+                    })
+                }
+            }
+        }
+        Ok(keys)
+    }
+
+    fn ddl(&self, table: &TableInfo) -> Result<Option<String>> {
+        let mut conn = self.conn.lock().unwrap();
+        let sql = format!("SHOW CREATE TABLE {}", Dialect::Mysql.qualified(table));
+        // Tables answer (name, ddl); views (name, ddl, charset, collation).
+        let row: Option<mysql::Row> = conn.query_first(sql)?;
+        Ok(row
+            .and_then(|row| row.get_opt::<String, _>(1).and_then(|v| v.ok()))
+            .map(|ddl| format!("{ddl};")))
+    }
+
+    fn triggers(&self, table: &TableInfo) -> Result<Vec<TriggerInfo>> {
+        let mut conn = self.conn.lock().unwrap();
+        let rows: Vec<(String, String, String)> = conn.exec(
+            "SELECT CAST(TRIGGER_NAME AS CHAR), CAST(ACTION_TIMING AS CHAR), CAST(EVENT_MANIPULATION AS CHAR) \
+             FROM information_schema.TRIGGERS \
+             WHERE EVENT_OBJECT_SCHEMA = COALESCE(?, DATABASE()) AND EVENT_OBJECT_TABLE = ? \
+             ORDER BY ACTION_ORDER",
+            (table.schema.clone(), table.name.clone()),
+        )?;
+        let mut triggers = Vec::new();
+        for (name, timing, event) in rows {
+            let qualified = Dialect::Mysql.qualified(&TableInfo {
+                schema: table.schema.clone(),
+                ..TableInfo::new(name.clone())
+            });
+            // (Trigger, sql_mode, SQL Original Statement, …)
+            let row: Option<mysql::Row> = conn.query_first(format!("SHOW CREATE TRIGGER {qualified}")).ok().flatten();
+            triggers.push(TriggerInfo {
+                definition: row.and_then(|r| r.get_opt::<String, _>(2).and_then(|v| v.ok())).map(|d| format!("{d};")),
+                name,
+                timing: format!("{timing} {event}"),
+            });
+        }
+        Ok(triggers)
+    }
+
+    /// InnoDB's row count is an estimate; small tables are counted exactly.
+    fn stats(&self, table: &TableInfo) -> Result<TableStats> {
+        let row: Option<(Option<u64>, Option<u64>, Option<String>, Option<String>, Option<String>)> = {
+            let mut conn = self.conn.lock().unwrap();
+            conn.exec_first(
+                "SELECT TABLE_ROWS, DATA_LENGTH + INDEX_LENGTH, CAST(TABLE_COMMENT AS CHAR), \
+                        CAST(ENGINE AS CHAR), CAST(TABLE_COLLATION AS CHAR) \
+                 FROM information_schema.TABLES WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ?",
+                (table.schema.clone(), table.name.clone()),
+            )?
+        };
+        let Some((rows, size, comment, engine, collation)) = row else {
+            anyhow::bail!("table {} not found", table.display_name());
+        };
+        let (rows, estimated) = match rows {
+            Some(n) if n >= 10_000 => (n, true),
+            _ => (self.count(table, None)?, false),
+        };
+        let mut extra = Vec::new();
+        if let Some(engine) = engine {
+            extra.push(("Engine".into(), engine));
+        }
+        if let Some(collation) = collation {
+            extra.push(("Collation".into(), collation));
+        }
+        Ok(TableStats {
+            rows: Some(rows),
+            estimated,
+            size_bytes: size,
+            comment: comment.filter(|c| !c.is_empty() && c != "VIEW"),
+            extra,
+        })
+    }
+
+    fn databases(&self) -> Result<Vec<String>> {
+        let mut conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query::<String, _>("SELECT CAST(SCHEMA_NAME AS CHAR) FROM information_schema.SCHEMATA ORDER BY 1")?
+            .into_iter()
+            .filter(|name| !matches!(name.as_str(), "information_schema" | "performance_schema" | "sys" | "mysql"))
+            .collect())
+    }
+
+    fn objects(&self) -> Result<Vec<ObjectInfo>> {
+        let mut conn = self.conn.lock().unwrap();
+        let rows: Vec<(String, String, String)> = conn.query(
+            "SELECT CAST(r.ROUTINE_NAME AS CHAR), CAST(r.ROUTINE_TYPE AS CHAR), \
+                    COALESCE((SELECT CAST(GROUP_CONCAT(CONCAT(p.PARAMETER_NAME, ' ', p.DTD_IDENTIFIER) \
+                                          ORDER BY p.ORDINAL_POSITION SEPARATOR ', ') AS CHAR) \
+                              FROM information_schema.PARAMETERS p \
+                              WHERE p.SPECIFIC_SCHEMA = r.ROUTINE_SCHEMA AND p.SPECIFIC_NAME = r.SPECIFIC_NAME \
+                                AND p.ORDINAL_POSITION > 0), '') \
+             FROM information_schema.ROUTINES r WHERE r.ROUTINE_SCHEMA = DATABASE() ORDER BY 1",
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|(name, kind, args)| ObjectInfo {
+                schema: None,
+                kind: if kind == "PROCEDURE" { ObjectKind::Procedure } else { ObjectKind::Function },
+                id: kind,
+                name,
+                signature: format!("({args})"),
+            })
+            .collect())
+    }
+
+    fn object_definition(&self, object: &ObjectInfo) -> Result<Option<String>> {
+        let mut conn = self.conn.lock().unwrap();
+        let sql = format!("SHOW CREATE {} {}", object.id, Dialect::Mysql.quote_ident(&object.name));
+        // (name, sql_mode, Create Function, …)
+        let row: Option<mysql::Row> = conn.query_first(sql)?;
+        Ok(row
+            .and_then(|r| r.get_opt::<Option<String>, _>(2).and_then(|v| v.ok()).flatten())
+            .map(|d| format!("{d};")))
+    }
+
+    fn execute(&self, sql: &str) -> Result<QueryResult> {
+        let started = Instant::now();
+        let mut conn = self.conn.lock().unwrap();
+        let mut last = QueryResult::default();
+        let mut affected = 0;
+        // MySQL takes one statement per query unless multi-statements is
+        // negotiated, so run them one at a time.
+        for range in tm_sql::split(sql, Dialect::Mysql) {
+            let mut result = conn.query_iter(&sql[range])?;
+            while let Some(set) = result.iter() {
+                let columns: Vec<mysql::Column> = set.columns().as_ref().to_vec();
+                affected += set.affected_rows();
+                let mut rows = Vec::new();
+                for row in set {
+                    let row = row?;
+                    rows.push(
+                        row.unwrap()
+                            .into_iter()
+                            .zip(&columns)
+                            .map(|(value, column)| decode(value, column))
+                            .collect(),
+                    );
+                }
+                if !columns.is_empty() {
+                    last = QueryResult {
+                        columns: columns.iter().map(|c| c.name_str().into_owned()).collect(),
+                        rows,
+                        affected: None,
+                        elapsed: Default::default(),
+                    };
+                }
+            }
+        }
+        if !last.has_rows() {
+            last.affected = Some(affected);
+        }
+        last.elapsed = started.elapsed();
+        Ok(last)
+    }
+
+    fn execute_in_transaction(&self, statements: &[String]) -> Result<u64> {
+        let mut conn = self.conn.lock().unwrap();
+        let mut tx = conn.start_transaction(TxOpts::default())?;
+        let mut affected = 0;
+        for statement in statements {
+            tx.query_drop(statement)
+                .with_context(|| format!("running {statement}"))?;
+            affected += tx.affected_rows();
+        }
+        tx.commit()?;
+        Ok(affected)
+    }
+
+    /// `KILL QUERY` from a second connection, the only way MySQL offers.
+    fn cancel(&self) -> Result<()> {
+        let mut killer = Conn::new(self.opts.clone())?;
+        killer.query_drop(format!("KILL QUERY {}", self.connection_id))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs against a real server when `TM_TEST_MYSQL` holds a URL such as
+    /// `mysql://root:secret@127.0.0.1:3306/test`.
+    #[test]
+    fn round_trip_against_a_live_server() {
+        let Some(url) = std::env::var("TM_TEST_MYSQL").ok() else {
+            return;
+        };
+        let config = ConnectionConfig::from_url(&url).unwrap();
+        let db = Mysql::connect(&config).unwrap();
+        db.execute(
+            "DROP TABLE IF EXISTS tm_test; \
+             CREATE TABLE tm_test (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(20) NOT NULL, \
+               price DECIMAL(8,2), ratio DOUBLE, data VARBINARY(8), big BIGINT UNSIGNED); \
+             INSERT INTO tm_test (name, price, ratio, data, big) VALUES \
+               ('a', 12.50, 0.5, X'0102', 18446744073709551615), ('b', NULL, NULL, NULL, 1)",
+        )
+        .unwrap();
+        let table = TableInfo::new("tm_test");
+        let page = db.page(&table, None, Some(("id", true)), 10, 0).unwrap();
+        assert_eq!(
+            page.rows[0],
+            vec![
+                Value::Int(1),
+                Value::from("a"),
+                Value::from("12.50"),
+                Value::Float(0.5),
+                Value::Blob(vec![1, 2]),
+                Value::from("18446744073709551615"),
+            ]
+        );
+        assert_eq!(db.count(&table, Some("price IS NULL")).unwrap(), 1);
+        let columns = db.columns(&table).unwrap();
+        assert!(columns[0].primary_key && !columns[1].nullable);
+        assert_eq!(columns[2].data_type, "decimal(8,2)");
+        assert!(db.tables().unwrap().iter().any(|t| t.name == "tm_test"));
+        assert!(
+            db.execute_in_transaction(&[
+                "UPDATE tm_test SET name = 'z'".into(),
+                "INSERT INTO missing VALUES (1)".into()
+            ])
+            .is_err()
+        );
+        let names = db.execute("SELECT name FROM tm_test ORDER BY id").unwrap();
+        assert_eq!(names.rows[0][0], Value::from("a"));
+        let result = db.execute("UPDATE tm_test SET ratio = 1").unwrap();
+        assert_eq!(result.affected, Some(2));
+
+        db.execute(
+            "DROP TABLE IF EXISTS tm_test_child; \
+             CREATE TABLE tm_test_child (id INT PRIMARY KEY, parent INT, code VARCHAR(10) UNIQUE, \
+               KEY parent_code (parent, code), \
+               CONSTRAINT child_parent FOREIGN KEY (parent) REFERENCES tm_test (id) ON DELETE CASCADE)",
+        )
+        .unwrap();
+        let child = TableInfo::new("tm_test_child");
+        let indexes = db.indexes(&child).unwrap();
+        assert!(indexes[0].primary && indexes[0].columns == ["id"]);
+        let named = indexes.iter().find(|i| i.name == "parent_code").unwrap();
+        assert_eq!(named.columns, vec!["parent", "code"]);
+        assert!(indexes.iter().any(|i| i.unique && i.columns == ["code"]));
+        let keys = db.foreign_keys(&child).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].ref_table, TableInfo::new("tm_test"));
+        assert_eq!(keys[0].ref_columns, vec!["id"]);
+        assert_eq!(keys[0].on_delete.as_deref(), Some("CASCADE"));
+        let ddl = db.ddl(&child).unwrap().unwrap();
+        assert!(ddl.starts_with("CREATE TABLE `tm_test_child`"), "{ddl}");
+
+        db.execute("DROP TRIGGER IF EXISTS tm_trg; CREATE TRIGGER tm_trg BEFORE INSERT ON tm_test_child FOR EACH ROW SET NEW.code = UPPER(NEW.code)").unwrap();
+        let triggers = db.triggers(&child).unwrap();
+        assert_eq!(triggers[0].timing, "BEFORE INSERT");
+        assert!(triggers[0].definition.as_deref().unwrap().contains("UPPER(NEW.code)"));
+        db.execute("DROP FUNCTION IF EXISTS tm_add; CREATE FUNCTION tm_add(a INT, b INT) RETURNS INT DETERMINISTIC RETURN a + b").unwrap();
+        let objects = db.objects().unwrap();
+        let add = objects.iter().find(|o| o.name == "tm_add").unwrap();
+        assert_eq!((add.kind, add.signature.as_str()), (ObjectKind::Function, "(a int, b int)"));
+        assert!(db.object_definition(add).unwrap().unwrap().contains("RETURN a + b"));
+        db.execute("DROP FUNCTION tm_add").unwrap();
+        let stats = db.stats(&table).unwrap();
+        assert_eq!(stats.rows, Some(2));
+        assert!(stats.extra.iter().any(|(k, v)| k == "Engine" && v == "InnoDB"));
+        assert!(db.databases().unwrap().contains(&config.database));
+        assert!(!db.explain("SELECT * FROM tm_test WHERE id = 1").unwrap().rows.is_empty());
+        db.execute("DROP TABLE tm_test_child; DROP TABLE tm_test").unwrap();
+
+        // MySQL 8 makes a self-signed certificate: `require` encrypts.
+        let mut tls = config.clone();
+        tls.options.insert("sslmode".into(), "require".into());
+        let secure = Mysql::connect(&tls).unwrap();
+        let cipher = secure.execute("SHOW STATUS LIKE 'Ssl_cipher'").unwrap();
+        assert!(!cipher.rows[0][1].to_string().is_empty(), "not encrypted");
+        tls.options.insert("sslmode".into(), "verify".into());
+        assert!(Mysql::connect(&tls).is_err(), "self-signed must fail verification");
+    }
+}
