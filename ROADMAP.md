@@ -133,7 +133,7 @@ services).
 - [~] Cloudflare D1 (mock-tested; edits sent as one request)
 - [~] BigQuery (mock-tested, incl. service-account sign-in; edits as one transaction; scripts with DECLARE run as one job; dry-run EXPLAIN)
 - [~] Snowflake (mock-tested; edits as BEGIN … COMMIT)
-- [~] Connection form, engine picker and per-engine filter bar (builds; not yet checked on screen)
+- [x] Connection form, engine picker and per-engine filter bar, all usable from the keyboard (checked on screen; MongoDB's query-document filter only against its driver tests, as no server runs here)
 - [x] Editing documents and keys in the grid (Mongo `updateOne`, Redis `SET`/`HSET`; tested live)
 - [x] SQL Server / Azure SQL (tested live against SQL Server 2022)
 - [~] Oracle (builds; not yet run against a server)
