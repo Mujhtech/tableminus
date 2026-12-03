@@ -418,6 +418,22 @@ impl Database for Postgres {
             .collect())
     }
 
+    fn schemas(&self) -> Result<Vec<String>> {
+        let mut client = self.client.lock().unwrap();
+        // The schemas `tables` reads from, held or not.
+        Ok(client
+            .query(
+                "SELECT nspname::text FROM pg_namespace \
+                 WHERE nspname NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension') \
+                   AND nspname NOT LIKE 'pg\\_toast%' AND nspname NOT LIKE 'pg\\_temp%' \
+                 ORDER BY nspname = 'public' DESC, nspname",
+                &[],
+            )?
+            .iter()
+            .map(|row| row.get(0))
+            .collect())
+    }
+
     fn objects(&self) -> Result<Vec<ObjectInfo>> {
         let mut client = self.client.lock().unwrap();
         const USER_SCHEMAS: &str = "n.nspname NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', \

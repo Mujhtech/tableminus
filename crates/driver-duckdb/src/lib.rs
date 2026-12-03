@@ -356,6 +356,20 @@ impl Database for DuckDb {
     }
 
     /// Macros (DuckDB's user functions) and sequences.
+    fn schemas(&self) -> Result<Vec<String>> {
+        // `main` counts as internal, so the system schemas go by name.
+        Ok(self
+            .strings(
+                "SELECT schema_name FROM duckdb_schemas() \
+                 WHERE database_name = current_database() \
+                   AND schema_name NOT IN ('information_schema', 'pg_catalog') \
+                 ORDER BY schema_name = 'main' DESC, schema_name",
+            )?
+            .into_iter()
+            .filter_map(|row| row.into_iter().next().flatten())
+            .collect())
+    }
+
     fn objects(&self) -> Result<Vec<ObjectInfo>> {
         let mut objects: Vec<ObjectInfo> = self
             .strings(
@@ -547,9 +561,13 @@ mod tests {
         assert!(db.object_definition(add).unwrap().unwrap().contains("(x + 1)"));
         let ids = objects.iter().find(|o| o.kind == ObjectKind::Sequence).unwrap();
         assert_eq!(db.object_definition(ids).unwrap().unwrap(), "CREATE SEQUENCE \"ids\" START WITH 5;");
+        assert_eq!(db.schemas().unwrap(), ["main"]);
         // Outside `main`, names carry their schema.
         db.execute("CREATE SCHEMA billing; CREATE MACRO billing.net(a, b) AS a - b; CREATE SEQUENCE billing.n INCREMENT BY 2 MAXVALUE 100 CYCLE")
             .unwrap();
+        // Listed whether they hold anything or not; `main` first.
+        db.execute("CREATE SCHEMA archive").unwrap();
+        assert_eq!(db.schemas().unwrap(), ["main", "archive", "billing"]);
         let objects = db.objects().unwrap();
         let net = objects.iter().find(|o| o.name == "net").unwrap();
         assert_eq!(db.object_definition(net).unwrap().unwrap(), "CREATE MACRO \"billing\".\"net\"(a, b) AS (a - b);");

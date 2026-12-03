@@ -159,6 +159,9 @@ impl Database for Logged {
     fn objects(&self) -> Result<Vec<ObjectInfo>> {
         self.log(|| "-- list functions and procedures".into(), || self.db.objects())
     }
+    fn schemas(&self) -> Result<Vec<String>> {
+        self.log(|| "-- list schemas".into(), || self.db.schemas())
+    }
     fn object_definition(&self, object: &ObjectInfo) -> Result<Option<String>> {
         self.log(
             || format!("-- definition of {}", object.display_name()),

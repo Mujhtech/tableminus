@@ -123,6 +123,9 @@ impl Database for Tunneled {
     fn objects(&self) -> Result<Vec<ObjectInfo>> {
         self.db.objects()
     }
+    fn schemas(&self) -> Result<Vec<String>> {
+        self.db.schemas()
+    }
     fn object_definition(&self, object: &ObjectInfo) -> Result<Option<String>> {
         self.db.object_definition(object)
     }

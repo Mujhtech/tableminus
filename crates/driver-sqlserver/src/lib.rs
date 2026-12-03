@@ -451,6 +451,20 @@ impl Database for SqlServer {
             .collect())
     }
 
+    fn schemas(&self) -> Result<Vec<String>> {
+        // Ids from 16384 are the fixed database roles' schemas (db_owner…).
+        Ok(self
+            .strings(
+                "SELECT name FROM sys.schemas \
+                 WHERE schema_id < 16384 AND name NOT IN ('sys', 'INFORMATION_SCHEMA', 'guest') \
+                 ORDER BY CASE WHEN name = 'dbo' THEN 0 ELSE 1 END, name",
+                &[],
+            )?
+            .into_iter()
+            .filter_map(|row| row.into_iter().next())
+            .collect())
+    }
+
     fn objects(&self) -> Result<Vec<ObjectInfo>> {
         Ok(self
             .strings(

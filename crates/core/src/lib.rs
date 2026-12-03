@@ -234,6 +234,13 @@ pub trait Database: Send + Sync {
         Ok(vec![])
     }
 
+    /// Every schema of the database, empty ones too, the default first; none
+    /// for engines without schemas. [`tables`](Self::tables) only shows
+    /// schemas that hold something.
+    fn schemas(&self) -> Result<Vec<String>> {
+        Ok(vec![])
+    }
+
     /// The statement that creates an object from [`objects`](Self::objects).
     fn object_definition(&self, _object: &ObjectInfo) -> Result<Option<String>> {
         Ok(None)
