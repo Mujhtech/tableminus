@@ -1,0 +1,10 @@
+[package]
+name = "tm-export"
+description = "Export result sets as CSV, TSV, JSON, SQL INSERT or Markdown"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+tm-core.workspace = true
