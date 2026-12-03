@@ -311,6 +311,15 @@ impl ResultGrid {
         cx.notify();
     }
 
+    /// A cell's whole value as ⌘C copies it: NULL (or a pending DEFAULT)
+    /// is empty, as in a TSV copy of the row.
+    pub fn copy_text(&self, row: usize, col: usize) -> String {
+        match self.current(row, col) {
+            None | Some(Value::Null) => String::new(),
+            Some(value) => value.to_string(),
+        }
+    }
+
     fn cell_text(&self, row: usize, col: usize) -> (String, bool) {
         match self.current(row, col) {
             None => ("DEFAULT".into(), true),
@@ -513,7 +522,8 @@ impl TableDelegate for ResultGrid {
         } else {
             menu
         };
-        menu.menu("Copy Row as TSV", Box::new(CopyRowsTsv))
+        menu.menu("Copy", Box::new(gpui_kit::component::input::Copy))
+            .menu("Copy Row as TSV", Box::new(CopyRowsTsv))
             .menu("Copy Row as JSON", Box::new(CopyRowsJson))
             .menu("Copy Row as SQL INSERT", Box::new(CopyRowsSql))
     }
@@ -545,4 +555,16 @@ pub fn data_table(state: &Entity<TableState<ResultGrid>>, cx: &App) -> impl Into
             .with_size(gpui_kit::component::Size::Size(text + px(11.)))
             .header_row_height(text + px(13.)),
     )
+}
+
+/// ⌘C in `grid`: the cell right-clicked or selected, as its whole value.
+/// Returns false when no cell is, so the caller can copy a selected row.
+pub fn copy_cell(grid: &Entity<TableState<ResultGrid>>, cx: &mut App) -> bool {
+    let state = grid.read(cx);
+    let Some((row, col)) = state.right_clicked_cell().or_else(|| state.selected_cell()) else {
+        return false;
+    };
+    let text = state.delegate().copy_text(row, col);
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    true
 }

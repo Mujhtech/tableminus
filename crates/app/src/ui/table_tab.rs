@@ -1042,6 +1042,11 @@ impl Render for TableTab {
                 this.set_target(Cell::Value(Value::from("")), cx)
             }))
             .on_action(cx.listener(|this, _: &SetDefault, _, cx| this.set_target(Cell::Default, cx)))
+            .on_action(cx.listener(|this, _: &gpui_kit::component::input::Copy, window, cx| {
+                if !super::grid::copy_cell(&this.data, cx) {
+                    this.copy_rows(Format::Tsv, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &CopyRowsTsv, window, cx| {
                 this.copy_rows(Format::Tsv, window, cx)
             }))

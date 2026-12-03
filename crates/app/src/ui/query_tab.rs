@@ -665,6 +665,12 @@ impl Render for QueryTab {
             }))
             .on_action(cx.listener(|this, _: &CancelQuery, _, cx| this.cancel(cx)))
             .on_action(cx.listener(|this, _: &Explain, window, cx| this.explain(window, cx)))
+            .on_action(cx.listener(|this, _: &gpui_kit::component::input::Copy, window, cx| {
+                let copied = this.active_grid().is_some_and(|grid| super::grid::copy_cell(&grid, cx));
+                if !copied {
+                    this.copy_rows(Format::Tsv, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &CopyRowsTsv, window, cx| {
                 this.copy_rows(Format::Tsv, window, cx)
             }))
