@@ -198,7 +198,7 @@ impl StructureView {
                             text(&i.name),
                             list(&i.columns),
                             text(if i.unique { "YES" } else { "NO" }),
-                            text(if i.primary { "YES" } else { "" }),
+                            text(if i.primary { "YES" } else { "NO" }),
                         ]
                     })
                     .collect(),
