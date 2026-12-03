@@ -168,6 +168,33 @@ fn decode_column(array: &dyn Array) -> Result<Vec<Value>> {
 }
 
 /// `main` is DuckDB's default schema; like `public` in Postgres, leave it out.
+/// `CREATE SEQUENCE` for `name`, naming only what differs from DuckDB's
+/// defaults: counting up from 1 (down from -1) with no bound but `i64`'s.
+fn sequence_ddl(name: &str, start: Option<i64>, min: Option<i64>, max: Option<i64>, increment: i64, cycle: bool) -> String {
+    let (default_min, default_max) = if increment > 0 { (1, i64::MAX) } else { (i64::MIN, -1) };
+    let min = min.unwrap_or(default_min);
+    let max = max.unwrap_or(default_max);
+    let default_start = if increment > 0 { min } else { max };
+    let mut ddl = format!("CREATE SEQUENCE {name}");
+    if increment != 1 {
+        ddl.push_str(&format!(" INCREMENT BY {increment}"));
+    }
+    if min != default_min {
+        ddl.push_str(&format!(" MINVALUE {min}"));
+    }
+    if max != default_max {
+        ddl.push_str(&format!(" MAXVALUE {max}"));
+    }
+    if let Some(start) = start.filter(|&start| start != default_start) {
+        ddl.push_str(&format!(" START WITH {start}"));
+    }
+    if cycle {
+        ddl.push_str(" CYCLE");
+    }
+    ddl.push(';');
+    ddl
+}
+
 fn schema_of(schema: String) -> Option<String> {
     (schema != "main").then_some(schema)
 }
@@ -370,11 +397,23 @@ impl Database for DuckDb {
     fn object_definition(&self, object: &ObjectInfo) -> Result<Option<String>> {
         let schema = Dialect::DuckDb.quote_str(object.schema.as_deref().unwrap_or("main"));
         let name = Dialect::DuckDb.quote_str(&object.name);
+        // Outside `main` the name carries its schema, so the statement
+        // recreates the object where it was.
+        let qualified = match &object.schema {
+            Some(schema) => format!("{}.{}", Dialect::DuckDb.quote_ident(schema), Dialect::DuckDb.quote_ident(&object.name)),
+            None => Dialect::DuckDb.quote_ident(&object.name),
+        };
         if object.kind == ObjectKind::Sequence {
+            // `duckdb_sequences().sql` names it without its schema.
             let rows = self.strings(&format!(
-                "SELECT sql FROM duckdb_sequences() WHERE schema_name = {schema} AND sequence_name = {name}"
+                "SELECT start_value, min_value, max_value, increment_by, cycle FROM duckdb_sequences() \
+                 WHERE schema_name = {schema} AND sequence_name = {name}"
             ))?;
-            return Ok(rows.into_iter().next().and_then(|r| r.into_iter().next().flatten()));
+            return Ok(rows.into_iter().next().map(|row| {
+                let number = |ix: usize| row.get(ix).cloned().flatten().and_then(|v| v.parse::<i64>().ok());
+                let cycle = row.get(4).cloned().flatten().is_some_and(|v| v == "true");
+                sequence_ddl(&qualified, number(0), number(1), number(2), number(3).unwrap_or(1), cycle)
+            }));
         }
         let rows = self.strings(&format!(
             "SELECT function_type, array_to_string(parameters, ', '), macro_definition FROM duckdb_functions() \
@@ -384,7 +423,7 @@ impl Database for DuckDb {
             let mut row = row.into_iter().map(Option::unwrap_or_default);
             let (kind, args, body) = (row.next().unwrap(), row.next().unwrap(), row.next().unwrap());
             let table = if kind == "table_macro" { "TABLE " } else { "" };
-            format!("CREATE MACRO {}({args}) AS {table}{body};", Dialect::DuckDb.quote_ident(&object.name))
+            format!("CREATE MACRO {qualified}({args}) AS {table}{body};")
         }))
     }
 
@@ -507,7 +546,20 @@ mod tests {
         assert_eq!(add.signature, "(x)");
         assert!(db.object_definition(add).unwrap().unwrap().contains("(x + 1)"));
         let ids = objects.iter().find(|o| o.kind == ObjectKind::Sequence).unwrap();
-        assert!(db.object_definition(ids).unwrap().unwrap().starts_with("CREATE SEQUENCE ids"));
+        assert_eq!(db.object_definition(ids).unwrap().unwrap(), "CREATE SEQUENCE \"ids\" START WITH 5;");
+        // Outside `main`, names carry their schema.
+        db.execute("CREATE SCHEMA billing; CREATE MACRO billing.net(a, b) AS a - b; CREATE SEQUENCE billing.n INCREMENT BY 2 MAXVALUE 100 CYCLE")
+            .unwrap();
+        let objects = db.objects().unwrap();
+        let net = objects.iter().find(|o| o.name == "net").unwrap();
+        assert_eq!(db.object_definition(net).unwrap().unwrap(), "CREATE MACRO \"billing\".\"net\"(a, b) AS (a - b);");
+        let n = objects.iter().find(|o| o.name == "n").unwrap();
+        let ddl = db.object_definition(n).unwrap().unwrap();
+        assert_eq!(ddl, "CREATE SEQUENCE \"billing\".\"n\" INCREMENT BY 2 MAXVALUE 100 CYCLE;");
+        // The statement recreates the sequence as it was.
+        db.execute("DROP SEQUENCE billing.n").unwrap();
+        db.execute(&ddl).unwrap();
+        assert_eq!(db.object_definition(n).unwrap().unwrap(), ddl);
         assert_eq!(db.stats(&TableInfo::new("parent")).unwrap().rows, Some(2));
         assert!(!db.explain("SELECT * FROM parent").unwrap().rows.is_empty());
     }
