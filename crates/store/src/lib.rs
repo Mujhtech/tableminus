@@ -5,7 +5,7 @@
 mod secrets;
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -22,6 +22,7 @@ const CONNECTIONS: &str = "connections.json";
 const HISTORY: &str = "history.jsonl";
 const FAVORITES: &str = "favorites.json";
 const SETTINGS: &str = "settings.json";
+const UI: &str = "ui.json";
 /// History is trimmed back to this many entries when it grows past twice that.
 const HISTORY_LIMIT: usize = 5_000;
 
@@ -32,6 +33,26 @@ pub enum Appearance {
     System,
     Light,
     Dark,
+}
+
+/// How the interface was left: what is folded. Not preferences, so not in
+/// the Settings window.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiState {
+    /// The sidebar tree's folds switched from how they start, per place
+    /// (see [`UiState::place`]).
+    pub sidebar_folds: BTreeMap<String, BTreeSet<String>>,
+    /// Folded groups in the connection list.
+    pub folded_groups: BTreeSet<String>,
+}
+
+impl UiState {
+    /// The key for one database of one connection: schemas differ between
+    /// databases.
+    pub fn place(connection_id: u64, database: &str) -> String {
+        format!("{connection_id}/{database}")
+    }
 }
 
 /// Preferences (TableMinus → Settings…).
@@ -158,6 +179,14 @@ impl Store {
 
     pub fn save_settings(&self, settings: &Settings) -> Result<()> {
         self.write_json(SETTINGS, &settings.clone().clamped())
+    }
+
+    pub fn ui_state(&self) -> UiState {
+        self.read_json(UI)
+    }
+
+    pub fn save_ui_state(&self, state: &UiState) -> Result<()> {
+        self.write_json(UI, state)
     }
 
     /// Saved connections with their passwords filled in.
@@ -383,6 +412,22 @@ mod tests {
         // A file from an older version, missing fields.
         std::fs::write(dir.path().join(SETTINGS), r#"{"page_size": 50}"#).unwrap();
         assert_eq!(store.settings(), Settings { page_size: 50, ..Settings::default() });
+    }
+
+    #[test]
+    fn ui_state_round_trips() {
+        let (dir, store) = store();
+        assert_eq!(store.ui_state(), UiState::default());
+        let mut state = UiState::default();
+        state.sidebar_folds.insert(UiState::place(7, "app"), ["schema:auth".to_string()].into());
+        state.folded_groups.insert("Shop".into());
+        store.save_ui_state(&state).unwrap();
+        assert_eq!(store.ui_state(), state);
+        // Unreadable or partial files fall back to the defaults.
+        std::fs::write(dir.path().join(UI), r#"{"folded_groups": ["A"]}"#).unwrap();
+        assert_eq!(store.ui_state().folded_groups.len(), 1);
+        std::fs::write(dir.path().join(UI), "not json").unwrap();
+        assert_eq!(store.ui_state(), UiState::default());
     }
 
     fn connection(id: u64, password: &str) -> ConnectionConfig {
