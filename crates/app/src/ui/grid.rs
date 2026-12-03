@@ -553,6 +553,37 @@ impl ResultGrid {
         true
     }
 
+    /// Paste `text` from the cell at `row`, `col`. Text with tabs fills a
+    /// block from there, a line per row and a tab between cells, as a
+    /// spreadsheet or Copy Row as TSV gives it; cells past the grid's edge
+    /// are left out, as are deleted rows and binary values. Other text is
+    /// one value, newlines and all. Returns how many cells changed.
+    pub fn paste(&mut self, row: usize, col: usize, text: &str) -> usize {
+        let Some(rows) = self.changes.as_ref().map(|c| c.row_count()) else {
+            return 0;
+        };
+        let mut changed = 0;
+        for (r, line) in paste_block(text).into_iter().enumerate() {
+            let row = row + r;
+            if row >= rows {
+                break;
+            }
+            if self.changes.as_ref().is_some_and(|c| c.is_deleted(row)) {
+                continue;
+            }
+            for (c, value) in line.into_iter().enumerate() {
+                let col = col + c;
+                if col >= self.columns.len() {
+                    break;
+                }
+                if !matches!(self.current(row, col), Some(Value::Blob(_))) && self.set_text(row, col, value) {
+                    changed += 1;
+                }
+            }
+        }
+        changed
+    }
+
     pub fn cancel_edit(&mut self) {
         self.editing = None;
     }
@@ -796,7 +827,9 @@ impl TableDelegate for ResultGrid {
         } else {
             menu
         };
+        let editable = self.is_editable();
         menu.menu("Copy", Box::new(gpui_kit::component::input::Copy))
+            .when(editable, |menu| menu.menu("Paste", Box::new(gpui_kit::component::input::Paste)))
             .menu("Copy Row as TSV", Box::new(CopyRowsTsv))
             .menu("Copy Row as JSON", Box::new(CopyRowsJson))
             .menu("Copy Row as SQL INSERT", Box::new(CopyRowsSql))
@@ -831,6 +864,25 @@ pub fn data_table(state: &Entity<TableState<ResultGrid>>, cx: &App) -> impl Into
     )
 }
 
+/// Pasted text as rows of cells (see [`ResultGrid::paste`]). The line
+/// ending a copy closes with is not an empty last row.
+fn paste_block(text: &str) -> Vec<Vec<String>> {
+    let text = text.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t)).unwrap_or(text);
+    if !text.contains('\t') {
+        return vec![vec![text.to_string()]];
+    }
+    // Quoted the way spreadsheets and the TSV copy quote fields that hold
+    // tabs, quotes or newlines.
+    let options = tm_import::ReadOptions {
+        delimiter: Some(b'\t'),
+        has_header: false,
+    };
+    match tm_import::parse(text, options) {
+        Ok(csv) => csv.rows,
+        Err(_) => text.lines().map(|line| line.split('\t').map(String::from).collect()).collect(),
+    }
+}
+
 /// ⌘C in `grid`: the cell right-clicked or selected, as its whole value.
 /// Returns false when no cell is, so the caller can copy a selected row.
 pub fn copy_cell(grid: &Entity<TableState<ResultGrid>>, cx: &mut App) -> bool {
@@ -841,4 +893,27 @@ pub fn copy_cell(grid: &Entity<TableState<ResultGrid>>, cx: &mut App) -> bool {
     let text = state.delegate().copy_text(row, col);
     cx.write_to_clipboard(ClipboardItem::new_string(text));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paste_block;
+
+    fn block(rows: &[&[&str]]) -> Vec<Vec<String>> {
+        rows.iter().map(|row| row.iter().map(|c| c.to_string()).collect()).collect()
+    }
+
+    #[test]
+    fn pastes_one_value_whole() {
+        assert_eq!(paste_block("hello"), block(&[&["hello"]]));
+        assert_eq!(paste_block("two\nlines\n"), block(&[&["two\nlines"]]));
+        assert_eq!(paste_block(""), block(&[&[""]]));
+    }
+
+    #[test]
+    fn pastes_tab_separated_text_as_a_block() {
+        assert_eq!(paste_block("1\tShip\t\r\n2\tPlan\t0\r\n"), block(&[&["1", "Ship", ""], &["2", "Plan", "0"]]));
+        assert_eq!(paste_block("a\t\"x\ty\"\t\"say \"\"hi\"\"\"\n"), block(&[&["a", "x\ty", "say \"hi\""]]));
+        assert_eq!(paste_block("a\t\"two\nlines\""), block(&[&["a", "two\nlines"]]));
+    }
 }

@@ -720,6 +720,42 @@ impl TableTab {
         }
     }
 
+    /// ⌘V: the clipboard's text into the cell right-clicked or selected, or
+    /// from it as a block (see [`ResultGrid::paste`]); into a selected row
+    /// from its first cell.
+    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.paste_text(&text, window, cx);
+        }
+    }
+
+    /// Paste `text` as ⌘V does (debug scripts pass it straight in).
+    pub(super) fn paste_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != Mode::Data || !self.editable() {
+            return;
+        }
+        let state = self.data.read(cx);
+        let target = state
+            .right_clicked_cell()
+            .or_else(|| state.selected_cell())
+            .or_else(|| state.selected_row().map(|row| (row, 0)));
+        let Some((row, col)) = target else {
+            return;
+        };
+        let changed = self.data.update(cx, |state, cx| {
+            let changed = state.delegate_mut().paste(row, col, text);
+            if changed > 0 {
+                state.refresh(cx);
+                cx.notify();
+            }
+            changed
+        });
+        // A block may reach past what shows; say how much it changed.
+        if changed > 1 {
+            window.push_toast(Toast::info(format!("Pasted into {changed} cells")), cx);
+        }
+    }
+
     fn copy_rows(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.target_row(cx) else {
             return;
@@ -1067,6 +1103,9 @@ impl Render for TableTab {
                 if !super::grid::copy_cell(&this.data, cx) {
                     this.copy_rows(Format::Tsv, window, cx);
                 }
+            }))
+            .on_action(cx.listener(|this, _: &gpui_kit::component::input::Paste, window, cx| {
+                this.paste(window, cx)
             }))
             .on_action(cx.listener(|this, _: &CopyRowsTsv, window, cx| {
                 this.copy_rows(Format::Tsv, window, cx)

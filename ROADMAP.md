@@ -82,6 +82,7 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
   result (editable where the grid is), or the selected column, index or
   foreign key of a table's structure
 - [x] Copy rows as TSV, CSV, JSON or SQL `INSERT`
+- [x] ⌘V pastes into the selected cell; tab-separated text (from a spreadsheet, or Copy Row as TSV) fills a block of cells from there
 - [x] Filter builder (⌘F): column, operator, value; several filters combined
 - [x] Server-side sort (ORDER BY) instead of sorting one page
 - [x] Follow a foreign key to the referenced row (arrow in FK cells)

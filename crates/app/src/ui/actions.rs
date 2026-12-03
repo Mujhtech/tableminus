@@ -111,9 +111,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", PrevCell, Some("CellEditor")),
         KeyBinding::new("escape", CancelCellEdit, Some("CellEditor")),
         KeyBinding::new("cmd-f", AddFilter, Some("TableTab")),
-        // The grids copy a cell (or a selected row); inputs inside the tabs
-        // bind ⌘C themselves, deeper, and keep copying text.
+        // The grids copy a cell (or a selected row), and a table's grid
+        // pastes into one; inputs inside the tabs bind ⌘C and ⌘V
+        // themselves, deeper, and keep copying and pasting text.
         KeyBinding::new("cmd-c", gpui_kit::component::input::Copy, Some("TableTab")),
+        KeyBinding::new("cmd-v", gpui_kit::component::input::Paste, Some("TableTab")),
         KeyBinding::new("cmd-c", gpui_kit::component::input::Copy, Some("QueryTab")),
         KeyBinding::new("cmd-s", Commit, Some("TableTab")),
         KeyBinding::new("cmd-shift-p", PreviewChanges, Some("TableTab")),
