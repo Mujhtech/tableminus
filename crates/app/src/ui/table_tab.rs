@@ -907,6 +907,16 @@ impl TableTab {
         .detach();
     }
 
+    /// Type `text` into a cell, as a pending edit (debug scripts).
+    pub(super) fn set_text(&mut self, row: usize, col: usize, text: String, cx: &mut Context<Self>) {
+        self.data.update(cx, |state, cx| {
+            if state.delegate_mut().set_text(row, col, text) {
+                state.refresh(cx);
+                cx.notify();
+            }
+        });
+    }
+
     /// Select `row` of the grid shown (debug scripts).
     pub(super) fn select_row(&mut self, row: usize, cx: &mut Context<Self>) {
         match self.mode {

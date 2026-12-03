@@ -1494,6 +1494,18 @@ impl Workspace {
             }
             "console" => self.show_console = true,
             "panel" => self.show_inspector = true,
+            // `edit:ROW,COLUMN,TEXT`: a pending edit in the table shown.
+            "edit" => {
+                let mut parts = arg.splitn(3, ',');
+                let (Some(Ok(row)), Some(Ok(col)), Some(text)) =
+                    (parts.next().map(str::parse), parts.next().map(str::parse), parts.next())
+                else {
+                    return;
+                };
+                if let Some(TabItem::Table(tab)) = self.tabs.get(self.active) {
+                    tab.update(cx, |tab, cx| tab.set_text(row, col, text.to_string(), cx));
+                }
+            }
             "select" => {
                 let Ok(row) = arg.parse() else { return };
                 match self.tabs.get(self.active) {
