@@ -1136,10 +1136,14 @@ impl ConnectionsView {
     }
 
     fn render_form(&self, form: &Form, cx: &mut Context<Self>) -> impl IntoElement {
+        // Wide enough for the longest label ("Instant Client", "Auth
+        // database") on one line.
+        const LABEL_WIDTH: f32 = 104.;
         let label = |text: &'static str| {
             div()
-                .w(px(84.))
+                .w(px(LABEL_WIDTH))
                 .flex_shrink_0()
+                .whitespace_nowrap()
                 .text_right()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
@@ -1156,7 +1160,8 @@ impl ConnectionsView {
         let tunnels = !driver.is_file_based() && !driver.is_cloud_api();
         let hint = |text: &'static str| {
             div()
-                .pl(px(96.))
+                // Under the inputs: the label column and the row's gap.
+                .pl(px(LABEL_WIDTH + 12.))
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(text)
