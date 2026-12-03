@@ -111,6 +111,33 @@ impl QueryTab {
         }
     }
 
+    /// Put `sql` in the editor: in place of `replaces` where that is still
+    /// there, else after what is there. It can be undone.
+    pub fn put_query(&mut self, sql: &str, replaces: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let sql = sql.trim_end();
+        let text = self.editor.read(cx).value().to_string();
+        let found = replaces
+            .map(|old| old.trim().trim_end_matches(';').trim())
+            .filter(|old| !old.is_empty())
+            .and_then(|old| text.find(old).map(|start| start..start + old.len()));
+        self.editor.update(cx, |editor, cx| match found {
+            Some(range) => {
+                // A `;` after the old statement stays; one in the new goes.
+                let sql = if text[range.end..].trim_start().starts_with(';') { sql.trim_end_matches(';') } else { sql };
+                editor.set_selected_range(range, cx);
+                editor.replace(sql.to_string(), window, cx);
+            }
+            None if text.trim().is_empty() => editor.replace_all(sql.to_string(), window, cx),
+            None => {
+                let gap = if text.ends_with("\n\n") { "" } else if text.ends_with('\n') { "\n" } else { "\n\n" };
+                editor.set_selected_range(text.len()..text.len(), cx);
+                editor.replace(format!("{gap}{sql}"), window, cx);
+            }
+        });
+        self.editor.update(cx, |editor, cx| editor.focus(window, cx));
+        cx.notify();
+    }
+
     /// Run the selection; else everything (`all`) or the statement under the cursor.
     pub fn run(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.running {

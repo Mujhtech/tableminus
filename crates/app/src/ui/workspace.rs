@@ -27,6 +27,7 @@ use tm_store::{Favorite, HistoryEntry, UiState};
 
 use super::{
     actions::*,
+    assistant::{AssistantEvent, AssistantPanel},
     backup,
     completion::SharedSchema,
     console::ConsolePanel,
@@ -127,6 +128,9 @@ pub struct Workspace {
     show_console: bool,
     /// The right panel, with the details of the active tab's selection.
     show_inspector: bool,
+    /// The right panel shows the assistant rather than Details.
+    show_assistant: bool,
+    assistant: Entity<AssistantPanel>,
     /// Reconnecting to another database.
     switching: bool,
     tables: Vec<TableInfo>,
@@ -175,6 +179,21 @@ impl Workspace {
         let db: Arc<dyn Database> = Arc::new(Logged::new(db, console.clone()));
         let console_panel = cx.new(|cx| ConsolePanel::new(console.clone(), cx));
         let toggled = folds(&config, cx);
+        let schema: SharedSchema = Default::default();
+        let assistant = cx.new(|cx| {
+            let connection = super::assistant::Connection {
+                name: config.name.clone(),
+                driver: config.driver,
+                dialect: db.dialect(),
+                database: config.current_database().to_string(),
+                schema: schema.clone(),
+            };
+            AssistantPanel::new(connection, window, cx)
+        });
+        let mut subscriptions = subscriptions;
+        subscriptions.push(cx.subscribe_in(&assistant, window, |this, _, event, window, cx| match event {
+            AssistantEvent::UseQuery { sql, origin } => this.use_query(sql, origin.clone(), window, cx),
+        }));
         let mut this = Self {
             focus_handle: cx.focus_handle(),
             db,
@@ -183,6 +202,8 @@ impl Workspace {
             console_panel,
             show_console: false,
             show_inspector: false,
+            show_assistant: false,
+            assistant,
             switching: false,
             tables: vec![],
             toggled,
@@ -191,7 +212,7 @@ impl Workspace {
             reload_spin: Default::default(),
             objects: vec![],
             schemas: vec![],
-            schema: Default::default(),
+            schema,
             search,
             sidebar_mode: SidebarMode::Items,
             sidebar_visible: true,
@@ -859,6 +880,56 @@ impl Workspace {
         self.activate(ix, window, cx);
     }
 
+    /// Show Details, or hide the panel when Details shows.
+    fn toggle_details(&mut self, cx: &mut Context<Self>) {
+        if self.show_inspector && !self.show_assistant {
+            self.show_inspector = false;
+        } else {
+            self.show_inspector = true;
+            self.show_assistant = false;
+        }
+        cx.notify();
+    }
+
+    /// Show the assistant, or hide it when it shows.
+    fn toggle_assistant(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_inspector && self.show_assistant {
+            self.show_inspector = false;
+        } else {
+            self.show_inspector = true;
+            self.show_assistant = true;
+            self.assistant.update(cx, |assistant, cx| assistant.focus_input(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// A query from the assistant, into the tab it came from, else the
+    /// open query tab, else a new one.
+    fn use_query(
+        &mut self,
+        sql: &str,
+        origin: Option<super::assistant::Origin>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let from = origin.as_ref().and_then(|origin| {
+            let tab = origin.tab.upgrade()?;
+            let ix = self.tabs.iter().position(|t| matches!(t, TabItem::Query(q) if *q == tab))?;
+            Some((ix, tab, origin.replaces.clone()))
+        });
+        let target = from.or_else(|| match self.tabs.get(self.active) {
+            Some(TabItem::Query(tab)) => Some((self.active, tab.clone(), None)),
+            _ => None,
+        });
+        match target {
+            Some((ix, tab, replaces)) => {
+                self.activate(ix, window, cx);
+                tab.update(cx, |tab, cx| tab.put_query(sql, replaces.as_deref(), window, cx));
+            }
+            None => self.new_query(sql, window, cx),
+        }
+    }
+
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
@@ -1221,12 +1292,17 @@ impl Workspace {
                         Button::new("inspector")
                             .ghost()
                             .icon(IconName::PanelRight)
-                            .selected(self.show_inspector)
+                            .selected(self.show_inspector && !self.show_assistant)
                             .tooltip_with_action("Details", &ToggleInspector, Some("Workspace"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_inspector = !this.show_inspector;
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_details(cx))),
+                    )
+                    .child(
+                        Button::new("assistant")
+                            .ghost()
+                            .icon(IconName::Sparkles)
+                            .selected(self.show_inspector && self.show_assistant)
+                            .tooltip_with_action("Assistant", &ToggleAssistant, Some("Workspace"))
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_assistant(window, cx))),
                     ),
             )
     }
@@ -1726,16 +1802,23 @@ impl Workspace {
             .child(
                 TabBar::new("inspector-tabs")
                     .child(Tab::new().label("Details"))
-                    .selected_index(0),
+                    .child(Tab::new().label("Assistant"))
+                    .selected_index(if self.show_assistant { 1 } else { 0 })
+                    .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                        this.show_assistant = *ix == 1;
+                        if this.show_assistant {
+                            this.assistant.update(cx, |assistant, cx| assistant.focus_input(window, cx));
+                        }
+                        cx.notify();
+                    })),
             )
-            .child(
-                div()
-                    .id("inspector-body")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p_3()
-                    .child(body),
-            )
+            .map(|panel| {
+                if self.show_assistant {
+                    panel.child(self.assistant.clone())
+                } else {
+                    panel.child(div().id("inspector-body").flex_1().overflow_y_scroll().p_3().child(body))
+                }
+            })
             .into_any_element()
     }
 
@@ -1879,6 +1962,13 @@ impl Workspace {
             }
             "console" => self.show_console = true,
             "panel" => self.show_inspector = true,
+            "assistant" => self.toggle_assistant(window, cx),
+            // `ask:TEXT`: a message to the assistant, as typed.
+            "ask" => {
+                self.show_inspector = true;
+                self.show_assistant = true;
+                self.assistant.update(cx, |assistant, cx| assistant.type_and_send(arg, window, cx));
+            }
             "find" => self.quick_open(window, cx),
             // `fold:schema:NAME` or `fold:kind:SCHEMA:Tables`.
             "fold" => self.toggle_fold(arg, cx),
@@ -1991,10 +2081,8 @@ impl Render for Workspace {
                 this.show_console = !this.show_console;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| {
-                this.show_inspector = !this.show_inspector;
-                cx.notify();
-            }))
+            .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| this.toggle_details(cx)))
+            .on_action(cx.listener(|this, _: &ToggleAssistant, window, cx| this.toggle_assistant(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.sidebar_visible = !this.sidebar_visible;
                 cx.notify();

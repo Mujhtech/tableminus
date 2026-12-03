@@ -1,4 +1,5 @@
 pub mod actions;
+mod assistant;
 mod backup;
 mod changes;
 pub mod chrome;

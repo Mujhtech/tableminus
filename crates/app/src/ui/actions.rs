@@ -21,6 +21,8 @@ actions!(
         ToggleConsole,
         /// The right panel: details of what is selected.
         ToggleInspector,
+        /// The right panel's assistant, to ask about the database.
+        ToggleAssistant,
         NewTable,
         /// Dump the database to an SQL file.
         BackupDatabase,
@@ -137,6 +139,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-e", ExportData, Some("TableTab")),
         KeyBinding::new("cmd-e", ExportData, Some("QueryTab")),
         KeyBinding::new("cmd-shift-d", ToggleInspector, Some("Workspace")),
+        KeyBinding::new("cmd-shift-a", ToggleAssistant, Some("Workspace")),
         // The editor runs it itself (as its own ⌘↩); this one serves the
         // rest of the tab, and names the key in tooltips.
         KeyBinding::new("cmd-enter", RunCurrent, Some("QueryTab")),

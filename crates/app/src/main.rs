@@ -165,6 +165,7 @@ fn menus() -> Vec<Menu> {
             items: vec![
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 MenuItem::action("Toggle Details Panel", ToggleInspector),
+                MenuItem::action("Toggle Assistant", ToggleAssistant),
                 MenuItem::action("Toggle Console", ToggleConsole),
                 MenuItem::separator(),
                 MenuItem::action("Next Tab", NextTab),
