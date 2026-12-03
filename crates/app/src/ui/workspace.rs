@@ -1543,6 +1543,12 @@ impl Workspace {
                     tab.update(cx, |tab, cx| tab.set_text(row, col, text.to_string(), cx));
                 }
             }
+            // `drop:TABLE` and `truncate:TABLE`, from the sidebar's menu.
+            "drop" | "truncate" => {
+                if let Some(table) = self.tables.iter().find(|t| t.name == arg).cloned() {
+                    self.destroy(table, verb == "drop", window, cx);
+                }
+            }
             // `follow:ROW,COLUMN`: the arrow in a foreign-key cell.
             "follow" => {
                 let Some((Ok(row), Ok(col))) = arg.split_once(',').map(|(r, c)| (r.parse(), c.parse())) else {

@@ -64,7 +64,8 @@ Steps are separated by `;` and run a moment apart:
   `structure:info`, `structure:ddl`…), `query:SQL`, `sort:COLUMN`,
   `select:ROW`, `edit:ROW,COLUMN,TEXT`, `panel` (the details panel),
   `console`, `find` (⌘P), `fold:schema:NAME` (folds a schema),
-  `follow:ROW,COLUMN` (a foreign key's arrow), `backup` and `newtable`.
+  `follow:ROW,COLUMN` (a foreign key's arrow), `drop:TABLE`,
+  `truncate:TABLE`, `backup` and `newtable`.
 
 Shots need the `shots` feature. They render the window off screen, and a run
 that sets `TM_SHOTS` never shows its windows, so it can run while you work:
