@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, Sizable as _, h_flex,
+        ActiveTheme as _, FocusableExt as _, Icon, Sizable as _, h_flex,
         input::{Input, InputEvent, InputState},
         menu::PopupMenu,
         table::{Column, DataTable, TableDelegate, TableState},
@@ -527,17 +527,19 @@ impl TableDelegate for ResultGrid {
     }
 }
 
-/// The data grid as every view shows it: compact 24-point rows, striped,
-/// like TablePlus.
 /// The group name rows carry, for styles that show on row hover.
 const ROW_GROUP: &str = "grid-row";
 
+/// The data grid as every view shows it: compact 24-point rows, striped,
+/// like TablePlus. Focus shows in the selected cell, not as a ring around
+/// the whole grid.
 pub fn data_table(state: &Entity<TableState<ResultGrid>>, cx: &App) -> impl IntoElement {
     // Text at the "Font size" preference, rows just tall enough for it:
     // 24 points at the default 13, as compact as TablePlus's.
     let text = crate::state::data_font_size(cx);
     div().size_full().text_size(text).child(
         DataTable::new(state)
+            .focus_ring(false)
             .stripe(true)
             .bordered(false)
             .with_size(gpui_kit::component::Size::Size(text + px(11.)))
