@@ -108,7 +108,7 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 
 ### M6: Import, export, backup
 - [~] Export the loaded rows, or every row of the table, read page by page (⌘E)
-- [~] Import CSV into a table: delimiter sniffing, header matching, typed values
+- [x] Import CSV into a table: delimiter sniffing, header matching, typed values
 - [~] Back up to SQL and restore from SQL (round trip tested live on Postgres and MySQL; pg_dump / mysqldump / sqlite3 used when installed)
 
 ### M7: Polish
