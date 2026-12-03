@@ -9102,6 +9102,7 @@ dependencies = [
  "tm-ai",
  "tm-connect",
  "tm-core",
+ "tm-diagram",
  "tm-dump",
  "tm-edit",
  "tm-export",

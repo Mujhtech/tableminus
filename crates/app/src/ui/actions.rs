@@ -23,6 +23,8 @@ actions!(
         ToggleInspector,
         /// The right panel's assistant, to ask about the database.
         ToggleAssistant,
+        /// The tables as cards, linked by their foreign keys.
+        ShowDiagram,
         NewTable,
         /// Dump the database to an SQL file.
         BackupDatabase,
@@ -143,6 +145,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-e", ExportData, Some("QueryTab")),
         KeyBinding::new("cmd-shift-d", ToggleInspector, Some("Workspace")),
         KeyBinding::new("cmd-shift-a", ToggleAssistant, Some("Workspace")),
+        KeyBinding::new("cmd-shift-r", ShowDiagram, Some("Workspace")),
         // The editor runs it itself (as its own ⌘↩); this one serves the
         // rest of the tab, and names the key in tooltips.
         KeyBinding::new("cmd-enter", RunCurrent, Some("QueryTab")),

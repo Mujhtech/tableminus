@@ -10,12 +10,16 @@ use super::actions::*;
 
 /// What to do next, as clickable rows with their keys; a click sends the
 /// action from `focus` (the workspace's), where its handlers are. A file
-/// holds one database: `databases` is false for one, leaving out the switch.
-pub fn render(focus: &FocusHandle, databases: bool, window: &Window, cx: &App) -> AnyElement {
+/// holds one database: `databases` is false for one, leaving out the switch;
+/// `diagram` is false where tables have no foreign keys.
+pub fn render(focus: &FocusHandle, databases: bool, diagram: bool, window: &Window, cx: &App) -> AnyElement {
     let mut entries: Vec<(&str, Box<dyn Action>)> = vec![
         ("Open a table", Box::new(QuickOpen)),
         ("New SQL query", Box::new(NewQuery)),
     ];
+    if diagram {
+        entries.push(("Show the ER diagram", Box::new(ShowDiagram)));
+    }
     if databases {
         entries.push(("Switch database", Box::new(SwitchDatabase)));
     }

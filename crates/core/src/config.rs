@@ -150,6 +150,12 @@ impl Driver {
         matches!(self, Driver::Sqlite | Driver::DuckDb)
     }
 
+    /// Engines whose tables reference each other by foreign keys, so an
+    /// ER diagram has something to draw.
+    pub fn has_foreign_keys(self) -> bool {
+        !matches!(self, Driver::ClickHouse | Driver::Cassandra | Driver::Redis | Driver::Valkey | Driver::Mongo)
+    }
+
     /// Engines reached over HTTPS APIs rather than a host and port (so no
     /// SSH tunnel).
     pub fn is_cloud_api(self) -> bool {

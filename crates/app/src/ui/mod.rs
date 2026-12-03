@@ -9,6 +9,7 @@ mod connections;
 mod console;
 mod date_dialog;
 mod dev;
+mod diagram;
 mod empty;
 mod export;
 mod filter_bar;

@@ -27,6 +27,7 @@
 //!   tabs and newlines, without the clipboard), `panel`, `console`, `find` (⌘P),
 //!   `fold:schema:NAME`, `follow:ROW,COLUMN` (a foreign key's arrow),
 //!   `assistant` (its panel), `ask:TEXT` (a message to it),
+//!   `diagram[:TABLE]` (the ER diagram, at TABLE if given),
 //!   `drop:TABLE`, `truncate:TABLE`, `import:CSV_PATH` (the open table's import
 //!   dialog), `export:EXTENSION,all|page,PATH` (its export dialog's Save),
 //!   `backup`, `backup-to:PATH`, `restore:PATH`, `newtable` (see

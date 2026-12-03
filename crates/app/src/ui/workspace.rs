@@ -31,6 +31,7 @@ use super::{
     backup,
     completion::SharedSchema,
     console::ConsolePanel,
+    diagram::{DiagramEvent, DiagramTab},
     new_table,
     picker::{self, PickItem},
     query_tab::{QueryTab, QueryTabEvent},
@@ -51,6 +52,7 @@ impl EventEmitter<WorkspaceEvent> for Workspace {}
 enum TabItem {
     Table(Entity<TableTab>),
     Query(Entity<QueryTab>),
+    Diagram(Entity<DiagramTab>),
 }
 
 impl TabItem {
@@ -58,6 +60,7 @@ impl TabItem {
         match self {
             TabItem::Table(tab) => tab.read(cx).table.display_name().into(),
             TabItem::Query(tab) => tab.read(cx).title.clone(),
+            TabItem::Diagram(_) => "ER Diagram".into(),
         }
     }
 
@@ -66,6 +69,7 @@ impl TabItem {
             TabItem::Table(tab) if tab.read(cx).table.kind == TableKind::View => IconName::Eye,
             TabItem::Table(_) => IconName::Table,
             TabItem::Query(_) => IconName::SquareTerminal,
+            TabItem::Diagram(_) => IconName::Network,
         }
     }
 
@@ -73,6 +77,7 @@ impl TabItem {
         match self {
             TabItem::Table(tab) => tab.read(cx).focus_handle(cx),
             TabItem::Query(tab) => tab.read(cx).editor.read(cx).focus_handle(cx),
+            TabItem::Diagram(tab) => tab.read(cx).focus_handle(cx),
         }
     }
 }
@@ -520,6 +525,7 @@ impl Workspace {
         weak: WeakEntity<Self>,
         table: TableInfo,
         editable: bool,
+        diagram: bool,
         menu: gpui_kit::component::menu::PopupMenu,
     ) -> gpui_kit::component::menu::PopupMenu {
         let item = |label: &'static str, action: fn(&mut Self, TableInfo, &mut Window, &mut Context<Self>)| {
@@ -537,6 +543,11 @@ impl Workspace {
                     tab.update(cx, |tab, cx| tab.show_structure(cx));
                 }
             }))
+            .when(diagram, |menu| {
+                menu.item(item("Show in Diagram", |this, table, window, cx| {
+                    this.open_diagram(Some(table), window, cx)
+                }))
+            })
             .item(item("Copy Name", |_, table, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(table.name.clone()))
             }))
@@ -658,6 +669,38 @@ impl Workspace {
         self.activate(ix, window, cx);
     }
 
+    /// The ER diagram's tab, opened once; with `table`, that table shown.
+    fn open_diagram(&mut self, table: Option<TableInfo>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.config.driver.has_foreign_keys() {
+            let name = self.config.driver.label();
+            window.push_toast(Toast::info(format!("{name} has no foreign keys to draw.")), cx);
+            return;
+        }
+        let existing = self.tabs.iter().position(|tab| matches!(tab, TabItem::Diagram(_)));
+        let ix = match existing {
+            Some(ix) => ix,
+            None => {
+                let place = super::diagram::place(&self.config);
+                let (db, tables) = (self.db.clone(), self.tables.clone());
+                let tab = cx.new(|cx| DiagramTab::new(db, place, tables, cx));
+                self._subscriptions.push(cx.subscribe_in(
+                    &tab,
+                    window,
+                    |this, _, event: &DiagramEvent, window, cx| match event {
+                        DiagramEvent::OpenTable(table) => this.open_table(table.clone(), window, cx),
+                        DiagramEvent::Selected => cx.notify(),
+                    },
+                ));
+                self.tabs.push(TabItem::Diagram(tab));
+                self.tabs.len() - 1
+            }
+        };
+        self.activate(ix, window, cx);
+        if let (Some(table), Some(TabItem::Diagram(tab))) = (table, self.tabs.get(ix)) {
+            tab.update(cx, |tab, cx| tab.show_table(&table, cx));
+        }
+    }
+
     /// Open `table` (from a foreign key) showing only the rows matching
     /// `condition`.
     fn open_filtered(
@@ -696,7 +739,7 @@ impl Workspace {
             .iter()
             .filter_map(|tab| match tab {
                 TabItem::Table(tab) => Some(tab.clone()),
-                TabItem::Query(_) => None,
+                TabItem::Query(_) | TabItem::Diagram(_) => None,
             })
             .collect()
     }
@@ -958,8 +1001,13 @@ impl Workspace {
         self.reload_spin.start(cx);
         self.load_tables(cx);
         self.load_saved(cx);
-        if let Some(TabItem::Table(tab)) = self.tabs.get(self.active) {
-            tab.update(cx, |tab, cx| tab.reload(window, cx));
+        match self.tabs.get(self.active) {
+            Some(TabItem::Table(tab)) => tab.update(cx, |tab, cx| tab.reload(window, cx)),
+            Some(TabItem::Diagram(tab)) => {
+                let tables = self.tables.clone();
+                tab.update(cx, |tab, cx| tab.set_tables(tables, cx));
+            }
+            _ => {}
         }
     }
 
@@ -1129,6 +1177,15 @@ impl Workspace {
                             .tooltip_with_action("Open table", &QuickOpen, Some("Workspace"))
                             .on_click(cx.listener(|this, _, window, cx| this.quick_open(window, cx))),
                     )
+                    .when(driver.has_foreign_keys(), |bar| {
+                        bar.child(
+                            Button::new("diagram")
+                                .ghost()
+                                .icon(IconName::Network)
+                                .tooltip_with_action("ER diagram", &ShowDiagram, Some("Workspace"))
+                                .on_click(cx.listener(|this, _, window, cx| this.open_diagram(None, window, cx))),
+                        )
+                    })
                     .child(
                         Button::new("reload")
                             .ghost()
@@ -1531,6 +1588,7 @@ impl Workspace {
         let menu_table = table.clone();
         let weak = cx.entity().downgrade();
         let editable = table.kind == TableKind::Table && self.db.can_edit();
+        let diagram = table.kind == TableKind::Table && self.config.driver.has_foreign_keys();
         h_flex()
             .id(("table", ix))
             .h(px(26.))
@@ -1565,7 +1623,7 @@ impl Workspace {
                 this.open_table(table.clone(), window, cx)
             }))
             .context_menu(move |menu, _, _| {
-                Self::table_menu(weak.clone(), menu_table.clone(), editable, menu)
+                Self::table_menu(weak.clone(), menu_table.clone(), editable, diagram, menu)
             })
             .into_any_element()
     }
@@ -1796,6 +1854,7 @@ impl Workspace {
         let body = match self.tabs.get(self.active) {
             Some(TabItem::Table(tab)) => tab.update(cx, |tab, cx| tab.render_inspector(window, cx)),
             Some(TabItem::Query(tab)) => tab.update(cx, |tab, cx| tab.render_inspector(window, cx)),
+            Some(TabItem::Diagram(tab)) => tab.read(cx).render_inspector(cx),
             None => div()
                 .pt_8()
                 .text_sm()
@@ -1833,7 +1892,8 @@ impl Workspace {
     fn render_main(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if self.tabs.is_empty() {
             let databases = !self.config.driver.is_file_based();
-            return super::empty::render(&self.focus_handle, databases, window, cx);
+            let diagram = self.config.driver.has_foreign_keys();
+            return super::empty::render(&self.focus_handle, databases, diagram, window, cx);
         }
 
         // As in Zed: a tab shows its close button when active or hovered;
@@ -1899,6 +1959,7 @@ impl Workspace {
         let content: AnyElement = match &self.tabs[self.active] {
             TabItem::Table(tab) => tab.clone().into_any_element(),
             TabItem::Query(tab) => tab.clone().into_any_element(),
+            TabItem::Diagram(tab) => tab.clone().into_any_element(),
         };
 
         v_flex()
@@ -1971,6 +2032,11 @@ impl Workspace {
             "console" => self.show_console = true,
             "panel" => self.show_inspector = true,
             "assistant" => self.toggle_assistant(window, cx),
+            // `diagram`, or `diagram:TABLE` to show one table in it.
+            "diagram" => {
+                let table = (!arg.is_empty()).then(|| self.tables.iter().find(|t| t.name == arg).cloned()).flatten();
+                self.open_diagram(table, window, cx);
+            }
             // `ask:TEXT`: a message to the assistant, as typed.
             "ask" => {
                 self.show_inspector = true;
@@ -2041,7 +2107,7 @@ impl Workspace {
                 match self.tabs.get(self.active) {
                     Some(TabItem::Table(tab)) => tab.update(cx, |tab, cx| tab.select_row(row, cx)),
                     Some(TabItem::Query(tab)) => tab.update(cx, |tab, cx| tab.select_row(row, cx)),
-                    None => {}
+                    _ => {}
                 }
             }
             "backup" => self.backup(None, window, cx),
@@ -2091,6 +2157,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| this.toggle_details(cx)))
             .on_action(cx.listener(|this, _: &ToggleAssistant, window, cx| this.toggle_assistant(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowDiagram, window, cx| this.open_diagram(None, window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.sidebar_visible = !this.sidebar_visible;
                 cx.notify();
