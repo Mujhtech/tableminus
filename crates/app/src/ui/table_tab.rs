@@ -28,7 +28,7 @@ use super::{
     actions::*,
     export::{self, ExportSource, WholeTable},
     filter_bar::{FilterBar, FilterBarEvent},
-    grid::{ChoicesFn, FollowHandler, MenuIn, ResultGrid, SortHandler},
+    grid::{ChoicesFn, FollowHandler, MenuIn, NewRowHandler, ResultGrid, SortHandler},
     inspector::{Inspector, Subject},
     import,
     sql_dialog,
@@ -105,9 +105,17 @@ impl TableTab {
                 _ => super::grid::value_choices(dialect, kind),
             }
         });
+        let weak = cx.entity().downgrade();
+        let new_row: NewRowHandler = Rc::new(move |window, cx| {
+            weak.update(cx, |tab, cx| tab.insert_row(window, cx)).ok();
+        });
         let data = cx.new(|cx| {
             TableState::new(
-                ResultGrid::new().with_server_sort(sort).with_follow(follow).with_choices(menus),
+                ResultGrid::new()
+                    .with_server_sort(sort)
+                    .with_follow(follow)
+                    .with_choices(menus)
+                    .with_new_row(new_row),
                 window,
                 cx,
             )

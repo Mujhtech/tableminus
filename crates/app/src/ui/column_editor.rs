@@ -12,7 +12,7 @@ use tm_core::{ColumnInfo, Dialect, QueryResult, Value};
 use tm_edit::Cell;
 use tm_schema::{ColumnDef, ColumnEdit};
 
-use super::grid::{Choice, ChoicesFn, ResultGrid};
+use super::grid::{Choice, ChoicesFn, NewRowHandler, ResultGrid};
 
 const HEADERS: [&str; 6] = ["column", "type", "nullable", "default", "primary key", "comment"];
 const NAME: usize = 0;
@@ -81,8 +81,13 @@ fn is_yes(value: Option<Value>) -> bool {
 
 impl ColumnEditor {
     pub fn new(dialect: Dialect, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Double-clicking below the last column adds one.
+        let weak = cx.entity().downgrade();
+        let new_row: NewRowHandler = Rc::new(move |window, cx| {
+            weak.update(cx, |editor, cx| editor.add_column(window, cx)).ok();
+        });
         let grid = cx.new(|cx| {
-            TableState::new(ResultGrid::new().with_choices(menus(dialect)), window, cx)
+            TableState::new(ResultGrid::new().with_choices(menus(dialect)).with_new_row(new_row), window, cx)
                 .col_movable(false)
                 .cell_selectable(true)
         });

@@ -13,6 +13,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, InputEvent, InputState},
+        v_flex,
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         table::{Column, DataTable, TableDelegate, TableState},
     },
@@ -199,10 +200,16 @@ pub struct ResultGrid {
     pub column_types: HashMap<String, String>,
     /// New rows go untinted, where every row is new (the New Table dialog).
     pub quiet_inserts: bool,
+    /// Adds a row; double-clicking the empty space below the last row (or
+    /// an empty grid) calls it, as in TablePlus.
+    new_row: Option<NewRowHandler>,
 }
 
 /// Called with `(row, col)` when the arrow on a foreign-key cell is clicked.
 pub type FollowHandler = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
+
+/// Adds a row to an editable grid (see [`ResultGrid::with_new_row`]).
+pub type NewRowHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
 impl ResultGrid {
     pub fn new() -> Self {
@@ -223,7 +230,19 @@ impl ResultGrid {
             choices: None,
             column_types: HashMap::new(),
             quiet_inserts: false,
+            new_row: None,
         }
+    }
+
+    pub fn with_new_row(mut self, new_row: NewRowHandler) -> Self {
+        self.new_row = Some(new_row);
+        self
+    }
+
+    /// The handler for a double-click on empty space, while the grid can
+    /// be edited.
+    fn adds_rows(&self) -> Option<NewRowHandler> {
+        self.new_row.clone().filter(|_| self.is_editable())
     }
 
     /// Set the width of the column at `col`.
@@ -652,12 +671,26 @@ impl TableDelegate for ResultGrid {
 
     /// A quiet line of text, as Zed's empty lists have.
     fn render_empty(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
-        h_flex()
+        let add = self.adds_rows();
+        v_flex()
+            .id("empty")
             .size_full()
             .justify_center()
+            .items_center()
+            .gap_1()
             .text_sm()
             .text_color(cx.theme().muted_foreground)
-            .when(!self.loading, |d| d.child(self.empty))
+            .when(!self.loading, |d| {
+                d.child(self.empty)
+                    .when(add.is_some(), |d| d.child(div().text_xs().child("Double-click to add a row")))
+            })
+            .when_some(add, |d, add| {
+                d.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    if event.click_count == 2 {
+                        add(window, cx);
+                    }
+                })
+            })
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -709,14 +742,27 @@ impl TableDelegate for ResultGrid {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
-        let (inserted, deleted) = match &self.changes {
-            Some(c) => (c.is_inserted(row_ix), c.is_deleted(row_ix)),
-            None => (false, false),
+        let (inserted, updated, deleted) = match &self.changes {
+            Some(c) => (c.is_inserted(row_ix), c.is_updated(row_ix), c.is_deleted(row_ix)),
+            None => (false, false, false),
         };
+        // The rows the grid draws past its last one, to fill the space.
+        let filler = row_ix >= self.rows_count(cx);
+        // Pending rows in yellow, as in TablePlus: a new row all over, an
+        // edited one faintly (its changed cells stronger).
+        let pending = cx.theme().warning;
         div()
             .id(("row", row_ix))
             .group(ROW_GROUP)
-            .when(inserted && !self.quiet_inserts, |d| d.bg(cx.theme().success.opacity(0.14)))
+            .when(inserted && !self.quiet_inserts, |d| d.bg(pending.opacity(0.22)))
+            .when(updated && !deleted, |d| d.bg(pending.opacity(0.08)))
+            .when_some(self.adds_rows().filter(|_| filler), |d, add| {
+                d.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    if event.click_count == 2 {
+                        add(window, cx);
+                    }
+                })
+            })
             .when(deleted, |d| {
                 d.bg(cx.theme().danger.opacity(0.14))
                     .text_color(cx.theme().muted_foreground)

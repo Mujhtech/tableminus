@@ -117,6 +117,11 @@ impl ChangeSet {
         }
     }
 
+    /// Whether a loaded row has a changed cell.
+    pub fn is_updated(&self, row: usize) -> bool {
+        self.updates.get(&row).is_some_and(|cells| !cells.is_empty())
+    }
+
     pub fn is_modified(&self, row: usize, col: usize) -> bool {
         !self.is_inserted(row) && self.cell(row, col).is_some()
     }
