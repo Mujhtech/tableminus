@@ -7,8 +7,9 @@
 //!   the open tab, e.g. `action:table::AddFilter`), and `shot:NAME`, which writes the
 //!   window as `NAME.png` into `TM_SHOTS` (default: the current directory);
 //!   `shot-other:NAME` writes the other windows as `NAME-1.png`…;
-//!   `type:TEXT` types into what has focus, and `key:KEYS` presses keys
-//!   (`key:enter`, `key:cmd-enter`, `key:down down`).
+//!   `type:TEXT` types into what has focus, `key:KEYS` presses keys
+//!   (`key:enter`, `key:cmd-enter`, `key:down down`), and `click:X,Y`
+//!   clicks at a point of the window, in points from its top left.
 //!   Shots need the `shots` feature; they render the frame off screen, so the
 //!   window need not be visible.
 //! - connections screen: `picker`, `form`, `fold:GROUP`, `connect:NAME`,
@@ -84,6 +85,33 @@ pub fn press(keys: &str, window: &mut Window, cx: &mut App) {
             }
             Err(err) => eprintln!("key {key}: {err}"),
         }
+    }
+}
+
+/// Click at `X,Y`, in points from the window's top left. Only the window
+/// sees it: the pointer does not move.
+pub fn click(at: &str, window: &mut Window, cx: &mut App) {
+    let point_at = at
+        .split_once(',')
+        .and_then(|(x, y)| Some(point(px(x.trim().parse().ok()?), px(y.trim().parse().ok()?))));
+    let Some(position) = point_at else {
+        eprintln!("click {at}: want X,Y");
+        return;
+    };
+    let modifiers = Modifiers::default();
+    let events = [
+        PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }),
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: 1 }),
+    ];
+    for event in events {
+        window.dispatch_event(event, cx);
     }
 }
 

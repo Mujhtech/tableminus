@@ -136,6 +136,12 @@ impl AppView {
                         dev::type_text(text, window, cx);
                     })
                     .is_ok()
+                } else if let Some(at) = step.strip_prefix("click:") {
+                    cx.update(|window, cx| {
+                        dev::draw(window, cx);
+                        dev::click(at, window, cx);
+                    })
+                    .is_ok()
                 } else if let Some(keys) = step.strip_prefix("key:") {
                     cx.update(|window, cx| {
                         dev::draw(window, cx);
