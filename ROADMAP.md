@@ -112,7 +112,7 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [x] Create, drop and truncate tables (sidebar menu, New Table dialog)
 - [x] Functions, procedures and sequences in the sidebar, opening their definition (checked on screen with DuckDB macros and sequences)
 - [x] Table info: rows (exact or estimate), size, comment, engine details
-- [x] ER diagram (⌘⇧R): tables as cards, foreign keys as crow's-foot links, laid out by layers; drag (positions kept per database), pan, zoom, fit, re-arrange; a schema at a time; the selected table's columns and relationships in Details (checked on screen with SQLite and DuckDB)
+- [x] ER diagram (⌘⇧R): tables as cards, foreign keys as crow's-foot links, laid out by layers; drag (positions kept per database), pan, zoom, fit, re-arrange; one schema at a time, read only when shown; the selected table's columns and relationships in Details (checked on screen with SQLite and DuckDB)
 - [ ] ER diagram: export as PNG or SVG
 
 ### M6: Import, export, backup

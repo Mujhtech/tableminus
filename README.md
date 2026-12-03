@@ -137,8 +137,9 @@ is sometimes skipped, so start with `wait`.
   referenced tables to the left; drag cards (where they go is kept), drag or
   scroll to pan, pinch or ⌘-scroll to zoom, Fit and Arrange. Hover or select
   a table to bring out its links, with its columns and relationships in
-  Details; double-click to open it. A menu picks one schema where there
-  are several
+  Details; double-click to open it. It shows one schema at a time (the open
+  table's, else the default) and reads only that schema's tables; a menu
+  switches where there are several, and keys to other schemas are counted
 - **Assistant** (⌘⇧A, beside Details): a chat about the connection's schema
   (it sees table and column names and types, never rows); **Fix with AI** on
   a failed statement, with Replace to put the fix in its place; **Explain with
