@@ -68,6 +68,8 @@ pub struct TableTab {
     elapsed: Option<Duration>,
     error: Option<SharedString>,
     committing: bool,
+    /// The footer's reload button, turning.
+    reload_spin: super::Spin,
     /// The right panel's view of the selected row.
     inspector: Inspector,
     page_size: usize,
@@ -148,6 +150,7 @@ impl TableTab {
             elapsed: None,
             error: None,
             committing: false,
+            reload_spin: Default::default(),
             inspector: Inspector::default(),
             page_size: AppState::settings(cx).page_size,
             load_seq: 0,
@@ -225,7 +228,10 @@ impl TableTab {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.confirm_discard(window, cx, |this, _, cx| this.load(true, cx));
+        self.confirm_discard(window, cx, |this, _, cx| {
+            this.reload_spin.start(cx);
+            this.load(true, cx);
+        });
     }
 
     fn go_to_page(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -784,6 +790,8 @@ impl TableTab {
                     .ghost()
                     .small()
                     .icon(IconName::RefreshCw)
+                    .loading(self.reload_spin.turning() || self.data.read(cx).delegate().loading)
+                    .loading_icon(IconName::RefreshCw)
                     .tooltip_with_action("Reload", &Reload, Some("Workspace"))
                     .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
             )

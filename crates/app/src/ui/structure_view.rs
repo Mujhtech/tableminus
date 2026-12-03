@@ -68,6 +68,8 @@ pub struct StructureView {
     /// Text to put in the editors at the next render, which has a window.
     pending_text: Option<(String, String)>,
     stats: Option<Result<TableStats, String>>,
+    /// Info's Refresh button, turning.
+    stats_spin: super::Spin,
     applying: bool,
     /// The right panel's view of the selected column, index or key.
     inspector: Inspector,
@@ -119,6 +121,7 @@ impl StructureView {
             triggers,
             pending_text: None,
             stats: None,
+            stats_spin: Default::default(),
             applying: false,
             inspector: Inspector::default(),
             _subscriptions: subscriptions,
@@ -584,7 +587,10 @@ impl StructureView {
                     .xsmall()
                     .icon(IconName::RefreshCw)
                     .label("Refresh")
+                    .loading(self.stats_spin.turning() || self.stats.is_none())
+                    .loading_icon(IconName::RefreshCw)
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.stats_spin.start(cx);
                         this.stats = None;
                         this.load_stats(cx);
                         this.show(cx);

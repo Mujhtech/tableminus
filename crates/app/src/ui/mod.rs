@@ -31,6 +31,31 @@ use toast::{Toast, ToastExt as _};
 use connections::{ConnectionsEvent, ConnectionsView};
 use workspace::{Workspace, WorkspaceEvent};
 
+/// A refresh button's turn: it spins from the click for at least one turn
+/// of its icon, so even a quick reload is seen to happen; the caller keeps it
+/// spinning while the work runs.
+#[derive(Default)]
+pub struct Spin(Option<std::time::Instant>);
+
+impl Spin {
+    /// The spinner's own speed: one turn.
+    const TURN: std::time::Duration = std::time::Duration::from_millis(800);
+
+    pub fn start<T: 'static>(&mut self, cx: &mut Context<T>) {
+        self.0 = Some(std::time::Instant::now() + Self::TURN);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Self::TURN).await;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn turning(&self) -> bool {
+        self.0.is_some_and(|until| std::time::Instant::now() < until)
+    }
+}
+
 /// An error and its causes on one line, as `{:#}` writes them, without a
 /// cause whose message the error before it already includes (as many
 /// drivers' errors do), which would read twice.

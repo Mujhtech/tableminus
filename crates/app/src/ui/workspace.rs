@@ -109,6 +109,9 @@ pub struct Workspace {
     /// Folds of the sidebar's tree switched from how they start.
     toggled: std::collections::HashSet<String>,
     tables_error: Option<SharedString>,
+    /// The table list is being read; the reload button spins meanwhile.
+    tables_loading: bool,
+    reload_spin: super::Spin,
     /// Functions, procedures and sequences.
     objects: Vec<ObjectInfo>,
     /// Every schema, empty ones too (engines with schemas).
@@ -156,6 +159,8 @@ impl Workspace {
             tables: vec![],
             toggled,
             tables_error: None,
+            tables_loading: false,
+            reload_spin: Default::default(),
             objects: vec![],
             schemas: vec![],
             schema: Default::default(),
@@ -210,6 +215,7 @@ impl Workspace {
 
     fn load_tables(&mut self, cx: &mut Context<Self>) {
         self.load_objects(cx);
+        self.tables_loading = true;
         let db = self.db.clone();
         let task = cx.background_spawn(async move {
             let tables = db.tables()?;
@@ -223,12 +229,16 @@ impl Workspace {
             this.update(cx, |this, cx| {
                 match result {
                     Ok((tables, schemas)) => {
+                        this.tables_loading = false;
                         this.tables = tables;
                         this.schemas = schemas;
                         this.tables_error = None;
                         this.load_schema(cx);
                     }
-                    Err(err) => this.tables_error = Some(format!("{}", super::error_text(&err)).into()),
+                    Err(err) => {
+                        this.tables_loading = false;
+                        this.tables_error = Some(format!("{}", super::error_text(&err)).into());
+                    }
                 }
                 cx.notify();
             })
@@ -658,6 +668,7 @@ impl Workspace {
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_spin.start(cx);
         self.load_tables(cx);
         self.load_saved(cx);
         if let Some(TabItem::Table(tab)) = self.tabs.get(self.active) {
@@ -753,6 +764,9 @@ impl Workspace {
                         Button::new("reload")
                             .ghost()
                             .icon(IconName::RefreshCw)
+                            // The icon itself turns while the list reloads.
+                            .loading(self.reload_spin.turning() || self.tables_loading)
+                            .loading_icon(IconName::RefreshCw)
                             .tooltip_with_action("Reload", &Reload, Some("Workspace"))
                             .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
                     )
