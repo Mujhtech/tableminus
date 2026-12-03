@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0.105"
+dirs = "7.0.0"
+gpui-kit = { version = "0.12.0", features = ["tree-sitter-sql", "tree-sitter-javascript", "tree-sitter-bash"] }
+lsp-types = "0.97.0"
+keyring = "4.2.0"
+mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "buffer-pool", "native-tls"] }
+postgres = "0.19.14"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sqlformat = "0.5.1"
+tempfile = "3"
+
+tm-connect = { path = "crates/connect" }
+tm-core = { path = "crates/core" }
+tm-driver-bigquery = { path = "crates/driver-bigquery" }
+tm-driver-cassandra = { path = "crates/driver-cassandra" }
+tm-driver-clickhouse = { path = "crates/driver-clickhouse" }
+tm-driver-d1 = { path = "crates/driver-d1" }
+tm-driver-duckdb = { path = "crates/driver-duckdb" }
+tm-driver-mongo = { path = "crates/driver-mongo" }
+tm-driver-redis = { path = "crates/driver-redis" }
+tm-driver-snowflake = { path = "crates/driver-snowflake" }
+tm-http = { path = "crates/http" }
+tm-driver-mysql = { path = "crates/driver-mysql" }
+tm-driver-postgres = { path = "crates/driver-postgres" }
+tm-driver-sqlite = { path = "crates/driver-sqlite" }
+tm-driver-sqlserver = { path = "crates/driver-sqlserver" }
+tm-driver-oracle = { path = "crates/driver-oracle" }
+tm-edit = { path = "crates/edit" }
+tm-export = { path = "crates/export" }
+tm-import = { path = "crates/import" }
+tm-schema = { path = "crates/schema" }
+tm-dump = { path = "crates/dump" }
+tm-sql = { path = "crates/sql" }
+tm-ssh = { path = "crates/ssh" }
+tm-store = { path = "crates/store" }
