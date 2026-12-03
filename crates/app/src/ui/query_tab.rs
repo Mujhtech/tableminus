@@ -14,6 +14,7 @@ use gpui_kit::{
         h_flex,
         input::{Editor, EditorState, Input, InputEvent, InputState},
         resizable_panel,
+        spinner::Spinner,
         tab::{Tab, TabBar},
         table::{TableState},
         v_flex, v_resizable,
@@ -590,6 +591,10 @@ impl QueryTab {
                         )
                     })
                     .child(div().flex_1())
+                    // A long query is seen to be at work.
+                    .when(self.running, |d| {
+                        d.child(Spinner::new().xsmall().color(cx.theme().muted_foreground))
+                    })
                     .when_some(self.status.clone(), |d, (ok, message)| {
                         d.child(
                             div()
