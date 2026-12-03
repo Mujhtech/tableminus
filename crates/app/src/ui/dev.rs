@@ -2,7 +2,8 @@
 //! screenshot without a mouse. Steps are `;`-separated and run a moment
 //! apart, on whichever screen the window shows:
 //!
-//! - anywhere: `wait` (does nothing), `toast:[error |success ]MESSAGE`,
+//! - anywhere: `wait` (draws a frame, so animations run, and does nothing
+//!   else), `toast:[error |success ]MESSAGE`,
 //!   `prefs` (opens Preferences), `action:NAMESPACE::NAME` (any action, from
 //!   the open tab, e.g. `action:table::AddFilter`), and `shot:NAME`, which writes the
 //!   window as `NAME.png` into `TM_SHOTS` (default: the current directory);

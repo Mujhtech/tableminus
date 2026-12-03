@@ -50,7 +50,8 @@ without a mouse. A run with it does not bring the app forward.
 
 Steps are separated by `;` and run a moment apart:
 
-- anywhere: `wait` (does nothing), `toast:MESSAGE` (or `toast:error …`,
+- anywhere: `wait` (draws a frame, so an opening dialog's animation runs
+  before the next step), `toast:MESSAGE` (or `toast:error …`,
   `toast:success …`), `prefs` (opens Preferences), `action:NAMESPACE::NAME`
   (any action, sent from the open tab, e.g. `action:table::AddFilter`),
   `type:TEXT` (types into what has focus), `key:KEYS` (`key:enter`,

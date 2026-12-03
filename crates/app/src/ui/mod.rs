@@ -136,6 +136,11 @@ impl AppView {
                         dev::type_text(text, window, cx);
                     })
                     .is_ok()
+                } else if step == "wait" {
+                    // A hidden window draws only when asked: this lets an
+                    // opening dialog's animation run its course before the
+                    // next step clicks in it.
+                    cx.update(|window, cx| dev::draw(window, cx)).is_ok()
                 } else if let Some(at) = step.strip_prefix("click:") {
                     cx.update(|window, cx| {
                         dev::draw(window, cx);
