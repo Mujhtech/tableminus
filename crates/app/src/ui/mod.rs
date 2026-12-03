@@ -1,5 +1,6 @@
 pub mod actions;
 mod backup;
+mod changes;
 pub mod chrome;
 mod column_editor;
 mod completion;
@@ -55,6 +56,11 @@ impl Spin {
     pub fn turning(&self) -> bool {
         self.0.is_some_and(|until| std::time::Instant::now() < until)
     }
+}
+
+/// "s" after a count other than one.
+pub fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
 }
 
 /// An error and its causes on one line, as `{:#}` writes them, without a

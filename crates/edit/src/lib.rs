@@ -30,6 +30,15 @@ impl Cell {
     }
 }
 
+/// One pending change: a loaded row's edits, a loaded row's deletion, or
+/// an added row, by its place among the added ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pending {
+    Update(usize),
+    Delete(usize),
+    Insert(usize),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ChangeSet {
     /// How many rows the page loaded; grid rows at or past this are inserts.
@@ -185,6 +194,49 @@ impl ChangeSet {
         self.updates.clear();
         self.deletes.clear();
         self.inserts.clear();
+    }
+
+    /// Every pending change, in the order [`Self::statements`] runs them.
+    pub fn pending(&self) -> Vec<Pending> {
+        let updates = self.updates.iter().filter(|(_, cells)| !cells.is_empty()).map(|(row, _)| Pending::Update(*row));
+        let deletes = self.deletes.iter().map(|row| Pending::Delete(*row));
+        let inserts = (0..self.inserts.len()).map(Pending::Insert);
+        updates.chain(deletes).chain(inserts).collect()
+    }
+
+    /// The statements for one change alone.
+    pub fn statements_for(&self, change: Pending, target: &Target) -> Result<Vec<String>, EditError> {
+        let mut one = ChangeSet::new(self.loaded_rows, self.columns);
+        match change {
+            Pending::Update(row) => {
+                if let Some(cells) = self.updates.get(&row) {
+                    one.updates.insert(row, cells.clone());
+                }
+            }
+            Pending::Delete(row) if self.deletes.contains(&row) => {
+                one.deletes.insert(row);
+            }
+            Pending::Insert(ix) => one.inserts.extend(self.inserts.get(ix).cloned()),
+            Pending::Delete(_) => {}
+        }
+        one.statements(target)
+    }
+
+    /// Leave a change out: a row's edits are undone, a deleted row comes
+    /// back, an added row goes away (moving later added rows up by one).
+    pub fn revert(&mut self, change: Pending) {
+        match change {
+            Pending::Update(row) => {
+                self.updates.remove(&row);
+            }
+            Pending::Delete(row) => {
+                self.deletes.remove(&row);
+            }
+            Pending::Insert(ix) if ix < self.inserts.len() => {
+                self.inserts.remove(ix);
+            }
+            Pending::Insert(_) => {}
+        }
     }
 
     /// The statements that apply every change, in order: updates, deletes,
@@ -522,5 +574,35 @@ mod tests {
         assert!(changes.is_inserted(2));
         // Grid filler rows below the data must not look inserted.
         assert!(!changes.is_inserted(3));
+    }
+
+    #[test]
+    fn lists_reverts_and_writes_changes_one_by_one() {
+        let (table, columns, rows) = fixture();
+        let key = vec!["id".to_string()];
+        let target = Target {
+            dialect: Dialect::Postgres,
+            table: &table,
+            columns: &columns,
+            primary_key: &key,
+            rows: &rows,
+            types: &[],
+        };
+        let mut c = ChangeSet::new(2, 3);
+        c.set(0, 1, Cell::Value(Value::from("Ann")), rows[0].get(1));
+        c.delete(1);
+        c.insert_values(vec![Cell::Default, Cell::Value(Value::from("Cy")), Cell::Default]);
+        c.insert_values(vec![Cell::Default, Cell::Value(Value::from("Di")), Cell::Default]);
+        assert_eq!(c.pending(), vec![Pending::Update(0), Pending::Delete(1), Pending::Insert(0), Pending::Insert(1)]);
+        let each: Vec<Vec<String>> = c.pending().into_iter().map(|p| c.statements_for(p, &target).unwrap()).collect();
+        assert_eq!(each.concat(), c.statements(&target).unwrap());
+        assert_eq!(each[3], vec![r#"INSERT INTO "users" ("name") VALUES ('Di')"#]);
+        c.revert(Pending::Insert(0));
+        c.revert(Pending::Delete(1));
+        assert_eq!(c.pending(), vec![Pending::Update(0), Pending::Insert(0)]);
+        assert!(!c.is_deleted(1));
+        assert_eq!(c.statements_for(Pending::Insert(0), &target).unwrap(), each[3]);
+        c.revert(Pending::Update(0));
+        assert_eq!(c.len(), 1);
     }
 }

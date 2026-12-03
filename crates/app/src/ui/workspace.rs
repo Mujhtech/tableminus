@@ -36,6 +36,7 @@ use super::{
     sql_dialog,
     table_tab::{TableTab, TableTabEvent},
 };
+use super::plural;
 use crate::state::AppState;
 
 pub enum WorkspaceEvent {
@@ -130,6 +131,8 @@ pub struct Workspace {
     query_counter: usize,
     /// A request to the database is running: the address shows progress.
     busy: bool,
+    /// The toolbar's Commit is running every open table's changes.
+    committing: bool,
     _watch_busy: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -174,6 +177,7 @@ impl Workspace {
             query_counter: 0,
             drag: Default::default(),
             busy: false,
+            committing: false,
             _watch_busy: Task::ready(()),
             _subscriptions: subscriptions,
         };
@@ -589,6 +593,8 @@ impl Workspace {
                 let db = self.db.clone();
                 let tag = self.config.tag;
                 let tab = cx.new(|cx| TableTab::new(db, tag, table, window, cx));
+                // The toolbar counts every table's pending changes.
+                self._subscriptions.push(cx.observe(&tab, |_, _, cx| cx.notify()));
                 self._subscriptions.push(cx.subscribe_in(
                     &tab,
                     window,
@@ -636,6 +642,141 @@ impl Workspace {
         self.query_counter += 1;
         let title = format!("Query {}", self.query_counter);
         self.open_query(title, sql, window, cx);
+    }
+
+    fn table_tabs(&self) -> Vec<Entity<TableTab>> {
+        self.tabs
+            .iter()
+            .filter_map(|tab| match tab {
+                TabItem::Table(tab) => Some(tab.clone()),
+                TabItem::Query(_) => None,
+            })
+            .collect()
+    }
+
+    /// Rows with pending changes, across every open table.
+    fn pending_changes(&self, cx: &App) -> usize {
+        self.table_tabs().iter().map(|tab| tab.read(cx).data_changes(cx)).sum()
+    }
+
+    /// Every open table's pending changes, each of which can be left out.
+    fn preview_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        let on_commit: super::changes::CommitHandler = Rc::new(move |window, cx| {
+            weak.update(cx, |this, cx| this.commit_all(window, cx)).ok();
+        });
+        super::changes::open_preview(self.table_tabs(), on_commit, window, cx);
+    }
+
+    fn discard_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.pending_changes(cx);
+        for tab in self.table_tabs() {
+            tab.update(cx, |tab, cx| tab.discard_data(cx));
+        }
+        if count > 0 {
+            window.push_toast(Toast::info(format!("Discarded {count} change{}", plural(count))), cx);
+        }
+    }
+
+    /// Commit the changes made in every open table together, in one
+    /// transaction, as TablePlus's toolbar does; asking first where the
+    /// connection is guarded or the engine can't roll back.
+    fn commit_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.committing {
+            return;
+        }
+        let mut tabs = Vec::new();
+        let mut statements = Vec::new();
+        for tab in self.table_tabs() {
+            tab.update(cx, |tab, cx| tab.finish_edit(cx));
+            let t = tab.read(cx);
+            if t.data_changes(cx) == 0 {
+                continue;
+            }
+            match t.pending_statements(cx) {
+                Ok(s) => statements.extend(s),
+                Err(err) => {
+                    let name = t.table.display_name();
+                    window.push_toast(Toast::error(format!("{name}: {err}")), cx);
+                    return;
+                }
+            }
+            tabs.push(tab);
+        }
+        if statements.is_empty() {
+            return;
+        }
+        let guarded = self.config.tag.is_guarded() || AppState::settings(cx).always_confirm;
+        let atomic = self.db.edits_are_atomic();
+        if !guarded && atomic {
+            self.run_commit_all(tabs, statements, window, cx);
+            return;
+        }
+        let title = if self.config.tag.is_guarded() { "Commit to production?" } else { "Commit changes?" };
+        let note = (!atomic).then(|| {
+            SharedString::from(
+                "This engine applies these one at a time, not as a transaction: \
+                 if one fails, the ones before it stay applied.",
+            )
+        });
+        let weak = cx.entity().downgrade();
+        let to_run = statements.clone();
+        sql_dialog::confirm(
+            window,
+            cx,
+            title,
+            note,
+            &statements,
+            self.db.dialect(),
+            "Commit",
+            self.config.tag.is_guarded(),
+            move |window, cx| {
+                let (tabs, statements) = (tabs.clone(), to_run.clone());
+                weak.update(cx, |this, cx| this.run_commit_all(tabs, statements, window, cx)).ok();
+            },
+        );
+    }
+
+    fn run_commit_all(
+        &mut self,
+        tabs: Vec<Entity<TableTab>>,
+        statements: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.committing = true;
+        cx.notify();
+        let db = self.db.clone();
+        let count: usize = tabs.iter().map(|tab| tab.read(cx).data_changes(cx)).sum();
+        let task = cx.background_spawn(async move { db.execute_in_transaction(&statements) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| {
+                this.committing = false;
+                match result {
+                    Ok(_) => {
+                        for tab in &tabs {
+                            tab.update(cx, |tab, cx| tab.committed(cx));
+                        }
+                        let tables = match tabs.len() {
+                            1 => String::new(),
+                            n => format!(" in {n} tables"),
+                        };
+                        window.push_toast(
+                            Toast::success(format!("Committed {count} change{}{tables}", plural(count))),
+                            cx,
+                        );
+                    }
+                    Err(err) => window.push_toast(
+                        Toast::error(format!("Commit failed: {}", super::error_text(&err))),
+                        cx,
+                    ),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn open_query(&mut self, title: String, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -715,7 +856,49 @@ impl Workspace {
 
     /// The toolbar, which is also the window's title bar: it shares its row
     /// with the traffic lights and moves the window from its bare areas.
+    /// Every open table's pending changes, with Preview, Discard and Commit
+    /// for them all.
+    fn render_pending(&self, pending: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .gap_1()
+            .child(
+                div()
+                    .px_2()
+                    .rounded(px(4.))
+                    .bg(cx.theme().warning.opacity(0.2))
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .child(format!("{pending} change{}", plural(pending))),
+            )
+            .child(
+                Button::new("preview-all")
+                    .ghost()
+                    .small()
+                    .label("Preview")
+                    .tooltip("Every pending change, in every table")
+                    .on_click(cx.listener(|this, _, window, cx| this.preview_all(window, cx))),
+            )
+            .child(
+                Button::new("discard-all")
+                    .ghost()
+                    .small()
+                    .label("Discard")
+                    .tooltip("Discard the changes in every table")
+                    .on_click(cx.listener(|this, _, window, cx| this.discard_all(window, cx))),
+            )
+            .child(
+                Button::new("commit-all")
+                    .primary()
+                    .small()
+                    .label("Commit")
+                    .loading(self.committing)
+                    .tooltip("Commit the changes in every table, together")
+                    .on_click(cx.listener(|this, _, window, cx| this.commit_all(window, cx))),
+            )
+    }
+
     fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pending = self.pending_changes(cx);
         let driver = self.config.driver;
         let tag = self.config.tag;
         let tag_color = tag_color(tag, cx);
@@ -884,20 +1067,25 @@ impl Workspace {
                     .min_w_0()
                     .gap_1()
                     .justify_end()
-                    .child(
-                        Button::new("backup")
-                            .ghost()
-                            .icon(IconName::HardDriveDownload)
-                            .tooltip("Back up database…")
-                            .on_click(cx.listener(|this, _, window, cx| this.backup(None, window, cx))),
-                    )
-                    .child(
-                        Button::new("restore")
-                            .ghost()
-                            .icon(IconName::HardDriveUpload)
-                            .tooltip("Restore from SQL file…")
-                            .on_click(cx.listener(|this, _, window, cx| this.restore(window, cx))),
-                    )
+                    // Pending changes take the place of backup and restore
+                    // (both in the File menu too), so the bar keeps its room.
+                    .when(pending > 0, |bar| bar.child(self.render_pending(pending, cx)))
+                    .when(pending == 0, |bar| {
+                        bar.child(
+                            Button::new("backup")
+                                .ghost()
+                                .icon(IconName::HardDriveDownload)
+                                .tooltip("Back up database…")
+                                .on_click(cx.listener(|this, _, window, cx| this.backup(None, window, cx))),
+                        )
+                        .child(
+                            Button::new("restore")
+                                .ghost()
+                                .icon(IconName::HardDriveUpload)
+                                .tooltip("Restore from SQL file…")
+                                .on_click(cx.listener(|this, _, window, cx| this.restore(window, cx))),
+                        )
+                    })
                     // The three panels, as in TablePlus and Zed.
                     .child(div().w(px(1.)).h(px(16.)).mx_1().bg(cx.theme().border))
                     .child(

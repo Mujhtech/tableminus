@@ -19,9 +19,9 @@ use gpui_kit::{
     *,
 };
 use super::toast::{Toast, ToastExt as _};
-use tm_core::{ColumnInfo, Database, ForeignKey, TableInfo, TableKind, Tag, Value};
+use tm_core::{ColumnInfo, Database, Dialect, ForeignKey, TableInfo, TableKind, Tag, Value};
 use tm_schema::TypeKind;
-use tm_edit::{Cell, Target};
+use tm_edit::{Cell, ChangeSet, Pending, Target};
 use tm_export::Format;
 
 use super::{
@@ -429,11 +429,69 @@ impl TableTab {
     }
 
     /// The statements committing would run, or why it can't.
-    fn pending_statements(&self, cx: &App) -> Result<Vec<String>, String> {
+    pub(super) fn pending_statements(&self, cx: &App) -> Result<Vec<String>, String> {
+        self.with_changes(cx, |changes, target| changes.statements(target).map_err(|e| e.to_string()))
+            .unwrap_or(Ok(vec![]))
+    }
+
+    /// Each pending change to the data, with the statements it makes.
+    pub(super) fn pending_changes(&self, cx: &App) -> Vec<(Pending, Result<Vec<String>, String>)> {
+        self.with_changes(cx, |changes, target| {
+            changes
+                .pending()
+                .into_iter()
+                .map(|change| (change, changes.statements_for(change, target).map_err(|e| e.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// How many rows have pending changes.
+    pub(super) fn data_changes(&self, cx: &App) -> usize {
+        self.data.read(cx).delegate().changes.as_ref().map_or(0, |c| c.len())
+    }
+
+    /// Leave one change out of the commit.
+    pub(super) fn revert_change(&mut self, change: Pending, cx: &mut Context<Self>) {
+        self.data.update(cx, |state, cx| {
+            if let Some(changes) = &mut state.delegate_mut().changes {
+                changes.revert(change);
+            }
+            state.refresh(cx);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// End the cell being typed in, so what's typed counts.
+    pub(super) fn finish_edit(&mut self, cx: &mut Context<Self>) {
+        self.data.update(cx, |state, cx| state.delegate_mut().commit_edit(cx));
+    }
+
+    /// Changes committed with others (the toolbar's Commit): drop them and
+    /// show the table as it now is.
+    pub(super) fn committed(&mut self, cx: &mut Context<Self>) {
+        self.data.update(cx, |state, _| {
+            if let Some(changes) = &mut state.delegate_mut().changes {
+                changes.clear();
+            }
+        });
+        self.error = None;
+        self.load(false, cx);
+    }
+
+    pub(super) fn has_no_key(&self) -> bool {
+        self.primary_key().is_empty()
+    }
+
+    pub(super) fn dialect(&self) -> Dialect {
+        self.db.dialect()
+    }
+
+    /// Run `f` with the pending changes and what they apply to.
+    fn with_changes<R>(&self, cx: &App, f: impl FnOnce(&ChangeSet, &Target) -> R) -> Option<R> {
         let grid = self.data.read(cx).delegate();
-        let Some(changes) = &grid.changes else {
-            return Ok(vec![]);
-        };
+        let changes = grid.changes.as_ref()?;
         let primary_key = self.primary_key();
         let types: Vec<String> = grid
             .columns
@@ -454,45 +512,16 @@ impl TableTab {
             rows: &grid.rows,
             types: &types,
         };
-        changes.statements(&target).map_err(|e| e.to_string())
+        Some(f(changes, &target))
     }
 
+    /// The pending changes, each of which can be left out.
     fn preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = match self.pending_statements(cx) {
-            Ok(statements) if statements.is_empty() => "-- No pending changes".to_string(),
-            Ok(statements) => statements.join(";\n") + ";",
-            Err(err) => format!("-- {err}"),
-        };
-        let no_key = self.primary_key().is_empty() && self.has_changes(cx);
-        window.open_dialog(cx, move |dialog, _, cx| {
-            dialog
-                .title("Pending changes")
-                .w(px(640.))
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .when(no_key, |d| {
-                            d.child(
-                                div()
-                                    .text_sm()
-                                    .text_color(cx.theme().warning)
-                                    .child("This table has no primary key: rows are matched on every column."),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("sql-preview")
-                                .max_h(px(360.))
-                                .overflow_y_scroll()
-                                .p_2()
-                                .rounded(px(6.))
-                                .bg(cx.theme().muted)
-                                .font_family("Menlo")
-                                .text_xs()
-                                .child(text.clone()),
-                        ),
-                )
+        let weak = cx.entity().downgrade();
+        let on_commit: super::changes::CommitHandler = Rc::new(move |window, cx| {
+            weak.update(cx, |tab, cx| tab.commit_data(window, cx)).ok();
         });
+        super::changes::open_preview(vec![cx.entity()], on_commit, window, cx);
     }
 
     /// ⌘S: the changes to what is shown, data or structure.
@@ -592,7 +621,7 @@ impl TableTab {
         }
     }
 
-    fn discard_data(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn discard_data(&mut self, cx: &mut Context<Self>) {
         self.data.update(cx, |state, cx| {
             let grid = state.delegate_mut();
             grid.cancel_edit();
