@@ -101,8 +101,8 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 
 ### M5: Structure
 - [x] Columns, indexes, foreign keys, triggers and DDL from every driver (tested live)
-- [~] Edit structure: add, rename, change, drop columns; add and drop indexes; DDL review before it runs (DDL tested live on Postgres, MySQL, SQL Server, ClickHouse; UI not yet checked on screen)
-- [~] Create, drop and truncate tables (sidebar menu, New Table dialog)
+- [x] Edit structure: add, rename, change, drop columns; add and drop indexes; DDL review before it runs (DDL tested live on Postgres, MySQL, SQL Server, ClickHouse); ⌘I, ⌘⌫ and ⌘S as on data
+- [x] Create, drop and truncate tables (sidebar menu, New Table dialog)
 - [~] Functions, procedures and sequences in the sidebar, opening their definition
 - [x] Table info: rows (exact or estimate), size, comment, engine details
 
@@ -112,9 +112,9 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [~] Back up to SQL and restore from SQL (round trip tested live on Postgres and MySQL; pg_dump / mysqldump / sqlite3 used when installed)
 
 ### M7: Polish
-- [~] Dark mode following the system, or set in Preferences
-- [~] Preferences window (⌘,): appearance, font size, rows per page, safe mode, history
-- [~] Console of every statement and metadata request (⌘⇧L)
+- [x] Dark mode following the system, or set in Preferences
+- [x] Preferences window (⌘,): appearance, font size, rows per page, safe mode, history
+- [x] Console of every statement and metadata request (⌘⇧L)
 - [x] Menu bar with every action and its shortcut
 - [x] App icon and bundle (`scripts/bundle.sh`): ad-hoc signed, or Developer ID + notarization when configured
 
