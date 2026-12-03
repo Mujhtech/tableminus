@@ -1,0 +1,163 @@
+mod assets;
+mod state;
+mod ui;
+
+use gpui_kit::*;
+use ui::actions::*;
+
+actions!(tableminus, [Quit, About]);
+
+fn main() {
+    gpui_kit::application()
+        .with_assets(assets::Assets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            state::AppState::init(cx);
+            state::apply_appearance(None, cx);
+            ui::actions::bind_keys(cx);
+            ui::picker::bind_keys(cx);
+            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_action(|_: &NewWindow, cx| open_main_window(cx));
+            cx.on_action(|_: &OpenSettings, cx| open_settings(cx));
+            cx.set_menus(menus());
+            open_main_window(cx);
+            // Debug builds: `TM_DEV` scripts a run for screenshots without a
+            // mouse (`settings` opens Preferences too). Such a run does not
+            // push the frontmost app aside, so it takes no clicks meant for it.
+            let dev = std::env::var("TM_DEV").ok().filter(|_| cfg!(debug_assertions));
+            if dev.as_deref() == Some("settings") {
+                open_settings(cx);
+            }
+            cx.activate(dev.is_none());
+        });
+}
+
+/// A window starting on the connections screen. Each window holds its own
+/// connection, so two databases can be open side by side.
+fn open_main_window(cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+    let options = WindowOptions {
+        window_min_size: Some(size(px(800.), px(500.))),
+        show: !shots_only(),
+        ..ui::chrome::window_options("TableMinus", bounds, ui::chrome::BAR_HEIGHT)
+    };
+    if let Err(err) = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| ui::AppView::new(window, cx))) {
+        eprintln!("could not open a window: {err:#}");
+    }
+}
+
+/// A scripted debug run that only takes off-screen shots (`TM_DEV` with
+/// `TM_SHOTS` set, built with the `shots` feature) never shows its windows,
+/// so nothing appears on the screen of whoever is at the machine.
+fn shots_only() -> bool {
+    cfg!(all(debug_assertions, feature = "shots"))
+        && std::env::var_os("TM_DEV").is_some()
+        && std::env::var_os("TM_SHOTS").is_some()
+}
+
+thread_local! {
+    static SETTINGS_WINDOW: std::cell::RefCell<Option<AnyWindowHandle>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The preferences window; brought forward when already open.
+fn open_settings(cx: &mut App) {
+    if let Some(handle) = SETTINGS_WINDOW.with(|w| *w.borrow()) {
+        if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
+            return;
+        }
+    }
+    let bounds = Bounds::centered(None, size(px(560.), px(300.)), cx);
+    let options = WindowOptions {
+        is_resizable: false,
+        show: !shots_only(),
+        ..ui::chrome::window_options("Preferences", bounds, ui::chrome::BAR_HEIGHT)
+    };
+    match gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| ui::settings::SettingsView::new(window, cx))) {
+        Ok((handle, _)) => SETTINGS_WINDOW.with(|w| *w.borrow_mut() = Some(handle)),
+        Err(err) => eprintln!("could not open preferences: {err:#}"),
+    }
+}
+
+/// The menu bar: every action with its shortcut, as on a native Mac app.
+fn menus() -> Vec<Menu> {
+    vec![
+        Menu {
+            name: "TableMinus".into(),
+            items: vec![
+                MenuItem::action("Preferences…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action("Quit TableMinus", Quit),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "File".into(),
+            items: vec![
+                MenuItem::action("New Window", NewWindow),
+                MenuItem::action("New Query", NewQuery),
+                MenuItem::action("New Table…", NewTable),
+                MenuItem::action("Open…", QuickOpen),
+                MenuItem::action("Switch Database…", SwitchDatabase),
+                MenuItem::separator(),
+                MenuItem::action("Export…", ExportData),
+                MenuItem::action("Back Up Database…", BackupDatabase),
+                MenuItem::action("Restore from SQL File…", RestoreDatabase),
+                MenuItem::separator(),
+                MenuItem::action("Close Tab", CloseTab),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "Edit".into(),
+            items: vec![
+                MenuItem::action("Insert Row", InsertRow),
+                MenuItem::action("Duplicate Row", DuplicateRow),
+                MenuItem::action("Delete Row", DeleteRows),
+                MenuItem::separator(),
+                MenuItem::action("Set NULL", SetNull),
+                MenuItem::action("Set Empty String", SetEmpty),
+                MenuItem::action("Set DEFAULT", SetDefault),
+                MenuItem::separator(),
+                MenuItem::action("Copy Row as TSV", CopyRowsTsv),
+                MenuItem::action("Copy Row as JSON", CopyRowsJson),
+                MenuItem::action("Copy Row as SQL", CopyRowsSql),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "Query".into(),
+            items: vec![
+                MenuItem::action("Run All", RunAll),
+                MenuItem::action("Explain", Explain),
+                MenuItem::action("Stop", CancelQuery),
+                MenuItem::action("Format SQL", FormatSql),
+                MenuItem::action("Save to Favorites", SaveFavorite),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "Data".into(),
+            items: vec![
+                MenuItem::action("Commit Changes", Commit),
+                MenuItem::action("Preview Changes", PreviewChanges),
+                MenuItem::action("Discard Changes", Discard),
+                MenuItem::separator(),
+                MenuItem::action("Reload", Reload),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                MenuItem::action("Toggle Details Panel", ToggleInspector),
+                MenuItem::action("Toggle Console", ToggleConsole),
+                MenuItem::separator(),
+                MenuItem::action("Next Tab", NextTab),
+                MenuItem::action("Previous Tab", PrevTab),
+            ],
+            disabled: false,
+        },
+    ]
+}

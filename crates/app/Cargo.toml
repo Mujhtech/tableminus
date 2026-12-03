@@ -1,0 +1,24 @@
+[package]
+name = "tableminus"
+description = "A TablePlus-style database client built with GPUI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+gpui-kit.workspace = true
+lsp-types.workspace = true
+tm-connect.workspace = true
+tm-core.workspace = true
+tm-dump.workspace = true
+tm-edit.workspace = true
+tm-export.workspace = true
+tm-import.workspace = true
+tm-schema.workspace = true
+tm-sql.workspace = true
+tm-store.workspace = true
+
+[features]
+# Debug screenshots rendered off screen: the `shot:NAME` step of `TM_DEV`.
+shots = ["gpui-kit/test-support"]

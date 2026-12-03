@@ -1,0 +1,133 @@
+//! Every action the app handles, and the default keymap.
+
+use gpui_kit::*;
+
+actions!(
+    workspace,
+    [
+        /// Open a new SQL editor tab.
+        NewQuery,
+        CloseTab,
+        /// Reload the table list and the active tab.
+        Reload,
+        NextTab,
+        PrevTab,
+        /// Jump to a table by name.
+        QuickOpen,
+        ToggleSidebar,
+        /// Switch to another database (or schema, keyspace, dataset).
+        SwitchDatabase,
+        /// Show the log of everything sent to the server.
+        ToggleConsole,
+        /// The right panel: details of what is selected.
+        ToggleInspector,
+        NewTable,
+        /// Dump the database to an SQL file.
+        BackupDatabase,
+        /// Run an SQL file against the connection.
+        RestoreDatabase,
+    ]
+);
+
+actions!(
+    app,
+    [
+        /// Open another window, with its own connection.
+        NewWindow,
+        /// Preferences.
+        OpenSettings,
+    ]
+);
+
+actions!(
+    table,
+    [
+        /// Commit pending changes.
+        Commit,
+        Discard,
+        /// Show the SQL that commit would run.
+        PreviewChanges,
+        InsertRow,
+        DuplicateRow,
+        DeleteRows,
+        SetNull,
+        SetEmpty,
+        SetDefault,
+        CopyRowsTsv,
+        CopyRowsJson,
+        CopyRowsSql,
+        ExportData,
+        /// Add a column filter row.
+        AddFilter,
+    ]
+);
+
+actions!(
+    grid,
+    [
+        /// Keep the edit and edit the next cell.
+        NextCell,
+        /// Keep the edit and edit the previous cell.
+        PrevCell,
+        /// Drop the edit in progress.
+        CancelCellEdit,
+    ]
+);
+
+actions!(
+    query,
+    [
+        /// Run the statement under the cursor.
+        RunCurrent,
+        /// Run every statement in the editor.
+        RunAll,
+        FormatSql,
+        SaveFavorite,
+        CancelQuery,
+        /// Show how the server would run the statement under the cursor.
+        Explain,
+    ]
+);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-t", NewQuery, Some("Workspace")),
+        KeyBinding::new("cmd-w", CloseTab, Some("Workspace")),
+        KeyBinding::new("cmd-r", Reload, Some("Workspace")),
+        KeyBinding::new("ctrl-tab", NextTab, Some("Workspace")),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Workspace")),
+        KeyBinding::new("cmd-}", NextTab, Some("Workspace")),
+        KeyBinding::new("cmd-{", PrevTab, Some("Workspace")),
+        KeyBinding::new("cmd-p", QuickOpen, Some("Workspace")),
+        KeyBinding::new("cmd-0", ToggleSidebar, Some("Workspace")),
+        KeyBinding::new("cmd-k", SwitchDatabase, Some("Workspace")),
+        KeyBinding::new("cmd-shift-l", ToggleConsole, Some("Workspace")),
+        KeyBinding::new("cmd-shift-n", NewTable, Some("Workspace")),
+        KeyBinding::new("cmd-n", NewWindow, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        // Deeper than the Root's tab-focus binding, so these win while a
+        // cell is being edited.
+        KeyBinding::new("tab", NextCell, Some("CellEditor")),
+        KeyBinding::new("shift-tab", PrevCell, Some("CellEditor")),
+        KeyBinding::new("escape", CancelCellEdit, Some("CellEditor")),
+        KeyBinding::new("cmd-f", AddFilter, Some("TableTab")),
+        KeyBinding::new("cmd-s", Commit, Some("TableTab")),
+        KeyBinding::new("cmd-shift-p", PreviewChanges, Some("TableTab")),
+        KeyBinding::new("cmd-i", InsertRow, Some("TableTab")),
+        KeyBinding::new("cmd-d", DuplicateRow, Some("TableTab")),
+        KeyBinding::new("cmd-backspace", DeleteRows, Some("TableTab")),
+        KeyBinding::new("cmd-shift-c", CopyRowsTsv, Some("TableTab")),
+        KeyBinding::new("cmd-shift-c", CopyRowsTsv, Some("QueryTab")),
+        KeyBinding::new("cmd-e", ExportData, Some("TableTab")),
+        KeyBinding::new("cmd-e", ExportData, Some("QueryTab")),
+        KeyBinding::new("cmd-shift-d", ToggleInspector, Some("Workspace")),
+        // The editor runs it itself (as its own ⌘↩); this one serves the
+        // rest of the tab, and names the key in tooltips.
+        KeyBinding::new("cmd-enter", RunCurrent, Some("QueryTab")),
+        KeyBinding::new("cmd-shift-enter", RunAll, Some("QueryTab")),
+        KeyBinding::new("cmd-i", FormatSql, Some("QueryTab")),
+        KeyBinding::new("cmd-shift-s", SaveFavorite, Some("QueryTab")),
+        KeyBinding::new("cmd-.", CancelQuery, Some("QueryTab")),
+        KeyBinding::new("cmd-shift-e", Explain, Some("QueryTab")),
+    ]);
+}
