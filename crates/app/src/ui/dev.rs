@@ -11,7 +11,8 @@
 //!   `type:TEXT` types into what has focus, `key:KEYS` presses keys
 //!   (`key:enter`, `key:cmd-enter`, `key:down down`), and `click:X,Y`
 //!   clicks at a point of the window, in points from its top left
-//!   (`click-other:X,Y` of the first other window, such as Preferences).
+//!   (`dblclick:X,Y` double-clicks; `click-other:X,Y` clicks in the first
+//!   other window, such as Preferences).
 //!   Shots need the `shots` feature; they render the frame off screen, so the
 //!   window need not be visible.
 //! - connections screen: `picker`, `form`, `fold:GROUP`, `connect:NAME`,
@@ -94,6 +95,15 @@ pub fn press(keys: &str, window: &mut Window, cx: &mut App) {
 /// Click at `X,Y`, in points from the window's top left. Only the window
 /// sees it: the pointer does not move.
 pub fn click(at: &str, window: &mut Window, cx: &mut App) {
+    click_times(at, 1, window, cx);
+}
+
+/// Two clicks at a point, the second counted as a double-click.
+pub fn double_click(at: &str, window: &mut Window, cx: &mut App) {
+    click_times(at, 2, window, cx);
+}
+
+fn click_times(at: &str, times: usize, window: &mut Window, cx: &mut App) {
     let point_at = at
         .split_once(',')
         .and_then(|(x, y)| Some(point(px(x.trim().parse().ok()?), px(y.trim().parse().ok()?))));
@@ -102,19 +112,21 @@ pub fn click(at: &str, window: &mut Window, cx: &mut App) {
         return;
     };
     let modifiers = Modifiers::default();
-    let events = [
-        PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }),
-        PlatformInput::MouseDown(MouseDownEvent {
-            button: MouseButton::Left,
-            position,
-            modifiers,
-            click_count: 1,
-            first_mouse: false,
-        }),
-        PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: 1 }),
-    ];
-    for event in events {
-        window.dispatch_event(event, cx);
+    window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
+    for click_count in 1..=times {
+        let events = [
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            }),
+            PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count }),
+        ];
+        for event in events {
+            window.dispatch_event(event, cx);
+        }
     }
 }
 

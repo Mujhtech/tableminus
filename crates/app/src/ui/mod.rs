@@ -160,6 +160,12 @@ impl AppView {
                         dev::click(at, window, cx);
                     })
                     .is_ok()
+                } else if let Some(at) = step.strip_prefix("dblclick:") {
+                    cx.update(|window, cx| {
+                        dev::draw(window, cx);
+                        dev::double_click(at, window, cx);
+                    })
+                    .is_ok()
                 } else if let Some(keys) = step.strip_prefix("key:") {
                     cx.update(|window, cx| {
                         dev::draw(window, cx);

@@ -56,8 +56,9 @@ Steps are separated by `;` and run a moment apart:
   (any action, sent from the open tab, e.g. `action:table::AddFilter`),
   `type:TEXT` (types into what has focus), `key:KEYS` (`key:enter`,
   `key:cmd-enter`, `key:down down`), `click:X,Y` (clicks at a point of the
-  window, in points from its top left; `click-other:X,Y` in the first other
-  window, such as Preferences), and `shot:NAME`, which writes the
+  window, in points from its top left; `dblclick:X,Y` double-clicks;
+  `click-other:X,Y` clicks in the first other window, such as Preferences),
+  and `shot:NAME`, which writes the
   window as `NAME.png` into `TM_SHOTS` (default: the current directory);
   `shot-other:NAME` writes the other windows as `NAME-1.png`…;
 - on the connections screen: `picker` opens the engine picker, `form` the
