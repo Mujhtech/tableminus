@@ -160,6 +160,8 @@ pub struct ConnectionsView {
     selected: Option<u64>,
     status: Option<(bool, SharedString)>,
     connecting: Option<u64>,
+    /// Groups the user folded.
+    folded: std::collections::HashSet<String>,
     /// The window has no title bar of its own: bare areas move it.
     drag: super::chrome::WindowDrag,
     _subscriptions: Vec<Subscription>,
@@ -188,6 +190,7 @@ impl ConnectionsView {
             selected: None,
             status: None,
             connecting: None,
+            folded: Default::default(),
             drag: Default::default(),
             _subscriptions: subscriptions,
         }
@@ -711,24 +714,45 @@ impl ConnectionsView {
 
         let mut items: Vec<AnyElement> = Vec::new();
         let mut last_group: Option<String> = None;
-        for (ix, config) in connections.into_iter().enumerate() {
-            if !config.group.is_empty() && last_group.as_deref() != Some(config.group.as_str()) {
+        let searching = !query.is_empty();
+        for (ix, config) in connections.iter().cloned().enumerate() {
+            let group = config.group.clone();
+            // A group folds, as in the sidebar's tree; a search shows all
+            // that matches.
+            let open = group.is_empty() || searching || !self.folded.contains(&group);
+            if !group.is_empty() && last_group.as_deref() != Some(group.as_str()) {
+                let count = connections.iter().filter(|c| c.group == group).count();
+                let key = group.clone();
                 items.push(
                     h_flex()
+                        .id(SharedString::from(format!("group-{group}")))
+                        .mt_2()
+                        .h(px(26.))
                         .gap_1p5()
                         .px_2()
-                        .pt_3()
-                        .pb_1()
+                        .rounded(px(4.))
                         .text_xs()
                         .font_semibold()
                         .text_color(cx.theme().muted_foreground)
-                        .child(Icon::new(IconName::Folder).xsmall())
-                        .child(config.group.clone())
+                        .cursor_pointer()
+                        .hover(|d| d.bg(cx.theme().list_hover))
+                        .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall())
+                        .child(Icon::new(if open { IconName::FolderOpen } else { IconName::Folder }).xsmall())
+                        .child(div().flex_1().child(group.clone()))
+                        .child(div().font_normal().child(count.to_string()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.folded.remove(&key) {
+                                this.folded.insert(key.clone());
+                            }
+                            cx.notify();
+                        }))
                         .into_any_element(),
                 );
-                last_group = Some(config.group.clone());
+                last_group = Some(group.clone());
             }
-            items.push(self.render_item(ix, config, cx).into_any_element());
+            if open {
+                items.push(self.render_item(ix, config, cx).into_any_element());
+            }
         }
 
         let footer: SharedString = match (&self.status, &self.form, &self.picker) {
