@@ -36,8 +36,8 @@ pub enum Appearance {
     Dark,
 }
 
-/// How the interface was left: what is folded. Not preferences, so not in
-/// the Settings window.
+/// How the interface was left: what is folded, where diagram cards were
+/// moved. Not preferences, so not in the Settings window.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiState {
@@ -46,6 +46,9 @@ pub struct UiState {
     pub sidebar_folds: BTreeMap<String, BTreeSet<String>>,
     /// Folded groups in the connection list.
     pub folded_groups: BTreeSet<String>,
+    /// Where cards were dragged in the ER diagram, per place: table (with
+    /// its schema) to its top left, in points.
+    pub diagram_positions: BTreeMap<String, BTreeMap<String, (i32, i32)>>,
 }
 
 impl UiState {
@@ -463,6 +466,7 @@ mod tests {
         let mut state = UiState::default();
         state.sidebar_folds.insert(UiState::place(7, "app"), ["schema:auth".to_string()].into());
         state.folded_groups.insert("Shop".into());
+        state.diagram_positions.insert(UiState::place(7, "app"), [("public.orders".to_string(), (120, -40))].into());
         store.save_ui_state(&state).unwrap();
         assert_eq!(store.ui_state(), state);
         // Unreadable or partial files fall back to the defaults.
