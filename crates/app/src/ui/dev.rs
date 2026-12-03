@@ -13,7 +13,9 @@
 //!   clicks at a point of the window, in points from its top left
 //!   (`dblclick:X,Y` double-clicks; `click-other:X,Y` clicks in the first
 //!   other window, such as Preferences; `hover:X,Y` only moves there, for
-//!   a tooltip).
+//!   a tooltip; `drag:X,Y,X2,Y2` presses at one point and lets go at the
+//!   other; `scroll:X,Y,DX,DY` scrolls by DX,DY points there, and
+//!   `zoom:X,Y,DY` does so holding ⌘).
 //!   Shots need the `shots` feature; they render the frame off screen, so the
 //!   window need not be visible.
 //! - connections screen: `picker`, `form`, `fold:GROUP`, `connect:NAME`,
@@ -127,6 +129,50 @@ pub fn hover(at: &str, window: &mut Window, cx: &mut App) {
     };
     let event = MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() };
     window.dispatch_event(PlatformInput::MouseMove(event), cx);
+}
+
+/// Press at `X,Y`, move in a few steps to `X2,Y2` and let go there.
+pub fn drag(at: &str, window: &mut Window, cx: &mut App) {
+    let parts: Vec<f32> = at.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    let [x1, y1, x2, y2] = parts[..] else {
+        eprintln!("{at}: want X,Y,X2,Y2");
+        return;
+    };
+    let (from, to) = (point(px(x1), px(y1)), point(px(x2), px(y2)));
+    let modifiers = Modifiers::default();
+    let button = MouseButton::Left;
+    window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: from, pressed_button: None, modifiers }), cx);
+    let down = MouseDownEvent { button, position: from, modifiers, click_count: 1, first_mouse: false };
+    window.dispatch_event(PlatformInput::MouseDown(down), cx);
+    for step in 1..=8 {
+        let t = step as f32 / 8.;
+        let position = point(px(x1 + (x2 - x1) * t), px(y1 + (y2 - y1) * t));
+        window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: Some(button), modifiers }), cx);
+    }
+    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position: to, modifiers, click_count: 1 }), cx);
+}
+
+/// Scroll by `DX,DY` points at `X,Y`; with `platform`, as with ⌘ held.
+pub fn scroll(at: &str, platform: bool, window: &mut Window, cx: &mut App) {
+    let parts: Vec<f32> = at.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    let (x, y, dx, dy) = match parts[..] {
+        [x, y, dx, dy] => (x, y, dx, dy),
+        [x, y, dy] if platform => (x, y, 0., dy),
+        _ => {
+            eprintln!("{at}: want X,Y,DX,DY (or X,Y,DY to zoom)");
+            return;
+        }
+    };
+    let position = point(px(x), px(y));
+    let modifiers = Modifiers { platform, ..Default::default() };
+    window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
+    let event = ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
+        modifiers,
+        ..Default::default()
+    };
+    window.dispatch_event(PlatformInput::Scroll(event), cx);
 }
 
 fn click_times(at: &str, times: usize, window: &mut Window, cx: &mut App) {

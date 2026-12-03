@@ -189,6 +189,24 @@ impl AppView {
                         dev::click(at, window, cx);
                     })
                     .is_ok()
+                } else if let Some(at) = step.strip_prefix("drag:") {
+                    cx.update(|window, cx| {
+                        dev::draw(window, cx);
+                        dev::drag(at, window, cx);
+                    })
+                    .is_ok()
+                } else if let Some(at) = step.strip_prefix("scroll:") {
+                    cx.update(|window, cx| {
+                        dev::draw(window, cx);
+                        dev::scroll(at, false, window, cx);
+                    })
+                    .is_ok()
+                } else if let Some(at) = step.strip_prefix("zoom:") {
+                    cx.update(|window, cx| {
+                        dev::draw(window, cx);
+                        dev::scroll(at, true, window, cx);
+                    })
+                    .is_ok()
                 } else if let Some(at) = step.strip_prefix("hover:") {
                     cx.update(|window, cx| {
                         dev::draw(window, cx);
