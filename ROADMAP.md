@@ -113,6 +113,7 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 
 ### M7: Polish
 - [x] Dark mode following the system, or set in Preferences
+- [x] Themes in Preferences: TableMinus, One, GitHub, Solarized, Gruvbox, Catppuccin and Tokyo Night, each light and dark, the SQL editor's colours included
 - [x] Preferences window (⌘,): appearance, font size, rows per page, safe mode, history
 - [x] Console of every statement and metadata request (⌘⇧L)
 - [x] Menu bar with every action and its shortcut

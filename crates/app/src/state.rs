@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use gpui_kit::{
     App, Global, Hsla, Pixels, Window,
-    component::{Theme, ThemeMode},
+    component::{Theme, ThemeMode, highlighter::SyntaxColors},
     px, rgb,
 };
 use tm_store::{Appearance, Settings, Store};
+
+use crate::themes::{self, Palette, Syntax};
 
 pub struct AppState {
     pub store: Arc<Store>,
@@ -59,10 +61,12 @@ pub fn apply_appearance(window: Option<&mut Window>, cx: &mut App) {
         Appearance::Dark => Theme::change(ThemeMode::Dark, window, cx),
     }
     let data = px(settings.font_size as f32);
+    let chosen = themes::find(&settings.theme);
     Theme::update(cx, |theme| {
         theme.font_size = px(UI_FONT_SIZE);
         theme.mono_font_size = data;
-        palette(theme);
+        let colors = chosen.palette(theme.is_dark());
+        palette(theme, &colors);
     });
 }
 
@@ -75,30 +79,29 @@ fn hex(value: u32) -> Hsla {
     rgb(value).into()
 }
 
-/// Quiet, macOS-like colours over the component library's defaults: soft
-/// graphite (not black) in dark mode, white and light grey in light mode,
-/// system blue for focus and selection.
-fn palette(theme: &mut Theme) {
+/// The chosen theme's colours over the component library's defaults. The
+/// default, TableMinus, is quiet and macOS-like: soft graphite (not black)
+/// in dark mode, white and light grey in light mode, system blue for focus
+/// and selection.
+fn palette(theme: &mut Theme, p: &Palette) {
     let dark = theme.is_dark();
-    let blue = if dark { hex(0x0a84ff) } else { hex(0x007aff) };
-    let shade = |dark_value: u32, light_value: u32| if dark { hex(dark_value) } else { hex(light_value) };
-
-    let background = shade(0x1e1e1e, 0xffffff);
-    let foreground = shade(0xe5e5e5, 0x1d1d1f);
-    let muted_foreground = shade(0x8e8e93, 0x6e6e73);
-    let border = shade(0x323232, 0xe2e2e4);
-    let raised = shade(0x262626, 0xf5f5f7);
+    let blue = hex(p.blue);
+    let foreground = hex(p.foreground);
+    let border = hex(p.border);
+    let raised = hex(p.raised);
+    let background = hex(p.background);
+    let muted_foreground = hex(p.muted_foreground);
 
     theme.background = background;
     theme.foreground = foreground;
     theme.border = border;
-    theme.input = shade(0x3a3a3c, 0xd2d2d7);
-    theme.window_border = shade(0x3a3a3c, 0xd2d2d7);
-    theme.muted = shade(0x2a2a2a, 0xf2f2f4);
+    theme.input = hex(p.input);
+    theme.window_border = hex(p.input);
+    theme.muted = hex(p.muted);
     theme.muted_foreground = muted_foreground;
-    theme.accent = shade(0x2f2f31, 0xebebed);
+    theme.accent = hex(p.accent);
     theme.accent_foreground = foreground;
-    theme.popover = shade(0x2a2a2c, 0xffffff);
+    theme.popover = hex(p.popover);
     theme.popover_foreground = foreground;
     theme.overlay = if dark { Hsla::black().opacity(0.45) } else { Hsla::black().opacity(0.2) };
 
@@ -110,19 +113,19 @@ fn palette(theme: &mut Theme) {
     theme.button_primary_hover = blue.opacity(0.9);
     theme.button_primary_active = blue.opacity(0.8);
     theme.button_primary_foreground = hex(0xffffff);
-    // Destructive confirmations (drop, truncate): solid system red, as the
-    // primary button is solid blue.
-    let red = if dark { hex(0xff453a) } else { hex(0xff3b30) };
+    // Destructive confirmations (drop, truncate): solid red, as the primary
+    // button is solid blue.
+    let red = hex(p.red);
     theme.button_danger = red;
     theme.button_danger_hover = red.opacity(0.9);
     theme.button_danger_active = red.opacity(0.8);
     theme.button_danger_foreground = hex(0xffffff);
-    theme.secondary = shade(0x2f2f31, 0xf0f0f2);
-    theme.secondary_hover = shade(0x38383a, 0xe8e8ea);
-    theme.secondary_active = shade(0x404042, 0xe0e0e2);
+    theme.secondary = hex(p.secondary);
+    theme.secondary_hover = hex(p.secondary_hover);
+    theme.secondary_active = hex(p.secondary_active);
     // Ghost buttons, which are mostly icons, sit quiet until hovered (then
     // `accent_foreground`) or switched on, as Zed's icon buttons do.
-    theme.secondary_foreground = shade(0xa1a1a6, 0x5e5e63);
+    theme.secondary_foreground = hex(p.secondary_foreground);
     theme.button_secondary_foreground = foreground;
     theme.ring = blue;
     // Focus shows as the border turning blue, without a glow around it, as
@@ -131,45 +134,100 @@ fn palette(theme: &mut Theme) {
     theme.selection = blue.opacity(if dark { 0.4 } else { 0.25 });
     theme.caret = blue;
     theme.link = blue;
+    // Pending changes (yellow), new rows (green) and deleted ones (red).
+    if let Some(green) = p.green {
+        theme.success = hex(green);
+    }
+    if let Some(yellow) = p.yellow {
+        theme.warning = hex(yellow);
+    }
+    if p.green.is_some() {
+        theme.danger = red;
+    }
 
     theme.title_bar = raised;
     theme.title_bar_border = border;
     theme.sidebar = raised;
     theme.sidebar_border = border;
     theme.sidebar_foreground = foreground;
-    theme.sidebar_accent = shade(0x333335, 0xe6e6e8);
+    theme.sidebar_accent = hex(p.sidebar_accent);
     theme.sidebar_accent_foreground = foreground;
     theme.status_bar = raised;
     theme.status_bar_border = border;
 
     theme.colors.list = background;
-    theme.list_even = shade(0x222222, 0xfafafa);
+    theme.list_even = hex(p.list_even);
     theme.list_head = raised;
-    theme.list_hover = shade(0x2c2c2e, 0xf0f0f2);
+    theme.list_hover = hex(p.list_hover);
     theme.list_active = blue.opacity(if dark { 0.3 } else { 0.14 });
     theme.list_active_border = blue.opacity(0.0);
 
     theme.table = background;
-    theme.table_even = shade(0x232323, 0xf7f7f9);
+    theme.table_even = hex(p.table_even);
     theme.table_head = raised;
     theme.table_head_foreground = muted_foreground;
-    theme.table_hover = shade(0x29292b, 0xf0f0f2);
+    theme.table_hover = hex(p.table_hover);
     theme.table_active = blue.opacity(if dark { 0.32 } else { 0.16 });
     theme.table_active_border = blue;
     // Stripes already part the rows: their lines stay faint.
-    theme.table_row_border = shade(0x262626, 0xf0f0f2);
+    theme.table_row_border = hex(p.row_border);
 
     theme.tab_bar = raised;
     theme.tab = raised;
     theme.tab_active = background;
     theme.tab_foreground = muted_foreground;
     theme.tab_active_foreground = foreground;
-    theme.tab_bar_segmented = shade(0x2c2c2e, 0xe9e9eb);
+    theme.tab_bar_segmented = hex(p.segmented);
 
-    // The SQL editor sits on the window background, with a faint current line.
+    // The SQL editor sits on the window background, with a faint current
+    // line, in the theme's syntax colours.
     let mut highlight = (*theme.highlight_theme).clone();
     highlight.style.editor_background = Some(background);
-    highlight.style.editor_active_line = Some(shade(0x242426, 0xf6f8fb));
-    highlight.style.editor_line_number = Some(shade(0x5a5a5e, 0xb0b0b5));
+    highlight.style.editor_foreground = Some(foreground);
+    highlight.style.editor_active_line = Some(hex(p.active_line));
+    highlight.style.editor_line_number = Some(hex(p.line_number));
+    highlight.style.editor_active_line_number = Some(foreground);
+    if let Some(syntax) = &p.syntax {
+        highlight.style.syntax = syntax_colors(syntax, p.foreground);
+    }
     theme.highlight_theme = Arc::new(highlight);
+}
+
+/// The editor's syntax colours. The library keeps their fields private, so
+/// they are read from the JSON its theme files use.
+fn syntax_colors(s: &Syntax, foreground: u32) -> SyntaxColors {
+    let color = |c: u32| serde_json::json!({ "color": format!("#{c:06x}") });
+    let json = serde_json::json!({
+        "keyword": color(s.keyword),
+        "string": color(s.string),
+        "number": color(s.number),
+        "boolean": color(s.constant),
+        "constant": color(s.constant),
+        "comment": { "color": format!("#{:06x}", s.comment), "font_style": "italic" },
+        "comment.doc": { "color": format!("#{:06x}", s.comment), "font_style": "italic" },
+        "function": color(s.function),
+        "type": color(s.type_),
+        "variable": color(foreground),
+        "property": color(foreground),
+        "operator": color(foreground),
+        "punctuation": color(foreground),
+    });
+    serde_json::from_value(json).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::syntax_colors;
+    use crate::themes::THEMES;
+
+    #[test]
+    fn every_theme_colours_the_editor() {
+        for theme in THEMES.iter().filter(|t| t.palette(true).syntax.is_some()) {
+            for dark in [false, true] {
+                let p = theme.palette(dark);
+                let colors = syntax_colors(&p.syntax.unwrap(), p.foreground);
+                assert!(colors.keyword.is_some() && colors.string.is_some() && colors.comment.is_some(), "{}", theme.name);
+            }
+        }
+    }
 }

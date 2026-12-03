@@ -1,10 +1,12 @@
-//! Preferences (⌘,): appearance, font size, rows per page, safe mode and
-//! history. Changes apply at once and are saved.
+//! Preferences (⌘,): appearance and theme, font size, rows per page, safe
+//! mode and history. Changes apply at once and are saved.
 
 use gpui_kit::{
     component::{
         ActiveTheme as _, FocusableExt as _, Sizable as _, StyledExt as _,
+        button::Button,
         checkbox::Checkbox,
+        menu::{DropdownMenu as _, PopupMenuItem},
         h_flex,
         input::{Input, InputEvent, InputState},
         tab::{Tab, TabBar},
@@ -15,7 +17,29 @@ use gpui_kit::{
 use super::toast::{Toast, ToastExt as _};
 use tm_store::{Appearance, Settings};
 
-use crate::state::AppState;
+use crate::{
+    state::AppState,
+    themes::{self, Palette},
+};
+
+/// A theme's colours in small squares: background, sidebar, accent and
+/// two of its syntax colours.
+fn swatches(p: &Palette, cx: &App) -> impl IntoElement {
+    let mut colors = vec![p.background, p.raised, p.blue];
+    if let Some(syntax) = &p.syntax {
+        colors.extend([syntax.keyword, syntax.string]);
+    } else {
+        colors.extend([p.red, p.foreground]);
+    }
+    h_flex().gap_0p5().children(colors.into_iter().map(|c| {
+        div()
+            .size(px(12.))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(rgb(c))
+    }))
+}
 
 pub struct SettingsView {
     page_size: Entity<InputState>,
@@ -100,7 +124,52 @@ impl Render for SettingsView {
 }
 
 impl SettingsView {
+    /// The theme in use, and a menu of them all, each with its colours in
+    /// the current appearance.
+    fn theme_menu(&self, settings: &Settings, cx: &mut Context<Self>) -> AnyElement {
+        let dark = cx.theme().is_dark();
+        let current = themes::find(&settings.theme).name;
+        let view = cx.entity().downgrade();
+        h_flex()
+            .gap_2()
+            .child(
+                Button::new("theme")
+                    .outline()
+                    .small()
+                    .label(current)
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, _| {
+                        themes::THEMES.iter().fold(menu, |menu, theme| {
+                            let view = view.clone();
+                            let palette = theme.palette(dark);
+                            menu.item(
+                                PopupMenuItem::element(move |_, cx| {
+                                    h_flex()
+                                        .gap_3()
+                                        .justify_between()
+                                        .w(px(190.))
+                                        .child(theme.name)
+                                        .child(swatches(&palette, cx))
+                                })
+                                .checked(theme.name == current)
+                                .on_click(move |_, window, cx| {
+                                    view.update(cx, |this, cx| {
+                                        let mut settings = AppState::settings(cx);
+                                        settings.theme = theme.name.to_string();
+                                        this.save(settings, window, cx);
+                                    })
+                                    .ok();
+                                }),
+                            )
+                        })
+                    }),
+            )
+            .child(swatches(&themes::find(current).palette(dark), cx))
+            .into_any_element()
+    }
+
     fn render_fields(&self, settings: &Settings, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme_menu = self.theme_menu(settings, cx);
         let label = |text: &'static str| {
             div()
                 .w(px(150.))
@@ -139,6 +208,7 @@ impl SettingsView {
                         })),
                 ),
             )
+            .child(h_flex().gap_3().child(label("Theme")).child(theme_menu))
             .child(
                 h_flex()
                     .gap_3()

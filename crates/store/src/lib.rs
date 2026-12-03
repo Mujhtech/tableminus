@@ -60,6 +60,8 @@ impl UiState {
 #[serde(default)]
 pub struct Settings {
     pub appearance: Appearance,
+    /// The theme's name; its light or dark variant follows `appearance`.
+    pub theme: String,
     /// Rows per page in table tabs.
     pub page_size: usize,
     /// Ask before committing grid edits or running writes on every
@@ -75,6 +77,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             appearance: Appearance::System,
+            theme: "TableMinus".into(),
             page_size: 300,
             always_confirm: false,
             font_size: 13,

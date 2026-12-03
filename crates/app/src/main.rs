@@ -1,5 +1,6 @@
 mod assets;
 mod state;
+mod themes;
 mod ui;
 
 use gpui_kit::{component::input, *};
@@ -68,7 +69,7 @@ fn open_settings(cx: &mut App) {
             return;
         }
     }
-    let bounds = Bounds::centered(None, size(px(560.), px(300.)), cx);
+    let bounds = Bounds::centered(None, size(px(560.), px(340.)), cx);
     let options = WindowOptions {
         is_resizable: false,
         show: !shots_only(),

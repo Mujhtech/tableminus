@@ -116,7 +116,9 @@ is sometimes skipped, so start with `wait`.
   back up to SQL (through the driver, or pg_dump / mysqldump / sqlite3) and
   restore from an SQL file
 - **Console** of everything sent to the server (⌘⇧L); **Preferences** (⌘,):
-  appearance, font size, rows per page, safe mode, history
+  appearance, theme (TableMinus, One, GitHub, Solarized, Gruvbox, Catppuccin,
+  Tokyo Night; each light and dark), font size, rows per page, safe mode,
+  history
 - ⌘P open anything, ⌘K switch database, ⌘T new query, ⌘W close tab, ⌘R
   reload, ⌘0 sidebar
 
