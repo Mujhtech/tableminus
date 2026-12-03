@@ -190,7 +190,7 @@ impl ConnectionsView {
             selected: None,
             status: None,
             connecting: None,
-            folded: Default::default(),
+            folded: AppState::store(cx).ui_state().folded_groups.into_iter().collect(),
             drag: Default::default(),
             _subscriptions: subscriptions,
         }
@@ -198,12 +198,24 @@ impl ConnectionsView {
 
     /// A debug `TM_DEV` step (see [`super::dev`]): `picker` opens the engine
     /// picker, `form` the first connection's form.
+    /// Fold or unfold a group, and remember it.
+    fn toggle_group(&mut self, group: &str, cx: &mut Context<Self>) {
+        if !self.folded.remove(group) {
+            self.folded.insert(group.to_string());
+        }
+        let store = AppState::store(cx);
+        let mut state = store.ui_state();
+        state.folded_groups = self.folded.iter().cloned().collect();
+        if let Err(err) = store.save_ui_state(&state) {
+            eprintln!("saving folds: {err:#}");
+        }
+        cx.notify();
+    }
+
     pub(super) fn run_dev_step(&mut self, step: &str, window: &mut Window, cx: &mut Context<Self>) {
         match step {
             "picker" => self.open_picker(cx),
-            _ if step.starts_with("fold:") => {
-                self.folded.insert(step["fold:".len()..].to_string());
-            }
+            _ if step.starts_with("fold:") => self.toggle_group(&step["fold:".len()..], cx),
             "form" => {
                 if let Some(config) = self.connections.first().cloned() {
                     self.open_form(config, true, window, cx);
@@ -743,12 +755,7 @@ impl ConnectionsView {
                         .child(Icon::new(if open { IconName::FolderOpen } else { IconName::Folder }).xsmall())
                         .child(div().flex_1().child(group.clone()))
                         .child(div().font_normal().child(count.to_string()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.folded.remove(&key) {
-                                this.folded.insert(key.clone());
-                            }
-                            cx.notify();
-                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(&key, cx)))
                         .into_any_element(),
                 );
                 last_group = Some(group.clone());

@@ -22,7 +22,7 @@ use gpui_kit::{
 use super::toast::{Toast, ToastExt as _};
 use tm_core::{Console, ConnectionConfig, Database, Dialect, Logged, ObjectInfo, ObjectKind, TableInfo, TableKind, Tag};
 use tm_sql::SchemaTable;
-use tm_store::{Favorite, HistoryEntry};
+use tm_store::{Favorite, HistoryEntry, UiState};
 
 use super::{
     actions::*,
@@ -140,6 +140,7 @@ impl Workspace {
         let console = Console::default();
         let db: Arc<dyn Database> = Arc::new(Logged::new(db, console.clone()));
         let console_panel = cx.new(|cx| ConsolePanel::new(console.clone(), cx));
+        let toggled = folds(&config, cx);
         let mut this = Self {
             focus_handle: cx.focus_handle(),
             db,
@@ -150,7 +151,7 @@ impl Workspace {
             show_inspector: false,
             switching: false,
             tables: vec![],
-            toggled: Default::default(),
+            toggled,
             tables_error: None,
             objects: vec![],
             schema: Default::default(),
@@ -310,6 +311,7 @@ impl Workspace {
                 match result {
                     Ok(db) => {
                         this.db = Arc::new(Logged::new(db, this.console.clone()));
+                        this.toggled = folds(&config, cx);
                         this.config = config;
                         this.tabs.clear();
                         this.active = 0;
@@ -888,9 +890,21 @@ impl Workspace {
         open != self.toggled.contains(key)
     }
 
+    /// Fold or unfold, and remember it for this database.
     fn toggle_fold(&mut self, key: &str, cx: &mut Context<Self>) {
         if !self.toggled.remove(key) {
             self.toggled.insert(key.to_string());
+        }
+        let store = AppState::store(cx);
+        let place = UiState::place(self.config.id, self.config.current_database());
+        let mut state = store.ui_state();
+        if self.toggled.is_empty() {
+            state.sidebar_folds.remove(&place);
+        } else {
+            state.sidebar_folds.insert(place, self.toggled.iter().cloned().collect());
+        }
+        if let Err(err) = store.save_ui_state(&state) {
+            eprintln!("saving folds: {err:#}");
         }
         cx.notify();
     }
@@ -1590,6 +1604,13 @@ impl Render for Workspace {
                 ),
             )
     }
+}
+
+/// The sidebar folds remembered for `config`'s database.
+fn folds(config: &ConnectionConfig, cx: &App) -> std::collections::HashSet<String> {
+    let place = UiState::place(config.id, config.current_database());
+    let state = AppState::store(cx).ui_state();
+    state.sidebar_folds.get(&place).map(|keys| keys.iter().cloned().collect()).unwrap_or_default()
 }
 
 /// How far each level of the sidebar's tree sits in.
