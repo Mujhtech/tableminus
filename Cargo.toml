@@ -45,6 +45,7 @@ tm-export = { path = "crates/export" }
 tm-import = { path = "crates/import" }
 tm-schema = { path = "crates/schema" }
 tm-dump = { path = "crates/dump" }
+tm-diagram = { path = "crates/diagram" }
 tm-sql = { path = "crates/sql" }
 tm-ssh = { path = "crates/ssh" }
 tm-store = { path = "crates/store" }

@@ -1,0 +1,9 @@
+[package]
+name = "tm-diagram"
+description = "The ER diagram: tables and their foreign keys as cards and links, and where to place them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tm-core.workspace = true

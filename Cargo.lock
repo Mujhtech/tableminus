@@ -9458,6 +9458,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tm-diagram"
+version = "0.1.0"
+dependencies = [
+ "tm-core",
+]
+
+[[package]]
 name = "tm-driver-bigquery"
 version = "0.1.0"
 dependencies = [
