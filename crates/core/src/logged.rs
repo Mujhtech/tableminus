@@ -1,0 +1,284 @@
+//! A record of everything the app asked a database to do, for the console.
+
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
+};
+
+use anyhow::Result;
+
+use crate::{
+    ColumnInfo, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, QueryResult, TableInfo,
+    TableStats, TableStructure, TriggerInfo,
+};
+
+/// Entries kept; older ones fall off the front.
+const KEEP: usize = 2_000;
+
+#[derive(Clone, Debug)]
+pub struct ConsoleEntry {
+    pub at: SystemTime,
+    /// The statement, or a `-- comment` naming a metadata request.
+    pub text: String,
+    pub elapsed: Duration,
+    pub error: Option<String>,
+}
+
+/// A shared, bounded log, and a count of the requests still running.
+/// Cloning shares it.
+#[derive(Clone, Default)]
+pub struct Console {
+    entries: Arc<Mutex<VecDeque<ConsoleEntry>>>,
+    running: Arc<AtomicUsize>,
+}
+
+/// Counts a request as running until dropped (on error and panic too).
+struct Running<'a>(&'a AtomicUsize);
+
+impl<'a> Running<'a> {
+    fn start(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Console {
+    /// Whether a request is running now, for a progress indicator.
+    pub fn is_busy(&self) -> bool {
+        self.running.load(Ordering::SeqCst) > 0
+    }
+
+    pub fn push(&self, entry: ConsoleEntry) {
+        let mut entries = self.entries.lock().unwrap();
+        if entries.len() == KEEP {
+            entries.pop_front();
+        }
+        entries.push_back(entry);
+    }
+
+    /// Every entry, oldest first.
+    pub fn entries(&self) -> Vec<ConsoleEntry> {
+        self.entries.lock().unwrap().iter().cloned().collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.lock().unwrap().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn clear(&self) {
+        self.entries.lock().unwrap().clear();
+    }
+}
+
+/// A database that writes each request to a [`Console`] before returning.
+pub struct Logged {
+    db: Arc<dyn Database>,
+    console: Console,
+}
+
+impl Logged {
+    pub fn new(db: Arc<dyn Database>, console: Console) -> Self {
+        Self { db, console }
+    }
+
+    fn log<T>(&self, text: impl FnOnce() -> String, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        let started = Instant::now();
+        let result = {
+            let _running = Running::start(&self.console.running);
+            run()
+        };
+        self.console.push(ConsoleEntry {
+            at: SystemTime::now(),
+            text: text(),
+            elapsed: started.elapsed(),
+            error: result.as_ref().err().map(|e| format!("{e:#}")),
+        });
+        result
+    }
+}
+
+impl Database for Logged {
+    fn dialect(&self) -> Dialect {
+        self.db.dialect()
+    }
+    fn tables(&self) -> Result<Vec<TableInfo>> {
+        self.log(|| "-- list tables".into(), || self.db.tables())
+    }
+    fn columns(&self, table: &TableInfo) -> Result<Vec<ColumnInfo>> {
+        self.log(|| format!("-- columns of {}", table.display_name()), || self.db.columns(table))
+    }
+    fn indexes(&self, table: &TableInfo) -> Result<Vec<IndexInfo>> {
+        self.log(|| format!("-- indexes of {}", table.display_name()), || self.db.indexes(table))
+    }
+    fn foreign_keys(&self, table: &TableInfo) -> Result<Vec<ForeignKey>> {
+        self.log(
+            || format!("-- foreign keys of {}", table.display_name()),
+            || self.db.foreign_keys(table),
+        )
+    }
+    fn ddl(&self, table: &TableInfo) -> Result<Option<String>> {
+        self.log(|| format!("-- DDL of {}", table.display_name()), || self.db.ddl(table))
+    }
+    fn triggers(&self, table: &TableInfo) -> Result<Vec<TriggerInfo>> {
+        self.log(|| format!("-- triggers of {}", table.display_name()), || self.db.triggers(table))
+    }
+    fn structure(&self, table: &TableInfo) -> Result<TableStructure> {
+        self.log(
+            || format!("-- structure of {}", table.display_name()),
+            || self.db.structure(table),
+        )
+    }
+    fn stats(&self, table: &TableInfo) -> Result<TableStats> {
+        self.log(|| format!("-- size of {}", table.display_name()), || self.db.stats(table))
+    }
+    fn databases(&self) -> Result<Vec<String>> {
+        self.log(|| "-- list databases".into(), || self.db.databases())
+    }
+    fn objects(&self) -> Result<Vec<ObjectInfo>> {
+        self.log(|| "-- list functions and procedures".into(), || self.db.objects())
+    }
+    fn object_definition(&self, object: &ObjectInfo) -> Result<Option<String>> {
+        self.log(
+            || format!("-- definition of {}", object.display_name()),
+            || self.db.object_definition(object),
+        )
+    }
+    fn explain(&self, statement: &str) -> Result<QueryResult> {
+        self.log(|| format!("-- explain\n{statement}"), || self.db.explain(statement))
+    }
+    fn execute(&self, sql: &str) -> Result<QueryResult> {
+        self.log(|| sql.to_string(), || self.db.execute(sql))
+    }
+    fn execute_in_transaction(&self, statements: &[String]) -> Result<u64> {
+        self.log(
+            || {
+                let mut text = String::from("-- transaction\n");
+                for statement in statements {
+                    text.push_str(statement);
+                    text.push_str(";\n");
+                }
+                text
+            },
+            || self.db.execute_in_transaction(statements),
+        )
+    }
+    fn can_edit(&self) -> bool {
+        self.db.can_edit()
+    }
+    fn edits_are_atomic(&self) -> bool {
+        self.db.edits_are_atomic()
+    }
+    fn cancel(&self) -> Result<()> {
+        self.db.cancel()
+    }
+    fn count(&self, table: &TableInfo, filter: Option<&str>) -> Result<u64> {
+        self.log(
+            || match filter {
+                Some(filter) => format!("-- count {} where {filter}", table.display_name()),
+                None => format!("-- count {}", table.display_name()),
+            },
+            || self.db.count(table, filter),
+        )
+    }
+    fn page(
+        &self,
+        table: &TableInfo,
+        filter: Option<&str>,
+        order_by: Option<(&str, bool)>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<QueryResult> {
+        self.log(
+            || {
+                let dialect = self.db.dialect();
+                if dialect.is_sql() {
+                    dialect.select_page(table, filter, order_by, limit, offset)
+                } else {
+                    format!(
+                        "-- page of {} (rows {}–{}){}",
+                        table.display_name(),
+                        offset + 1,
+                        offset + limit,
+                        filter.map(|f| format!(" where {f}")).unwrap_or_default()
+                    )
+                }
+            },
+            || self.db.page(table, filter, order_by, limit, offset),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake;
+    impl Database for Fake {
+        fn dialect(&self) -> Dialect {
+            Dialect::Sqlite
+        }
+        fn tables(&self) -> Result<Vec<TableInfo>> {
+            Ok(vec![])
+        }
+        fn columns(&self, _: &TableInfo) -> Result<Vec<ColumnInfo>> {
+            Ok(vec![])
+        }
+        fn execute(&self, sql: &str) -> Result<QueryResult> {
+            if sql == "bad" {
+                anyhow::bail!("syntax error")
+            }
+            if sql == "slow" {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Ok(QueryResult::default())
+        }
+        fn execute_in_transaction(&self, _: &[String]) -> Result<u64> {
+            Ok(2)
+        }
+    }
+
+    #[test]
+    fn records_requests_and_errors() {
+        let console = Console::default();
+        let db = Logged::new(Arc::new(Fake), console.clone());
+        db.execute("SELECT 1").unwrap();
+        db.execute("bad").unwrap_err();
+        db.execute_in_transaction(&["DELETE FROM t".into()]).unwrap();
+        db.page(&TableInfo::new("t"), None, None, 10, 0).unwrap();
+        let entries = console.entries();
+        assert_eq!(entries[0].text, "SELECT 1");
+        assert_eq!(entries[1].error.as_deref(), Some("syntax error"));
+        assert_eq!(entries[2].text, "-- transaction\nDELETE FROM t;\n");
+        assert_eq!(entries[3].text, "SELECT * FROM \"t\" LIMIT 10 OFFSET 0");
+    }
+
+    #[test]
+    fn counts_running_requests() {
+        let console = Console::default();
+        let db = Arc::new(Logged::new(Arc::new(Fake), console.clone()));
+        assert!(!console.is_busy());
+        let worker = std::thread::spawn({
+            let db = db.clone();
+            move || db.execute("slow").map(|_| ())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(console.is_busy());
+        worker.join().unwrap().unwrap();
+        db.execute("bad").unwrap_err();
+        assert!(!console.is_busy(), "a failed request stops counting too");
+    }
+}

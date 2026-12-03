@@ -1,0 +1,308 @@
+//! Types shared by every TableMinus crate, and the [`Database`] trait that
+//! each driver implements.
+//!
+//! Drivers are blocking. The application calls them from background threads,
+//! so a slow query never stalls the window.
+
+mod config;
+mod dialect;
+mod logged;
+pub mod time;
+mod value;
+
+use std::time::Duration;
+
+use anyhow::Result;
+
+pub use config::{ConnectionConfig, Driver, Field, FieldSpec, SshConfig, Tag, split_uri_credentials};
+pub use dialect::Dialect;
+pub use logged::{Console, ConsoleEntry, Logged};
+pub use value::Value;
+
+/// The rows a statement returned, or how many rows it changed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+    /// Rows changed by a statement that returns no result set.
+    pub affected: Option<u64>,
+    pub elapsed: Duration,
+}
+
+impl QueryResult {
+    /// True when the statement returned a result set (possibly empty).
+    pub fn has_rows(&self) -> bool {
+        !self.columns.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TableKind {
+    Table,
+    View,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TableInfo {
+    /// Schema the table lives in, for databases that have schemas.
+    pub schema: Option<String>,
+    pub name: String,
+    pub kind: TableKind,
+}
+
+impl TableInfo {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            schema: None,
+            name: name.into(),
+            kind: TableKind::Table,
+        }
+    }
+
+    /// The name shown to people: the schema is left out when it is the default.
+    pub fn display_name(&self) -> String {
+        match &self.schema {
+            Some(schema) if schema != "public" && schema != "dbo" => format!("{schema}.{}", self.name),
+            _ => self.name.clone(),
+        }
+    }
+}
+
+/// One column of a table, as the Structure view and the editor need it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnInfo {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    pub default: Option<String>,
+    pub primary_key: bool,
+}
+
+/// An index on a table. Expression indexes list their expression as a column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexInfo {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub unique: bool,
+    pub primary: bool,
+}
+
+/// A foreign key: `columns` of this table reference `ref_columns` of
+/// `ref_table`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignKey {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub ref_table: TableInfo,
+    pub ref_columns: Vec<String>,
+    pub on_update: Option<String>,
+    pub on_delete: Option<String>,
+}
+
+/// A trigger on a table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TriggerInfo {
+    pub name: String,
+    /// When it fires, such as `BEFORE INSERT` or `AFTER UPDATE`.
+    pub timing: String,
+    /// The `CREATE TRIGGER` statement, when the server can produce it.
+    pub definition: Option<String>,
+}
+
+/// Size and row count of a table, as far as the engine knows them cheaply.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableStats {
+    /// Row count; an estimate on engines that only keep one.
+    pub rows: Option<u64>,
+    pub estimated: bool,
+    /// Bytes on disk, indexes included.
+    pub size_bytes: Option<u64>,
+    pub comment: Option<String>,
+    /// Anything else worth showing (engine, collation, partitioning, …).
+    pub extra: Vec<(String, String)>,
+}
+
+/// Something in a database other than a table or view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ObjectKind {
+    Function,
+    Procedure,
+    Sequence,
+}
+
+impl ObjectKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ObjectKind::Function => "Function",
+            ObjectKind::Procedure => "Procedure",
+            ObjectKind::Sequence => "Sequence",
+        }
+    }
+}
+
+/// A function, procedure or sequence, for the sidebar.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ObjectInfo {
+    pub schema: Option<String>,
+    pub name: String,
+    pub kind: ObjectKind,
+    /// The arguments, shown after the name (`(a integer, b text)`).
+    pub signature: String,
+    /// Whatever the driver needs to find it again (an OID, a full signature).
+    pub id: String,
+}
+
+impl ObjectInfo {
+    pub fn display_name(&self) -> String {
+        match &self.schema {
+            Some(schema) if schema != "public" && schema != "dbo" => format!("{schema}.{}", self.name),
+            _ => self.name.clone(),
+        }
+    }
+}
+
+/// Everything the Structure view shows about a table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableStructure {
+    pub columns: Vec<ColumnInfo>,
+    pub indexes: Vec<IndexInfo>,
+    pub foreign_keys: Vec<ForeignKey>,
+    pub triggers: Vec<TriggerInfo>,
+    /// `CREATE TABLE` / `CREATE VIEW` text, when the server can produce it.
+    pub ddl: Option<String>,
+}
+
+/// What every driver provides. Implementations must be safe to call from any
+/// thread; they serialize access to their connection internally.
+pub trait Database: Send + Sync {
+    fn dialect(&self) -> Dialect;
+
+    /// Tables and views, in the order the sidebar shows them.
+    fn tables(&self) -> Result<Vec<TableInfo>>;
+
+    /// Column definitions, in table order.
+    fn columns(&self, table: &TableInfo) -> Result<Vec<ColumnInfo>>;
+
+    /// Indexes, primary key included.
+    fn indexes(&self, _table: &TableInfo) -> Result<Vec<IndexInfo>> {
+        Ok(vec![])
+    }
+
+    /// Foreign keys this table declares.
+    fn foreign_keys(&self, _table: &TableInfo) -> Result<Vec<ForeignKey>> {
+        Ok(vec![])
+    }
+
+    /// The statement that creates the table or view.
+    fn ddl(&self, _table: &TableInfo) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Triggers on the table.
+    fn triggers(&self, _table: &TableInfo) -> Result<Vec<TriggerInfo>> {
+        Ok(vec![])
+    }
+
+    /// Columns, indexes, foreign keys, triggers and DDL together.
+    fn structure(&self, table: &TableInfo) -> Result<TableStructure> {
+        Ok(TableStructure {
+            columns: self.columns(table)?,
+            indexes: self.indexes(table)?,
+            foreign_keys: self.foreign_keys(table)?,
+            triggers: self.triggers(table)?,
+            ddl: self.ddl(table)?,
+        })
+    }
+
+    /// Row count, size and comment. The default counts rows, which is exact
+    /// but can be slow on big tables; drivers with statistics override it.
+    fn stats(&self, table: &TableInfo) -> Result<TableStats> {
+        Ok(TableStats {
+            rows: Some(self.count(table, None)?),
+            ..Default::default()
+        })
+    }
+
+    /// The other databases on the server, to switch to (⌘K). Switching
+    /// reconnects with [`ConnectionConfig::database`] set to the name.
+    fn databases(&self) -> Result<Vec<String>> {
+        Ok(vec![])
+    }
+
+    /// Functions, procedures and sequences.
+    fn objects(&self) -> Result<Vec<ObjectInfo>> {
+        Ok(vec![])
+    }
+
+    /// The statement that creates an object from [`objects`](Self::objects).
+    fn object_definition(&self, _object: &ObjectInfo) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// The plan the engine would use for a statement, without running it.
+    fn explain(&self, statement: &str) -> Result<QueryResult> {
+        match self.dialect().explain(statement) {
+            Some(sql) => self.execute(&sql),
+            None => anyhow::bail!("this engine has no EXPLAIN"),
+        }
+    }
+
+    /// Run SQL text. With several statements, the result of the last one that
+    /// returned rows is kept (or the last row count when none did).
+    fn execute(&self, sql: &str) -> Result<QueryResult>;
+
+    /// Run statements in one transaction: all of them apply, or none do.
+    /// Returns the total number of rows changed.
+    fn execute_in_transaction(&self, statements: &[String]) -> Result<u64>;
+
+    /// Whether grid edits can be committed through
+    /// [`execute_in_transaction`](Self::execute_in_transaction). Engines
+    /// without atomic multi-statement writes say no, and their grids are
+    /// read-only (SQL can still change data).
+    fn can_edit(&self) -> bool {
+        true
+    }
+
+    /// Whether [`execute_in_transaction`](Self::execute_in_transaction)
+    /// really is all or nothing. Engines without transactions (ClickHouse,
+    /// MongoDB without a replica set, Redis, D1's HTTP API) apply edits one
+    /// by one; the app says so before committing.
+    fn edits_are_atomic(&self) -> bool {
+        true
+    }
+
+    /// Ask the server to stop the statement that is running now, from
+    /// another thread. The interrupted call returns an error.
+    fn cancel(&self) -> Result<()> {
+        anyhow::bail!("cancelling queries is not supported by this driver")
+    }
+
+    fn count(&self, table: &TableInfo, filter: Option<&str>) -> Result<u64> {
+        let dialect = self.dialect();
+        let mut sql = format!("SELECT COUNT(*) FROM {}", dialect.qualified(table));
+        if let Some(filter) = filter {
+            sql.push_str(&format!(" WHERE {filter}"));
+        }
+        let result = self.execute(&sql)?;
+        match result.rows.first().and_then(|row| row.first()) {
+            Some(Value::Int(n)) => Ok(*n as u64),
+            Some(other) => other
+                .to_string()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("COUNT returned {other}")),
+            None => anyhow::bail!("COUNT returned no rows"),
+        }
+    }
+
+    /// One page of a table, optionally filtered and ordered on the server.
+    fn page(
+        &self,
+        table: &TableInfo,
+        filter: Option<&str>,
+        order_by: Option<(&str, bool)>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<QueryResult> {
+        self.execute(&self.dialect().select_page(table, filter, order_by, limit, offset))
+    }
+}
