@@ -155,8 +155,11 @@ pub fn layer(window: &Window, cx: &App) -> Option<AnyElement> {
                     .text_sm()
                     .shadow_lg()
                     .cursor_pointer()
-                    .child(Icon::new(icon).small().text_color(color).flex_shrink_0())
-                    .child(div().child(toast.message.clone()))
+                    // Long messages wrap inside the toast's width; the icon
+                    // stays by the first line.
+                    .items_start()
+                    .child(div().h(px(20.)).flex().items_center().flex_shrink_0().child(Icon::new(icon).small().text_color(color)))
+                    .child(div().min_w_0().line_height(px(20.)).child(toast.message.clone()))
                     .on_click(move |_, _, cx| dismiss(id, handle, cx))
                     .with_animation(
                         ("toast-in", id),
