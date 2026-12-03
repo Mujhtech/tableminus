@@ -1495,6 +1495,8 @@ impl Workspace {
             "console" => self.show_console = true,
             "panel" => self.show_inspector = true,
             "find" => self.quick_open(window, cx),
+            // `fold:schema:NAME` or `fold:kind:SCHEMA:Tables`.
+            "fold" => self.toggle_fold(arg, cx),
             // `edit:ROW,COLUMN,TEXT`: a pending edit in the table shown.
             "edit" => {
                 let mut parts = arg.splitn(3, ',');

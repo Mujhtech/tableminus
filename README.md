@@ -57,7 +57,8 @@ Steps are separated by `;` and run a moment apart:
   first connection's form, `fold:GROUP` folds a group; `TM_DEV=settings` opens Preferences instead;
 - once a file or connection is open: `open:TABLE`, `structure`, `query:SQL`,
   `sort:COLUMN`, `select:ROW`, `edit:ROW,COLUMN,TEXT`, `panel` (the details
-  panel), `console`, `find` (⌘P), `backup` and `newtable`.
+  panel), `console`, `find` (⌘P), `fold:schema:NAME` (folds a schema),
+  `backup` and `newtable`.
 
 Shots need the `shots` feature. They render the window off screen, and a run
 that sets `TM_SHOTS` never shows its windows, so it can run while you work:
