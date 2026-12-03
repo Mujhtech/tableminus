@@ -19,6 +19,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
+use super::actions::{Commit, DeleteRows, InsertRow};
 use super::toast::{Toast, ToastExt as _};
 use tm_core::{Database, QueryResult, TableInfo, TableKind, TableStats, TableStructure, Value};
 
@@ -256,6 +257,32 @@ impl StructureView {
         rows
     }
 
+    /// ⌘S, Discard, ⌘I and ⌘⌫ in the Columns section, as on table data.
+    /// Elsewhere they do nothing: indexes and keys change through dialogs.
+    pub fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.section == Section::Columns && !self.applying {
+            self.review_columns(window, cx);
+        }
+    }
+
+    pub fn discard(&mut self, cx: &mut Context<Self>) {
+        if self.section == Section::Columns {
+            self.columns.update(cx, |editor, cx| editor.discard(cx));
+        }
+    }
+
+    pub fn add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.section == Section::Columns {
+            self.columns.update(cx, |editor, cx| editor.add_column(window, cx));
+        }
+    }
+
+    pub fn drop_column(&mut self, cx: &mut Context<Self>) {
+        if self.section == Section::Columns {
+            self.columns.update(cx, |editor, cx| editor.delete_selected(cx));
+        }
+    }
+
     /// Show the DDL the column edits make, and run it when confirmed.
     fn review_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let edits = self.columns.update(cx, |editor, cx| editor.edits(cx));
@@ -406,19 +433,16 @@ impl StructureView {
                                 .xsmall()
                                 .icon(IconName::Plus)
                                 .label("Column")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.columns.update(cx, |editor, cx| editor.add_column(window, cx))
-                                })),
+                                .tooltip_with_action("Add a column", &InsertRow, Some("TableTab"))
+                                .on_click(cx.listener(|this, _, window, cx| this.add_column(window, cx))),
                         )
                         .child(
                             Button::new("drop-column")
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Minus)
-                                .tooltip("Drop the selected column")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.columns.update(cx, |editor, cx| editor.delete_selected(cx))
-                                })),
+                                .tooltip_with_action("Drop the selected column", &DeleteRows, Some("TableTab"))
+                                .on_click(cx.listener(|this, _, _, cx| this.drop_column(cx))),
                         )
                         .child(
                             div()
@@ -434,15 +458,14 @@ impl StructureView {
                                     .ghost()
                                     .xsmall()
                                     .label("Discard")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.columns.update(cx, |editor, cx| editor.discard(cx))
-                                    })),
+                                    .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
                             )
                             .child(
                                 Button::new("review-columns")
                                     .primary()
                                     .xsmall()
                                     .label("Review & Apply…")
+                                    .tooltip_with_action("Review the changes", &Commit, Some("TableTab"))
                                     .loading(self.applying)
                                     .on_click(cx.listener(|this, _, window, cx| this.review_columns(window, cx))),
                             )

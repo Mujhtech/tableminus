@@ -462,7 +462,15 @@ impl TableTab {
         });
     }
 
+    /// ⌘S: the changes to what is shown, data or structure.
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.mode {
+            Mode::Data => self.commit_data(window, cx),
+            Mode::Structure => self.structure.update(cx, |view, cx| view.commit(window, cx)),
+        }
+    }
+
+    fn commit_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.data.update(cx, |state, cx| state.delegate_mut().commit_edit(cx));
         if !self.has_changes(cx) || self.committing {
             return;
@@ -545,6 +553,13 @@ impl TableTab {
     }
 
     fn discard(&mut self, cx: &mut Context<Self>) {
+        match self.mode {
+            Mode::Data => self.discard_data(cx),
+            Mode::Structure => self.structure.update(cx, |view, cx| view.discard(cx)),
+        }
+    }
+
+    fn discard_data(&mut self, cx: &mut Context<Self>) {
         self.data.update(cx, |state, cx| {
             let grid = state.delegate_mut();
             grid.cancel_edit();
@@ -581,6 +596,10 @@ impl TableTab {
     }
 
     fn insert_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == Mode::Structure {
+            self.structure.update(cx, |view, cx| view.add_column(window, cx));
+            return;
+        }
         if !self.editable() {
             return;
         }
@@ -641,6 +660,10 @@ impl TableTab {
     }
 
     fn delete_rows(&mut self, cx: &mut Context<Self>) {
+        if self.mode == Mode::Structure {
+            self.structure.update(cx, |view, cx| view.drop_column(cx));
+            return;
+        }
         let Some(row) = self.target_row(cx) else {
             return;
         };
@@ -820,7 +843,7 @@ impl TableTab {
                                 .ghost()
                                 .small()
                                 .label("Discard")
-                                .on_click(cx.listener(|this, _, _, cx| this.discard(cx))),
+                                .on_click(cx.listener(|this, _, _, cx| this.discard_data(cx))),
                         )
                         .child(
                             Button::new("commit")
@@ -829,7 +852,7 @@ impl TableTab {
                                 .label("Commit")
                                 .tooltip_with_action("Commit changes", &Commit, Some("TableTab"))
                                 .loading(self.committing)
-                                .on_click(cx.listener(|this, _, window, cx| this.commit(window, cx))),
+                                .on_click(cx.listener(|this, _, window, cx| this.commit_data(window, cx))),
                         ),
                 )
             })
