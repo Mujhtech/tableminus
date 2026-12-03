@@ -1,0 +1,436 @@
+//! SQLite driver, with SQLite compiled in (no system library needed).
+
+use std::{sync::Mutex, time::Instant};
+
+use anyhow::{Context as _, Result};
+use rusqlite::{Connection, types::ValueRef};
+use tm_core::{
+    ColumnInfo, Database, Dialect, ForeignKey, IndexInfo, QueryResult, TableInfo, TableKind, TableStats, TriggerInfo,
+    Value,
+};
+
+pub struct Sqlite {
+    conn: Mutex<Connection>,
+    interrupt: rusqlite::InterruptHandle,
+}
+
+impl Sqlite {
+    pub fn open(path: &str) -> Result<Self> {
+        let conn = Connection::open(path).with_context(|| format!("opening {path}"))?;
+        Ok(Self::from_connection(conn))
+    }
+
+    pub fn in_memory() -> Result<Self> {
+        Ok(Self::from_connection(Connection::open_in_memory()?))
+    }
+
+    fn from_connection(conn: Connection) -> Self {
+        Self {
+            interrupt: conn.get_interrupt_handle(),
+            conn: Mutex::new(conn),
+        }
+    }
+}
+
+fn decode(value: ValueRef<'_>) -> Value {
+    match value {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(v) => Value::Int(v),
+        ValueRef::Real(v) => Value::Float(v),
+        ValueRef::Text(v) => Value::Text(String::from_utf8_lossy(v).into_owned()),
+        ValueRef::Blob(v) => Value::Blob(v.to_vec()),
+    }
+}
+
+/// Run one statement on an open connection.
+fn run(conn: &Connection, sql: &str) -> Result<QueryResult> {
+    let started = Instant::now();
+    let mut stmt = conn.prepare(sql)?;
+    let columns: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
+    if columns.is_empty() {
+        let affected = stmt.execute([])?;
+        return Ok(QueryResult {
+            affected: Some(affected as u64),
+            elapsed: started.elapsed(),
+            ..Default::default()
+        });
+    }
+    let mut rows = Vec::new();
+    let mut cursor = stmt.query([])?;
+    while let Some(row) = cursor.next()? {
+        rows.push(
+            (0..columns.len())
+                .map(|ix| row.get_ref(ix).map(decode))
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+    }
+    Ok(QueryResult {
+        columns,
+        rows,
+        affected: None,
+        elapsed: started.elapsed(),
+    })
+}
+
+impl Database for Sqlite {
+    fn dialect(&self) -> Dialect {
+        Dialect::Sqlite
+    }
+
+    fn tables(&self) -> Result<Vec<TableInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT name, type FROM sqlite_master \
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
+             ORDER BY type, name",
+        )?;
+        let tables = stmt
+            .query_map([], |row| {
+                let kind: String = row.get(1)?;
+                Ok(TableInfo {
+                    schema: None,
+                    name: row.get(0)?,
+                    kind: if kind == "view" {
+                        TableKind::View
+                    } else {
+                        TableKind::Table
+                    },
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(tables)
+    }
+
+    fn columns(&self, table: &TableInfo) -> Result<Vec<ColumnInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1)",
+        )?;
+        let columns = stmt
+            .query_map([&table.name], |row| {
+                Ok(ColumnInfo {
+                    name: row.get(0)?,
+                    data_type: row.get(1)?,
+                    nullable: row.get::<_, i64>(2)? == 0,
+                    default: row.get(3)?,
+                    primary_key: row.get::<_, i64>(4)? > 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(columns)
+    }
+
+    fn indexes(&self, table: &TableInfo) -> Result<Vec<IndexInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let list: Vec<(String, bool, String)> = conn
+            .prepare("SELECT name, \"unique\", origin FROM pragma_index_list(?1) ORDER BY seq DESC")?
+            .query_map([&table.name], |row| {
+                Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut indexes = Vec::new();
+        for (name, unique, origin) in list {
+            let columns = conn
+                .prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?
+                .query_map([&name], |row| {
+                    Ok(row.get::<_, Option<String>>(0)?.unwrap_or_else(|| "<expression>".into()))
+                })?
+                .collect::<Result<_, _>>()?;
+            indexes.push(IndexInfo {
+                name,
+                columns,
+                unique,
+                primary: origin == "pk",
+            });
+        }
+        // An INTEGER PRIMARY KEY is the rowid and has no index of its own.
+        if !indexes.iter().any(|i| i.primary) {
+            let pk: Vec<String> = conn
+                .prepare("SELECT name FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk")?
+                .query_map([&table.name], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            if !pk.is_empty() {
+                indexes.insert(
+                    0,
+                    IndexInfo {
+                        name: "PRIMARY KEY".into(),
+                        columns: pk,
+                        unique: true,
+                        primary: true,
+                    },
+                );
+            }
+        }
+        Ok(indexes)
+    }
+
+    fn foreign_keys(&self, table: &TableInfo) -> Result<Vec<ForeignKey>> {
+        let conn = self.conn.lock().unwrap();
+        let rows: Vec<(i64, String, String, Option<String>, String, String)> = conn
+            .prepare(
+                "SELECT id, \"table\", \"from\", \"to\", on_update, on_delete \
+                 FROM pragma_foreign_key_list(?1) ORDER BY id, seq",
+            )?
+            .query_map([&table.name], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut keys: Vec<(i64, ForeignKey)> = Vec::new();
+        for (id, ref_table, from, to, on_update, on_delete) in rows {
+            if keys.last().map(|(last, _)| *last) != Some(id) {
+                let action = |a: String| (a != "NO ACTION").then_some(a);
+                keys.push((
+                    id,
+                    ForeignKey {
+                        name: format!("fk_{}_{id}", table.name),
+                        columns: vec![],
+                        ref_table: TableInfo::new(ref_table.clone()),
+                        ref_columns: vec![],
+                        on_update: action(on_update),
+                        on_delete: action(on_delete),
+                    },
+                ));
+            }
+            let key = &mut keys.last_mut().unwrap().1;
+            key.columns.push(from);
+            // No target column means the parent's primary key.
+            let to = match to {
+                Some(to) => to,
+                None => conn
+                    .prepare("SELECT name FROM pragma_table_info(?1) WHERE pk = ?2")?
+                    .query_row(rusqlite::params![ref_table, key.columns.len() as i64], |row| {
+                        row.get(0)
+                    })
+                    .unwrap_or_default(),
+            };
+            key.ref_columns.push(to);
+        }
+        Ok(keys.into_iter().map(|(_, key)| key).collect())
+    }
+
+    fn ddl(&self, table: &TableInfo) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let sql: Option<String> = conn
+            .prepare("SELECT sql FROM sqlite_master WHERE name = ?1 AND type IN ('table', 'view')")?
+            .query_row([&table.name], |row| row.get(0))
+            .ok();
+        let Some(sql) = sql else {
+            return Ok(None);
+        };
+        // Explicit indexes follow the table (automatic ones have no SQL).
+        let mut statement = conn.prepare(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1 AND sql IS NOT NULL ORDER BY name",
+        )?;
+        let indexes = statement
+            .query_map([&table.name], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut ddl = format!("{sql};");
+        for index in indexes {
+            ddl.push_str(&format!("\n{index};"));
+        }
+        Ok(Some(ddl))
+    }
+
+    fn triggers(&self, table: &TableInfo) -> Result<Vec<TriggerInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement =
+            conn.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1 ORDER BY name")?;
+        let rows = statement.query_map([&table.name], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (name, sql) = row?;
+            Ok(TriggerInfo {
+                timing: tm_sql::trigger_timing(&sql),
+                name,
+                definition: Some(format!("{sql};")),
+            })
+        })
+        .collect()
+    }
+
+    /// An exact count, and the bytes the table and its indexes use when
+    /// SQLite was built with the `dbstat` table.
+    fn stats(&self, table: &TableInfo) -> Result<TableStats> {
+        let rows = self.count(table, None)?;
+        let conn = self.conn.lock().unwrap();
+        let size: Option<i64> = conn
+            .query_row(
+                "SELECT SUM(pgsize) FROM dbstat WHERE name = ?1 \
+                 OR name IN (SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1)",
+                [&table.name],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten();
+        Ok(TableStats {
+            rows: Some(rows),
+            size_bytes: size.map(|s| s as u64),
+            ..Default::default()
+        })
+    }
+
+    fn execute(&self, sql: &str) -> Result<QueryResult> {
+        let conn = self.conn.lock().unwrap();
+        let started = Instant::now();
+        let statements = tm_sql::split(sql, Dialect::Sqlite);
+        let mut last = QueryResult::default();
+        let mut affected = 0;
+        for range in statements {
+            let result = run(&conn, &sql[range])?;
+            affected += result.affected.unwrap_or(0);
+            if result.has_rows() || !last.has_rows() {
+                last = result;
+            }
+        }
+        if !last.has_rows() {
+            last.affected = Some(affected);
+        }
+        last.elapsed = started.elapsed();
+        Ok(last)
+    }
+
+    fn execute_in_transaction(&self, statements: &[String]) -> Result<u64> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut affected = 0;
+        for statement in statements {
+            affected += tx
+                .execute(statement, [])
+                .with_context(|| format!("running {statement}"))? as u64;
+        }
+        tx.commit()?;
+        Ok(affected)
+    }
+
+    fn cancel(&self) -> Result<()> {
+        self.interrupt.interrupt();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> Sqlite {
+        let db = Sqlite::in_memory().unwrap();
+        db.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT 'x', data BLOB, score REAL);
+             INSERT INTO t (name, data, score) VALUES ('a', X'0102', 1.5), ('b', NULL, NULL);
+             CREATE VIEW v AS SELECT name FROM t;",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn lists_tables_and_views() {
+        let tables = db().tables().unwrap();
+        assert_eq!(
+            tables.iter().map(|t| (t.name.as_str(), t.kind)).collect::<Vec<_>>(),
+            vec![("t", TableKind::Table), ("v", TableKind::View)]
+        );
+    }
+
+    #[test]
+    fn describes_columns() {
+        let columns = db().columns(&TableInfo::new("t")).unwrap();
+        assert_eq!(columns.len(), 4);
+        assert!(columns[0].primary_key);
+        assert!(!columns[1].nullable);
+        assert_eq!(columns[1].default.as_deref(), Some("'x'"));
+        assert_eq!(columns[2].data_type, "BLOB");
+    }
+
+    #[test]
+    fn decodes_values_and_pages() {
+        let db = db();
+        let page = db
+            .page(&TableInfo::new("t"), None, Some(("id", false)), 10, 0)
+            .unwrap();
+        assert_eq!(page.columns, vec!["id", "name", "data", "score"]);
+        assert_eq!(
+            page.rows[1],
+            vec![
+                Value::Int(1),
+                Value::from("a"),
+                Value::Blob(vec![1, 2]),
+                Value::Float(1.5)
+            ]
+        );
+        assert_eq!(db.count(&TableInfo::new("t"), Some("score IS NULL")).unwrap(), 1);
+    }
+
+    #[test]
+    fn multiple_statements_keep_the_last_result_set() {
+        let db = db();
+        let result = db.execute("SELECT 1 AS a; UPDATE t SET score = 2").unwrap();
+        assert_eq!(result.columns, vec!["a"]);
+        let result = db.execute("UPDATE t SET score = 3; DELETE FROM t WHERE id = 2").unwrap();
+        assert_eq!(result.affected, Some(3));
+    }
+
+    #[test]
+    fn transactions_roll_back_on_error() {
+        let db = db();
+        let err = db.execute_in_transaction(&[
+            "UPDATE t SET name = 'changed'".into(),
+            "INSERT INTO missing VALUES (1)".into(),
+        ]);
+        assert!(err.is_err());
+        let names = db.execute("SELECT name FROM t ORDER BY id").unwrap();
+        assert_eq!(names.rows[0][0], Value::from("a"));
+
+        let n = db
+            .execute_in_transaction(&["UPDATE t SET name = 'z' WHERE id = 1".into()])
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn describes_indexes_foreign_keys_and_ddl() {
+        let db = db();
+        db.execute(
+            "CREATE TABLE child (
+                id INTEGER PRIMARY KEY,
+                parent_id INTEGER REFERENCES t ON DELETE CASCADE,
+                code TEXT UNIQUE
+             );
+             CREATE INDEX child_parent ON child (parent_id, code);",
+        )
+        .unwrap();
+        let child = TableInfo::new("child");
+
+        let indexes = db.indexes(&child).unwrap();
+        assert_eq!(indexes[0].name, "PRIMARY KEY");
+        assert_eq!(indexes[0].columns, vec!["id"]);
+        let named = indexes.iter().find(|i| i.name == "child_parent").unwrap();
+        assert_eq!(named.columns, vec!["parent_id", "code"]);
+        assert!(!named.unique);
+        assert!(indexes.iter().any(|i| i.unique && !i.primary && i.columns == ["code"]));
+
+        let keys = db.foreign_keys(&child).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].columns, vec!["parent_id"]);
+        assert_eq!(keys[0].ref_table.name, "t");
+        // REFERENCES t with no column means t's primary key.
+        assert_eq!(keys[0].ref_columns, vec!["id"]);
+        assert_eq!(keys[0].on_delete.as_deref(), Some("CASCADE"));
+        assert_eq!(keys[0].on_update, None);
+
+        let ddl = db.ddl(&child).unwrap().unwrap();
+        assert!(ddl.starts_with("CREATE TABLE child"), "{ddl}");
+        assert!(db.ddl(&TableInfo::new("v")).unwrap().unwrap().starts_with("CREATE VIEW"));
+    }
+
+    #[test]
+    fn lists_triggers_and_counts_rows() {
+        let db = db();
+        db.execute("CREATE TRIGGER t_touch AFTER UPDATE OF name ON t BEGIN SELECT 1; END").unwrap();
+        let triggers = db.triggers(&TableInfo::new("t")).unwrap();
+        assert_eq!(triggers[0].name, "t_touch");
+        assert_eq!(triggers[0].timing, "AFTER UPDATE OF name");
+        let stats = db.stats(&TableInfo::new("t")).unwrap();
+        assert_eq!((stats.rows, stats.estimated), (Some(2), false));
+        assert_eq!(db.explain("SELECT * FROM t").unwrap().columns.len(), 4);
+    }
+}
