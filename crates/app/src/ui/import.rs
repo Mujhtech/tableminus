@@ -61,7 +61,12 @@ pub fn open(
                     let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).into_owned();
                     let view = cx.new(|cx| ImportView::new(db, table, columns, path, text, confirm, on_done, window, cx));
                     window.open_dialog(cx, move |dialog, _, _| {
-                        dialog.title("Import CSV").w(px(560.)).child(view.clone())
+                        // Enter imports, as the Import button does.
+                        let on_enter = view.clone();
+                        dialog.title("Import CSV").w(px(560.)).child(view.clone()).on_ok(move |_, window, cx| {
+                            on_enter.update(cx, |this, cx| this.import(window, cx));
+                            false
+                        })
                     });
                 }
                 Err(err) => window.push_toast(Toast::error(format!("Could not read the file: {err}")), cx),
