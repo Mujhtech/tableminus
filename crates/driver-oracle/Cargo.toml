@@ -1,0 +1,12 @@
+[package]
+name = "tm-driver-oracle"
+description = "Oracle Database driver for TableMinus (ODPI-C; needs Oracle Instant Client at run time)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+oracle = "0.6.3"
+tm-core.workspace = true
+tm-sql.workspace = true
