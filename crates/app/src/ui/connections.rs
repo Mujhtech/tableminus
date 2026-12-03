@@ -1,0 +1,1249 @@
+//! The welcome screen: saved connections, grouped, and a form to add or edit
+//! one. The form shows the inputs the engine needs (`Driver::fields`).
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use gpui_kit::{
+    assets::IconName,
+    component::{
+        ActiveTheme as _, FocusableExt as _, Icon, IndexPath, Sizable as _, StyledExt as _,
+        button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
+        h_flex,
+        input::{Input, InputEvent, InputState},
+        menu::{ContextMenuExt as _, PopupMenuItem},
+        select::{Select, SelectEvent, SelectState},
+        tab::{Tab, TabBar},
+        v_flex,
+    },
+    prelude::FluentBuilder as _,
+    *,
+};
+use tm_core::{ConnectionConfig, Database, Driver, Field, SshConfig, Tag};
+
+use super::workspace::tag_color;
+use crate::state::AppState;
+
+pub enum ConnectionsEvent {
+    Connected(ConnectionConfig, Arc<dyn Database>),
+}
+
+impl EventEmitter<ConnectionsEvent> for ConnectionsView {}
+
+/// FNV-1a of the path: the same file gets the same history every time.
+fn path_id(path: &str) -> u64 {
+    path.bytes().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ byte as u64).wrapping_mul(0x100000001b3)
+    })
+}
+
+/// The badge colour of each engine, close to its own branding.
+pub fn driver_color(driver: Driver, _: &App) -> Hsla {
+    // Deep enough for white letters, and apart from one another.
+    rgb(match driver {
+        Driver::Sqlite => 0x0f80cc,
+        Driver::Postgres => 0x336791,
+        Driver::Mysql => 0x00758f,
+        Driver::Cockroach => 0x6933ff,
+        Driver::DuckDb => 0xa68b00,
+        Driver::ClickHouse => 0xd38b00,
+        Driver::Cassandra => 0x1b6a8f,
+        Driver::Redis => 0xd82c20,
+        Driver::Valkey => 0x5a5fd8,
+        Driver::Mongo => 0x13894c,
+        Driver::BigQuery => 0x3b78e7,
+        Driver::Snowflake => 0x1d9bd1,
+        Driver::D1 => 0xe5711a,
+        Driver::SqlServer => 0xa91d22,
+        Driver::Oracle => 0xc74634,
+    })
+    .into()
+}
+
+/// The engine's coloured two-letter badge, `size` points square.
+pub fn driver_badge(driver: Driver, size: f32, cx: &App) -> Div {
+    div()
+        .size(px(size))
+        .flex_shrink_0()
+        .rounded(px((size * 0.24).round()))
+        .bg(driver_color(driver, cx))
+        .text_color(white())
+        .text_size(px((size * 0.42).round()))
+        .font_semibold()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(driver.short())
+}
+
+/// The app icon, as drawn by `scripts/make-icon.swift`.
+fn app_icon() -> Arc<Image> {
+    static ICON: std::sync::OnceLock<Arc<Image>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../../assets/icon-1024.png").to_vec(),
+        ))
+    })
+    .clone()
+}
+
+/// Files the form opens with a file picker, by engine.
+fn file_driver(path: &str) -> Driver {
+    let lower = path.to_lowercase();
+    if lower.ends_with(".duckdb") || lower.ends_with(".ddb") {
+        Driver::DuckDb
+    } else {
+        Driver::Sqlite
+    }
+}
+
+type EngineSelect = SelectState<Vec<SharedString>>;
+
+struct Form {
+    /// The saved connection being edited, or `None` for a new one.
+    editing: Option<u64>,
+    /// What the form was opened with; fields this engine doesn't show keep
+    /// their values from here.
+    base: ConnectionConfig,
+    driver: Driver,
+    engine: Entity<EngineSelect>,
+    tag: Tag,
+    use_ssh: bool,
+    name: Entity<InputState>,
+    group: Entity<InputState>,
+    /// The engine's own inputs, in `Driver::fields` order.
+    inputs: Vec<(Field, &'static str, Entity<InputState>)>,
+    /// Checkboxes (`Field::Flag`).
+    flags: BTreeMap<&'static str, bool>,
+    ssh_host: Entity<InputState>,
+    ssh_port: Entity<InputState>,
+    ssh_user: Entity<InputState>,
+    ssh_key: Entity<InputState>,
+    ssh_password: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+/// The id of the connection a form edits (or will create).
+fn config_id_of(form: &Option<Form>) -> u64 {
+    form.as_ref().map(|f| f.editing.unwrap_or(f.base.id)).unwrap_or_default()
+}
+
+impl Form {
+    fn input(&self, field: Field) -> Option<&Entity<InputState>> {
+        self.inputs.iter().find(|(f, ..)| *f == field).map(|(.., input)| input)
+    }
+}
+
+pub struct ConnectionsView {
+    connections: Vec<ConnectionConfig>,
+    search: Entity<InputState>,
+    url: Entity<InputState>,
+    form: Option<Form>,
+    /// The "Select a connection type" sheet, with the engine picked in it.
+    picker: Option<Driver>,
+    /// The highlighted connection in the list.
+    selected: Option<u64>,
+    status: Option<(bool, SharedString)>,
+    connecting: Option<u64>,
+    /// The window has no title bar of its own: bare areas move it.
+    drag: super::chrome::WindowDrag,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ConnectionsView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search for connection…"));
+        let url = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Paste a URL: postgres://, mongodb+srv://, redis://…")
+        });
+        let subscriptions = vec![
+            cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.subscribe_in(&url, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.open_url(window, cx);
+                }
+            }),
+        ];
+        Self {
+            connections: AppState::store(cx).connections(),
+            search,
+            url,
+            form: None,
+            picker: None,
+            selected: None,
+            status: None,
+            connecting: None,
+            drag: Default::default(),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// A debug `TM_DEV` step (see [`super::dev`]): `picker` opens the engine
+    /// picker, `form` the first connection's form.
+    pub(super) fn run_dev_step(&mut self, step: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match step {
+            "picker" => self.open_picker(cx),
+            "form" => {
+                if let Some(config) = self.connections.first().cloned() {
+                    self.open_form(config, true, window, cx);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn open_form(
+        &mut self,
+        config: ConnectionConfig,
+        existing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut field = |value: String, placeholder: &str, masked: bool| {
+            let placeholder = placeholder.to_string();
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .masked(masked)
+                    .default_value(value)
+            })
+        };
+        let driver = config.driver;
+        let mut inputs = Vec::new();
+        let mut flags = BTreeMap::new();
+        for spec in driver.fields() {
+            let (value, placeholder, masked) = match spec.field {
+                Field::File => (config.path.clone(), spec.placeholder.to_string(), false),
+                Field::Host => (config.host.clone(), spec.placeholder.to_string(), false),
+                Field::Port => (
+                    if config.port == 0 { String::new() } else { config.port.to_string() },
+                    driver.default_port().to_string(),
+                    false,
+                ),
+                Field::User => (
+                    config.user.clone(),
+                    match spec.placeholder {
+                        "" => driver.default_user().to_string(),
+                        p => p.to_string(),
+                    },
+                    false,
+                ),
+                Field::Password => (config.password.clone(), spec.placeholder.to_string(), true),
+                Field::Database => (config.database.clone(), spec.placeholder.to_string(), false),
+                Field::Option(key) => (config.option(key).to_string(), spec.placeholder.to_string(), false),
+                Field::Flag(key) => {
+                    flags.insert(key, config.flag(key));
+                    continue;
+                }
+            };
+            inputs.push((spec.field, spec.label, field(value, &placeholder, masked)));
+        }
+        let ssh = config.ssh.clone().unwrap_or_default();
+        let labels: Vec<SharedString> = Driver::ALL.iter().map(|d| SharedString::from(d.label())).collect();
+        let selected = Driver::ALL.iter().position(|d| *d == driver).unwrap_or(0);
+        let engine = cx.new(|cx| {
+            SelectState::new(labels, Some(IndexPath::default().row(selected)), window, cx).searchable(true)
+        });
+        let subscription = cx.subscribe_in(
+            &engine,
+            window,
+            |this, _, event: &SelectEvent<Vec<SharedString>>, window, cx| {
+                let SelectEvent::Confirm(Some(label)) = event else {
+                    return;
+                };
+                if let Some(driver) = Driver::ALL.into_iter().find(|d| d.label() == label.as_ref()) {
+                    this.set_driver(driver, window, cx);
+                }
+            },
+        );
+        let mut field = |value: String, placeholder: &str| {
+            let placeholder = placeholder.to_string();
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(value))
+        };
+        self.form = Some(Form {
+            editing: existing.then_some(config.id),
+            driver,
+            engine,
+            tag: config.tag,
+            use_ssh: config.ssh.is_some(),
+            name: field(config.name.clone(), "My database"),
+            group: field(config.group.clone(), "None"),
+            inputs,
+            flags,
+            ssh_host: field(ssh.host, "bastion.example.com"),
+            ssh_port: field(if ssh.port == 0 { String::new() } else { ssh.port.to_string() }, "22"),
+            ssh_user: field(ssh.user, "ubuntu"),
+            ssh_key: field(ssh.key_path, "~/.ssh/id_ed25519 (empty: agent)"),
+            ssh_password: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Only if the server asks for one")
+                    .masked(true)
+                    .default_value(ssh.password)
+            }),
+            base: config,
+            _subscription: subscription,
+        });
+        self.status = None;
+        self.picker = None;
+        if existing {
+            self.selected = Some(config_id_of(&self.form));
+        }
+        cx.notify();
+    }
+
+    fn new_connection(&mut self, driver: Driver, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_form(ConnectionConfig::new(driver), false, window, cx);
+    }
+
+    /// Switch the form's engine, keeping what was typed and moving default
+    /// ports and users along.
+    fn set_driver(&mut self, driver: Driver, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut config) = self.form_config(cx) else {
+            return;
+        };
+        let previous = config.driver;
+        if previous == driver {
+            return;
+        }
+        config.driver = driver;
+        if config.port == previous.default_port() {
+            config.port = driver.default_port();
+        }
+        if config.user.is_empty() || config.user == previous.default_user() {
+            config.user = driver.default_user().to_string();
+        }
+        let existing = self.form.as_ref().is_some_and(|f| f.editing.is_some());
+        let name_typed = self
+            .form
+            .as_ref()
+            .is_some_and(|f| !f.name.read(cx).value().trim().is_empty());
+        if !name_typed {
+            config.name.clear();
+        }
+        self.open_form(config, existing, window, cx);
+    }
+
+    fn form_config(&self, cx: &App) -> Option<ConnectionConfig> {
+        let form = self.form.as_ref()?;
+        let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+        let mut config = ConnectionConfig {
+            id: form.editing.unwrap_or(form.base.id),
+            driver: form.driver,
+            tag: form.tag,
+            group: text(&form.group),
+            // Options belong to an engine; keep only this one's.
+            options: BTreeMap::new(),
+            ..form.base.clone()
+        };
+        for (field, _, input) in &form.inputs {
+            let value = text(input);
+            match field {
+                Field::File => config.path = value,
+                Field::Host => config.host = value,
+                Field::Port => config.port = value.parse().unwrap_or(form.driver.default_port()),
+                Field::User => config.user = value,
+                // Spaces can belong to a password.
+                Field::Password => config.password = input.read(cx).value().to_string(),
+                Field::Database => config.database = value,
+                Field::Option(key) => {
+                    if !value.is_empty() {
+                        config.options.insert(key.to_string(), value);
+                    }
+                }
+                Field::Flag(_) => {}
+            }
+        }
+        for (key, on) in &form.flags {
+            if *on {
+                config.options.insert(key.to_string(), "true".into());
+            }
+        }
+        // A password inside a URI goes to the keychain like any other.
+        config.secure_uri();
+        let tunnels = !form.driver.is_file_based() && !form.driver.is_cloud_api();
+        config.ssh = (form.use_ssh && tunnels).then(|| SshConfig {
+            host: text(&form.ssh_host),
+            port: text(&form.ssh_port).parse().unwrap_or(0),
+            user: text(&form.ssh_user),
+            key_path: text(&form.ssh_key),
+            password: form.ssh_password.read(cx).value().to_string(),
+        });
+        config.name = match text(&form.name) {
+            name if !name.is_empty() => name,
+            _ if form.driver.is_file_based() => std::path::Path::new(&config.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| form.driver.label().to_string()),
+            _ => {
+                let place = match form.driver {
+                    Driver::BigQuery => config.option("project").to_string(),
+                    Driver::D1 => "D1".to_string(),
+                    _ if !config.option("uri").is_empty() => config.subtitle(),
+                    _ => config.host.clone(),
+                };
+                match (config.database.is_empty(), place.is_empty()) {
+                    (_, true) if config.database.is_empty() => form.driver.label().to_string(),
+                    (true, _) => place,
+                    (false, true) => config.database.clone(),
+                    (false, false) => format!("{}@{place}", config.database),
+                }
+            }
+        };
+        Some(config)
+    }
+
+    fn persist(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) = AppState::store(cx).save_connections(&self.connections) {
+            self.status = Some((false, format!("Could not save: {}", super::error_text(&err)).into()));
+        }
+    }
+
+    fn save_form(&mut self, cx: &mut Context<Self>) -> Option<ConnectionConfig> {
+        let config = self.form_config(cx)?;
+        match self.connections.iter_mut().find(|c| c.id == config.id) {
+            Some(existing) => *existing = config.clone(),
+            None => self.connections.push(config.clone()),
+        }
+        self.persist(cx);
+        if let Some(form) = &mut self.form {
+            form.editing = Some(config.id);
+            form.base = config.clone();
+        }
+        cx.notify();
+        Some(config)
+    }
+
+    /// Save every connection (or the filtered ones) to a JSON file, without
+    /// passwords.
+    fn export_connections(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value().to_lowercase();
+        let connections: Vec<ConnectionConfig> = self
+            .connections
+            .iter()
+            .filter(|c| query.is_empty() || c.name.to_lowercase().contains(&query) || c.group.to_lowercase().contains(&query))
+            .cloned()
+            .collect();
+        let home = std::env::var("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+        let path = cx.prompt_for_new_path(&home.join("Downloads"), Some("tableminus-connections.json"));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = path.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                let n = connections.len();
+                this.status = Some(match AppState::store(cx).export_connections(&connections, &path) {
+                    Ok(()) => (true, format!("Exported {n} connection{} (without passwords)", if n == 1 { "" } else { "s" }).into()),
+                    Err(err) => (false, format!("Export failed: {}", super::error_text(&err)).into()),
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn import_connections(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                match tm_store::Store::read_exported(&path) {
+                    Ok(imported) => {
+                        let n = imported.len();
+                        this.connections.extend(imported);
+                        this.persist(cx);
+                        this.status = Some((true, format!("Imported {n} connection{}; add their passwords", if n == 1 { "" } else { "s" }).into()));
+                    }
+                    Err(err) => this.status = Some((false, format!("{}", super::error_text(&err)).into())),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn delete(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.connections.retain(|c| c.id != id);
+        if self.selected == Some(id) {
+            self.selected = None;
+        }
+        self.persist(cx);
+        if self.form.as_ref().and_then(|f| f.editing) == Some(id) {
+            self.form = None;
+        }
+        cx.notify();
+    }
+
+    fn duplicate(&mut self, config: &ConnectionConfig, window: &mut Window, cx: &mut Context<Self>) {
+        let copy = ConnectionConfig {
+            id: tm_store::new_id(),
+            name: format!("{} copy", config.name),
+            ..config.clone()
+        };
+        self.connections.push(copy.clone());
+        self.persist(cx);
+        self.open_form(copy, true, window, cx);
+    }
+
+    /// Open a SQLite or DuckDB file without saving it as a connection.
+    pub fn open_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let driver = file_driver(&path);
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone());
+        // A saved connection for this file keeps its id (and history);
+        // otherwise derive a stable one from the path.
+        let id = self
+            .connections
+            .iter()
+            .find(|c| c.driver == driver && c.path == path)
+            .map(|c| c.id)
+            .unwrap_or_else(|| path_id(&path));
+        let config = ConnectionConfig {
+            id,
+            name,
+            path,
+            ..ConnectionConfig::new(driver)
+        };
+        self.connect(config, false, cx);
+    }
+
+    /// Fill the form from a connection URL.
+    fn open_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.url.read(cx).value().to_string();
+        match ConnectionConfig::from_url(&url) {
+            Some(config) => {
+                self.open_form(config, false, window, cx);
+                self.url.update(cx, |i, cx| i.set_value("", window, cx));
+            }
+            None => {
+                self.status = Some((
+                    false,
+                    "Not a connection URL. Try postgres://, mysql://, cockroachdb://, clickhouse://, \
+                     cassandra://, redis://, valkey://, mongodb://, sqlite:// or duckdb://"
+                        .into(),
+                ));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Connect in the background; on success, hand the connection to the app.
+    fn connect(&mut self, config: ConnectionConfig, test_only: bool, cx: &mut Context<Self>) {
+        self.connecting = Some(config.id);
+        self.status = Some((true, format!("Connecting to {}…", config.name).into()));
+        cx.notify();
+        let task = cx.background_spawn({
+            let config = config.clone();
+            async move { tm_connect::connect(&config).and_then(|db| db.tables().map(|_| db)) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.connecting = None;
+                match result {
+                    Ok(db) if !test_only => {
+                        this.status = None;
+                        cx.emit(ConnectionsEvent::Connected(config, db));
+                    }
+                    Ok(_) => this.status = Some((true, "Connection is OK".into())),
+                    Err(err) => this.status = Some((false, format!("{}", super::error_text(&err)).into())),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Pick a file: a database to open (`driver` None picks by extension), or
+    /// the form's file field.
+    fn browse_file(&mut self, driver: Option<Driver>, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let path = path.to_string_lossy().to_string();
+            this.update_in(cx, |this, window, cx| {
+                if this.form.is_none() {
+                    let driver = driver.unwrap_or_else(|| file_driver(&path));
+                    this.new_connection(driver, window, cx);
+                }
+                if let Some(input) = this.form.as_ref().and_then(|f| f.input(Field::File)) {
+                    input.update(cx, |input, cx| input.set_value(path, window, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let link = |id: &'static str, icon: IconName, label: &'static str, cx: &mut Context<Self>| {
+            h_flex()
+                .id(id)
+                .w_full()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .rounded(px(6.))
+                .text_sm()
+                .cursor_pointer()
+                .hover(|d| d.bg(cx.theme().list_hover))
+                // A link is a control: pressing it never moves the window.
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .child(Icon::new(icon).small().text_color(cx.theme().muted_foreground))
+                .child(label)
+        };
+        let pane = v_flex()
+            .id("welcome")
+            .w(px(260.))
+            .h_full()
+            .flex_shrink_0()
+            .px_4()
+            // The traffic lights sit at the top of this pane.
+            .pt(px(super::chrome::BAR_HEIGHT))
+            .pb_6()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().border);
+        self.drag
+            .area(pane)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .child(img(app_icon()).size(px(96.)).mb_2())
+                    .child(div().text_xl().font_semibold().child("TableMinus"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(concat!("Version ", env!("CARGO_PKG_VERSION"))),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        link("create-connection", IconName::Plus, "Create a new connection…", cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_picker(cx))),
+                    )
+                    .child(
+                        link("open-file", IconName::FolderOpen, "Open a database file…", cx)
+                            .on_click(cx.listener(|this, _, window, cx| this.browse_file(None, window, cx))),
+                    )
+                    .child(
+                        link("import-connections", IconName::Import, "Import connections…", cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.import_connections(cx))),
+                    )
+                    .child(
+                        link("export-connections", IconName::Upload, "Export connections…", cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.export_connections(cx))),
+                    ),
+            )
+    }
+
+    fn open_picker(&mut self, cx: &mut Context<Self>) {
+        self.form = None;
+        self.status = None;
+        self.picker = Some(self.picker.unwrap_or(Driver::Postgres));
+        cx.notify();
+    }
+
+    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.search.read(cx).value().to_lowercase();
+        let mut connections: Vec<ConnectionConfig> = self
+            .connections
+            .iter()
+            .filter(|c| {
+                query.is_empty()
+                    || c.name.to_lowercase().contains(&query)
+                    || c.group.to_lowercase().contains(&query)
+                    || c.subtitle().to_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+        // Ungrouped first, then groups alphabetically; stable within a group.
+        connections.sort_by(|a, b| {
+            (!a.group.is_empty(), a.group.to_lowercase())
+                .cmp(&(!b.group.is_empty(), b.group.to_lowercase()))
+        });
+
+        let mut items: Vec<AnyElement> = Vec::new();
+        let mut last_group: Option<String> = None;
+        for (ix, config) in connections.into_iter().enumerate() {
+            if !config.group.is_empty() && last_group.as_deref() != Some(config.group.as_str()) {
+                items.push(
+                    h_flex()
+                        .gap_1p5()
+                        .px_2()
+                        .pt_3()
+                        .pb_1()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(Icon::new(IconName::Folder).xsmall())
+                        .child(config.group.clone())
+                        .into_any_element(),
+                );
+                last_group = Some(config.group.clone());
+            }
+            items.push(self.render_item(ix, config, cx).into_any_element());
+        }
+
+        let footer: SharedString = match (&self.status, &self.form, &self.picker) {
+            (Some((_, message)), None, None) => message.clone(),
+            _ => "Double-click to connect, right-click for more".into(),
+        };
+        let footer_error = matches!(&self.status, Some((false, _))) && self.form.is_none();
+
+        v_flex()
+            .flex_1()
+            .h_full()
+            .overflow_hidden()
+            .child(
+                self.drag.area(
+                    h_flex()
+                        .id("list-bar")
+                        .h(px(super::chrome::BAR_HEIGHT))
+                        .flex_shrink_0()
+                        .gap_2()
+                        .px_3()
+                        .border_b_1()
+                        .border_color(cx.theme().border),
+                )
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.search)
+                                .small()
+                                .cleanable(true)
+                                .prefix(Icon::new(IconName::Search).small().text_color(cx.theme().muted_foreground)),
+                        ),
+                    )
+                    .child(
+                        Button::new("new-connection")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Plus)
+                            .tooltip("Create a new connection")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_picker(cx))),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("connections")
+                    .flex_1()
+                    .px_2()
+                    .py_1()
+                    .overflow_y_scroll()
+                    .children(items)
+                    .when(self.connections.is_empty(), |d| {
+                        d.child(
+                            v_flex()
+                                .flex_1()
+                                .items_center()
+                                .justify_center()
+                                .gap_3()
+                                .child(div().text_color(cx.theme().muted_foreground).child("No connections yet"))
+                                .child(
+                                    Button::new("empty-create")
+                                        .small()
+                                        .label("Create a new connection…")
+                                        .on_click(cx.listener(|this, _, _, cx| this.open_picker(cx))),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_color(if footer_error { cx.theme().danger } else { cx.theme().muted_foreground })
+                    .child(footer),
+            )
+    }
+
+    fn render_item(&self, ix: usize, config: ConnectionConfig, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = config.id;
+        let connecting = self.connecting == Some(id);
+        let selected = self.selected == Some(id);
+        let tag = tag_color(config.tag, cx);
+        let weak = cx.entity().downgrade();
+        let menu_config = config.clone();
+        h_flex()
+            .id(("connection", ix))
+            .px_2()
+            .py_1p5()
+            .gap_2p5()
+            .rounded(px(6.))
+            .when(selected, |d| d.bg(cx.theme().list_active))
+            .when(!selected, |d| d.hover(|d| d.bg(cx.theme().list_hover)))
+            .child(driver_badge(config.driver, 32., cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .text_sm()
+                            .child(
+                                div()
+                                    .font_medium()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(config.name.clone()),
+                            )
+                            .when_some(tag, |d, color| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(color)
+                                        .child(format!("({})", config.tag.label().to_lowercase())),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .overflow_hidden()
+                            .child(config.subtitle()),
+                    ),
+            )
+            .when(connecting, |d| {
+                d.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Connecting…"))
+            })
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                this.selected = Some(id);
+                if event.click_count() >= 2 {
+                    this.connect(config.clone(), false, cx);
+                }
+                cx.notify();
+            }))
+            .context_menu(move |menu, _, _| {
+                let item = |label: &'static str, action: fn(&mut Self, &ConnectionConfig, &mut Window, &mut Context<Self>)| {
+                    let (weak, config) = (weak.clone(), menu_config.clone());
+                    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        weak.update(cx, |this, cx| action(this, &config, window, cx)).ok();
+                    })
+                };
+                menu.item(item("Connect", |this, config, _, cx| this.connect(config.clone(), false, cx)))
+                    .item(item("Edit…", |this, config, window, cx| this.open_form(config.clone(), true, window, cx)))
+                    .item(item("Duplicate", |this, config, window, cx| this.duplicate(config, window, cx)))
+                    .item(item("Copy Address", |_, config, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(config.subtitle()))
+                    }))
+                    .separator()
+                    .item(item("Delete", |this, config, _, cx| this.delete(config.id, cx)))
+            })
+    }
+
+    /// A sheet over the window, like a macOS sheet: dimmed backdrop, card
+    /// at the top centre. Escape closes it.
+    fn sheet(&self, id: &'static str, width: f32, content: impl IntoElement, cx: &mut Context<Self>) -> impl IntoElement {
+        // The backdrop still moves the window, as a macOS sheet's does.
+        self.drag
+            .area(
+                div()
+                    .id("sheet-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .justify_center()
+                    .items_start()
+                    .pt(px(48.))
+                    .bg(hsla(0., 0., 0., 0.4))
+                    .occlude(),
+            )
+            .child(
+                v_flex()
+                    .id(id)
+                    .w(px(width))
+                    .max_h(relative(0.88))
+                    .overflow_y_scroll()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .shadow_lg()
+                    // Presses on the card stay on it.
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.form = None;
+                            this.picker = None;
+                            this.status = None;
+                            cx.notify();
+                        }
+                    }))
+                    .child(content),
+            )
+    }
+
+    fn render_picker(&self, picked: Driver, cx: &mut Context<Self>) -> impl IntoElement {
+        let tile = |driver: Driver, cx: &mut Context<Self>| {
+            let on = driver == picked;
+            v_flex()
+                .id(SharedString::from(format!("pick-{}", driver.short())))
+                .w(px(96.))
+                .h(px(80.))
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if on { cx.theme().ring } else { transparent_black() })
+                .when(on, |d| d.bg(cx.theme().list_active))
+                .when(!on, |d| d.hover(|d| d.bg(cx.theme().list_hover)))
+                .child(driver_badge(driver, 36., cx))
+                .child(
+                    div()
+                        .text_xs()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(driver.label()),
+                )
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    this.picker = Some(driver);
+                    if event.click_count() >= 2 {
+                        this.new_connection(driver, window, cx);
+                    }
+                    cx.notify();
+                }))
+        };
+        v_flex()
+            .p_5()
+            .gap_4()
+            .child(div().text_base().font_semibold().child("Select a connection type"))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap_1()
+                    .children(Driver::ALL.into_iter().map(|driver| tile(driver, cx))),
+            )
+            .when_some(self.status.clone().filter(|(ok, _)| !ok), |d, (_, message)| {
+                d.child(div().text_xs().text_color(cx.theme().danger).child(message))
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.url).small()))
+                    .child(Button::new("picker-cancel").ghost().label("Cancel").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.picker = None;
+                            this.status = None;
+                            cx.notify();
+                        },
+                    )))
+                    .child(Button::new("picker-create").primary().label("Create").on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            if this.url.read(cx).value().trim().is_empty() {
+                                this.new_connection(picked, window, cx);
+                            } else {
+                                this.open_url(window, cx);
+                            }
+                        },
+                    ))),
+            )
+    }
+
+    fn render_form(&self, form: &Form, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = |text: &'static str| {
+            div()
+                .w(px(84.))
+                .flex_shrink_0()
+                .text_right()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+        };
+        let row = |text: &'static str, input: &Entity<InputState>| {
+            h_flex()
+                .gap_3()
+                .child(label(text))
+                .child(div().flex_1().child(Input::new(input).small()))
+        };
+        let tag_ix = Tag::ALL.iter().position(|t| *t == form.tag).unwrap_or(0);
+        let driver = form.driver;
+        let tunnels = !driver.is_file_based() && !driver.is_cloud_api();
+        let hint = |text: &'static str| {
+            div()
+                .pl(px(96.))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+        };
+
+        v_flex()
+            .p_5()
+            .gap_2p5()
+            .child(
+                h_flex()
+                    .gap_2p5()
+                    .mb_1()
+                    .child(driver_badge(driver, 28., cx))
+                    .child(div().text_base().font_semibold().child(format!(
+                        "{} {} connection",
+                        if form.editing.is_some() { "Edit" } else { "New" },
+                        driver.label()
+                    ))),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(label("Engine"))
+                    .child(div().flex_1().child(Select::new(&form.engine).small().menu_max_h(px(380.)))),
+            )
+            .child(row("Name", &form.name))
+            .child(
+                h_flex().gap_3().child(label("Tag")).child(
+                    // Six choices: the macOS small control size fits them
+                    // in the field's width.
+                    TabBar::new("tag")
+                        .segmented()
+                        .xsmall()
+                        .children(Tag::ALL.into_iter().map(|tag| Tab::new().label(tag.label())))
+                        .selected_index(tag_ix)
+                        .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                            if let Some(form) = &mut this.form {
+                                form.tag = Tag::ALL[*ix];
+                            }
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(row("Group", &form.group))
+            .children({
+                // Host and port share a line, as do user and password.
+                let mut rows: Vec<AnyElement> = Vec::new();
+                let mut ix = 0;
+                while ix < form.inputs.len() {
+                    let (field, text, input) = &form.inputs[ix];
+                    let partner = form.inputs.get(ix + 1).filter(|(next, ..)| {
+                        matches!((field, next), (Field::Host, Field::Port) | (Field::User, Field::Password))
+                    });
+                    rows.push(match (field, partner) {
+                        (_, Some((next, next_text, next_input))) => {
+                            let width = if *next == Field::Port { 88. } else { 170. };
+                            h_flex()
+                                .gap_3()
+                                .child(label(text))
+                                .child(div().flex_1().child(Input::new(input).small()))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(*next_text),
+                                )
+                                .child(div().w(px(width)).flex_shrink_0().child(Input::new(next_input).small()))
+                                .into_any_element()
+                        }
+                        (Field::File, None) => h_flex()
+                            .gap_2()
+                            .child(div().flex_1().child(row(text, input)))
+                            .child(
+                                Button::new("browse")
+                                    .small()
+                                    .label("Browse…")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.browse_file(Some(driver), window, cx)
+                                    })),
+                            )
+                            .into_any_element(),
+                        _ => row(text, input).into_any_element(),
+                    });
+                    ix += if partner.is_some() { 2 } else { 1 };
+                }
+                rows
+            })
+            .children(form.flags.iter().map(|(key, on)| {
+                let key = *key;
+                let text = driver
+                    .fields()
+                    .into_iter()
+                    .find(|s| s.field == Field::Flag(key))
+                    .map(|s| s.label)
+                    .unwrap_or(key);
+                h_flex().gap_3().child(label("")).child(
+                    Checkbox::new(SharedString::from(format!("flag-{key}")))
+                        .label(text)
+                        .checked(*on)
+                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                            if let Some(form) = &mut this.form {
+                                form.flags.insert(key, *checked);
+                            }
+                            cx.notify();
+                        })),
+                )
+            }))
+            .map(|d| match driver {
+                Driver::Redis | Driver::Valkey => {
+                    d.child(hint("Browse keys in the keys table; query tabs run Redis commands, one per line."))
+                }
+                Driver::Mongo => d.child(hint(
+                    "Query tabs run shell calls such as db.users.find({ age: { $gt: 30 } }).",
+                )),
+                Driver::BigQuery => d.child(hint(
+                    "Without a key file, signs in as `gcloud auth login` did (or GOOGLE_APPLICATION_CREDENTIALS).",
+                )),
+                Driver::ClickHouse => d.child(hint("Connects over HTTP (port 8123, or 8443 with HTTPS).")),
+                Driver::Oracle => d.child(hint(
+                    "Needs Oracle Instant Client (brew install instantclient-basic, or set its folder above).",
+                )),
+                Driver::SqlServer => d.child(hint("Azure SQL needs Encrypt: required.")),
+                _ => d,
+            })
+            .when(tunnels, |d| {
+                d.child(
+                    h_flex().gap_3().child(label("")).child(
+                        Checkbox::new("use-ssh").focus_ring(false)
+                            .label("Connect over SSH")
+                            .checked(form.use_ssh)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                if let Some(form) = &mut this.form {
+                                    form.use_ssh = *checked;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+                )
+                .when(form.use_ssh, |d| {
+                    d.child(
+                        h_flex()
+                            .gap_3()
+                            .child(label("SSH host"))
+                            .child(div().flex_1().child(Input::new(&form.ssh_host).small()))
+                            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Port"))
+                            .child(div().w(px(88.)).child(Input::new(&form.ssh_port).small())),
+                    )
+                        .child(row("SSH user", &form.ssh_user))
+                        .child(row("Key file", &form.ssh_key))
+                        .child(row("SSH password", &form.ssh_password))
+                        .child(hint(
+                            "Uses your ssh config, agent and known hosts. Host and port above are as seen from the SSH server. \
+                             The password is kept in the keychain.",
+                        ))
+                })
+            })
+            .when_some(self.status.clone(), |d, (ok, message)| {
+                d.child(
+                    div()
+                        .p_2()
+                        .rounded(px(6.))
+                        .text_sm()
+                        .bg(if ok {
+                            cx.theme().success.opacity(0.12)
+                        } else {
+                            cx.theme().danger.opacity(0.12)
+                        })
+                        .text_color(if ok {
+                            cx.theme().success
+                        } else {
+                            cx.theme().danger
+                        })
+                        .child(message),
+                )
+            })
+            .child(
+                h_flex()
+                    .mt_2()
+                    .gap_2()
+                    .justify_end()
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("cancel")
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.form = None;
+                                this.status = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(Button::new("test").label("Test").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if let Some(config) = this.form_config(cx) {
+                                this.connect(config, true, cx);
+                            }
+                        },
+                    )))
+                    .child(Button::new("save").label("Save").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.save_form(cx);
+                        },
+                    )))
+                    .child(
+                        Button::new("connect")
+                            .primary()
+                            .label("Connect")
+                            .loading(self.connecting.is_some())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(config) = this.save_form(cx) {
+                                    this.connect(config, false, cx);
+                                }
+                            })),
+                    ),
+            )
+    }
+}
+
+impl Render for ConnectionsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sheet = if let Some(form) = self.form.as_ref() {
+            let content = self.render_form(form, cx).into_any_element();
+            Some(self.sheet("form-sheet", 560., content, cx).into_any_element())
+        } else if let Some(picked) = self.picker {
+            let content = self.render_picker(picked, cx).into_any_element();
+            Some(self.sheet("picker-sheet", 600., content, cx).into_any_element())
+        } else {
+            None
+        };
+        h_flex()
+            .relative()
+            .size_full()
+            .bg(cx.theme().background)
+            .child(self.render_sidebar(cx))
+            .child(self.render_list(cx))
+            .children(sheet)
+    }
+}
