@@ -1361,18 +1361,10 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_main(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_main(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if self.tabs.is_empty() {
-            return v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .text_color(cx.theme().muted_foreground)
-                .child(Icon::new(IconName::Database).size(px(48.)))
-                .child("Open a table from the sidebar or with ⌘P")
-                .child(div().text_sm().child("⌘T opens a SQL editor"))
-                .into_any_element();
+            let databases = !self.config.driver.is_file_based();
+            return super::empty::render(&self.focus_handle, databases, window, cx);
         }
 
         // As in Zed: a tab shows its close button when active or hovered;
@@ -1581,7 +1573,7 @@ impl Render for Workspace {
                         )
                         .child(resizable_panel().child(
                             v_resizable("main-console")
-                                .child(resizable_panel().child(self.render_main(cx)))
+                                .child(resizable_panel().child(self.render_main(window, cx)))
                                 .child(
                                     resizable_panel()
                                         .size(px(200.))

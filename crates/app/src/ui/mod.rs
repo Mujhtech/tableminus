@@ -6,6 +6,7 @@ mod completion;
 mod connections;
 mod console;
 mod dev;
+mod empty;
 mod export;
 mod filter_bar;
 mod grid;
