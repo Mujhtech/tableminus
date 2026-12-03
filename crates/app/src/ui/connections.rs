@@ -1025,9 +1025,46 @@ impl ConnectionsView {
 
     /// A sheet over the window, like a macOS sheet: dimmed backdrop, card
     /// at the top centre. Escape closes it.
-    fn sheet(&self, id: &'static str, width: f32, content: impl IntoElement, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sheet(&self, id: &'static str, width: f32, content: impl IntoElement, cx: &mut Context<Self>) -> AnyElement {
+        let card = v_flex()
+            .id(id)
+            .w(px(width))
+            .max_h(relative(0.88))
+            .overflow_y_scroll()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .shadow_lg()
+            // Presses on the card stay on it.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.form = None;
+                    this.picker = None;
+                    this.status = None;
+                    cx.notify();
+                }
+            }))
+            .child(content);
+        // It comes in as the app's dialogs do: fading in, the card easing
+        // down a little; at once when the system asks for less motion.
+        let motion = cx.theme().motion_tokens();
+        let (duration, easing) = (motion.duration_normal, motion.easing_enter.clone());
+        let animate = !cx.reduce_motion() && !duration.is_zero();
+        let entrance = move || {
+            let easing = easing.clone();
+            Animation::new(duration).with_easing(move |t| easing.sample(t).clamp(0., 1.))
+        };
+        let card = if animate {
+            card.with_animation(SharedString::from(format!("{id}-card")), entrance(), |card, t| card.mt(px(-8. * (1. - t))))
+                .into_any_element()
+        } else {
+            card.into_any_element()
+        };
         // The backdrop still moves the window, as a macOS sheet's does.
-        self.drag
+        let sheet = self
+            .drag
             .area(
                 div()
                     .id("sheet-backdrop")
@@ -1040,29 +1077,12 @@ impl ConnectionsView {
                     .bg(hsla(0., 0., 0., 0.4))
                     .occlude(),
             )
-            .child(
-                v_flex()
-                    .id(id)
-                    .w(px(width))
-                    .max_h(relative(0.88))
-                    .overflow_y_scroll()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
-                    .shadow_lg()
-                    // Presses on the card stay on it.
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if event.keystroke.key == "escape" {
-                            this.form = None;
-                            this.picker = None;
-                            this.status = None;
-                            cx.notify();
-                        }
-                    }))
-                    .child(content),
-            )
+            .child(card);
+        if animate {
+            sheet.with_animation(SharedString::from(format!("{id}-in")), entrance(), |sheet, t| sheet.opacity(t)).into_any_element()
+        } else {
+            sheet.into_any_element()
+        }
     }
 
     fn render_picker(&self, picked: Driver, cx: &mut Context<Self>) -> impl IntoElement {
