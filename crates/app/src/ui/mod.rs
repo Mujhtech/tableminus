@@ -5,6 +5,7 @@ mod column_editor;
 mod completion;
 mod connections;
 mod console;
+mod date_dialog;
 mod dev;
 mod empty;
 mod export;

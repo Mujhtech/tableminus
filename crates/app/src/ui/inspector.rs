@@ -50,17 +50,35 @@ fn field_menu(
         return None;
     }
     let (grid, input) = (grid.clone(), input.clone());
-    let menu = super::grid::choices_menu(choices, delegate.current(row, col), move |choice, window, cx| {
-        grid.update(cx, |state, cx| {
-            state.delegate_mut().choose(row, col, choice);
-            state.refresh(cx);
-            cx.notify();
-        });
+    // Show in the field what the grid now holds.
+    let show = move |grid: &Entity<TableState<ResultGrid>>, input: &Entity<TextareaState>, window: &mut Window, cx: &mut App| {
         let (text, placeholder) = field_text(&grid.read(cx).delegate().current(row, col));
         input.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx);
             input.set_value(text, window, cx);
         });
+    };
+    let menu = super::grid::choices_menu(choices, delegate.current(row, col), move |choice, window, cx| {
+        if let Choice::Calendar(kind) = *choice {
+            let current = grid.read(cx).delegate().current(row, col).filter(|v| !v.is_null());
+            let (grid, input) = (grid.clone(), input.clone());
+            let pick = move |value: String, window: &mut Window, cx: &mut App| {
+                grid.update(cx, |state, cx| {
+                    state.delegate_mut().set_cell(row, col, tm_edit::Cell::Value(Value::Text(value)));
+                    state.refresh(cx);
+                    cx.notify();
+                });
+                show(&grid, &input, window, cx);
+            };
+            super::date_dialog::open(kind, current.map(|v| v.to_string()), pick, window, cx);
+            return;
+        }
+        grid.update(cx, |state, cx| {
+            state.delegate_mut().choose(row, col, choice);
+            state.refresh(cx);
+            cx.notify();
+        });
+        show(&grid, &input, window, cx);
     });
     Some(
         Button::new(("field-menu", col))

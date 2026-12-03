@@ -40,6 +40,8 @@ pub enum Choice {
     Default,
     /// The date, the time or both as they are now, on this computer's clock.
     Now(TypeKind),
+    /// Pick a date (and time) from a calendar.
+    Calendar(TypeKind),
     /// Type the value in the cell.
     Manual,
     Separator,
@@ -54,6 +56,7 @@ impl Choice {
             Choice::Null => "NULL".into(),
             Choice::Default => "DEFAULT".into(),
             Choice::Now(_) => "NOW()".into(),
+            Choice::Calendar(_) => "Date Picker…".into(),
             Choice::Manual => "Manual input…".into(),
             Choice::Separator => "".into(),
         }
@@ -124,7 +127,9 @@ pub fn value_choices(dialect: Dialect, kind: Option<TypeKind>) -> Vec<Choice> {
     match kind {
         Some(TypeKind::Bool) => [vec![Choice::Bool(true), Choice::Bool(false), Choice::Separator], common].concat(),
         Some(kind @ (TypeKind::Date | TypeKind::Time | TypeKind::DateTime)) => {
-            [common, vec![Choice::Separator, Choice::Now(kind), Choice::Separator, Choice::Manual]].concat()
+            let calendar = if kind == TypeKind::Time { vec![] } else { vec![Choice::Calendar(kind)] };
+            [common, vec![Choice::Separator, Choice::Now(kind), Choice::Separator], calendar, vec![Choice::Manual]]
+                .concat()
         }
         Some(TypeKind::Text) => [common, vec![Choice::Separator, Choice::Value("EMPTY".into(), Value::from(""))]].concat(),
         None => common,
@@ -270,7 +275,7 @@ impl ResultGrid {
             Choice::Null => Cell::Value(Value::Null),
             Choice::Default => Cell::Default,
             Choice::Now(kind) => Cell::Value(Value::Text(now_text(*kind))),
-            Choice::Manual | Choice::Separator => return,
+            Choice::Calendar(_) | Choice::Manual | Choice::Separator => return,
         };
         self.set_cell(row, col, cell);
     }
@@ -286,6 +291,25 @@ impl ResultGrid {
             let Some(grid) = grid.upgrade() else {
                 return;
             };
+            if let Choice::Calendar(kind) = *choice {
+                let current = grid.read(cx).delegate().current(row, col).filter(|v| !v.is_null());
+                let grid = grid.downgrade();
+                super::date_dialog::open(
+                    kind,
+                    current.map(|v| v.to_string()),
+                    move |value, _, cx| {
+                        grid.update(cx, |state, cx| {
+                            state.set_selected_cell(row, col, cx);
+                            state.delegate_mut().set_cell(row, col, Cell::Value(Value::Text(value)));
+                            cx.notify();
+                        })
+                        .ok();
+                    },
+                    window,
+                    cx,
+                );
+                return;
+            }
             if *choice == Choice::Manual {
                 // Once the menu has handed focus back.
                 window.defer(cx, move |window, cx| {
