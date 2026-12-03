@@ -1,0 +1,10 @@
+[package]
+name = "tm-ssh"
+description = "SSH tunnels (local port forwards) for database connections"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tm-core.workspace = true
