@@ -1,0 +1,12 @@
+[package]
+name = "tm-schema"
+description = "Structure editing: the DDL that adds, renames, changes and drops columns, per engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tm-core.workspace = true
+
+[dev-dependencies]
+tm-connect.workspace = true
