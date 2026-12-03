@@ -7,6 +7,9 @@
 //! from the referenced (one) side to the referencing (many) side. Tables
 //! that are linked together are kept together; tables with no links go in
 //! a grid of their own. Sizes are in points at 100% zoom.
+//!
+//! A diagram is of one schema: keys to other schemas' tables are counted,
+//! not drawn.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -81,6 +84,8 @@ pub struct Link {
 pub struct Diagram {
     pub tables: Vec<Table>,
     pub links: Vec<Link>,
+    /// Foreign keys to tables not given, such as those of another schema.
+    pub outside: usize,
 }
 
 impl Diagram {
@@ -107,9 +112,11 @@ impl Diagram {
             }
         };
         let mut links = Vec::new();
+        let mut outside = 0;
         for (from, (info, columns, keys)) in tables.iter().enumerate() {
             for fk in keys {
                 let Some(to) = find(info, &fk.ref_table) else {
+                    outside += 1;
                     continue;
                 };
                 let position = |columns: &[ColumnInfo], name: &str| columns.iter().position(|c| c.name == name);
@@ -145,7 +152,7 @@ impl Diagram {
                 Table { info, columns, width }
             })
             .collect();
-        Self { tables, links }
+        Self { tables, links, outside }
     }
 
     /// The tables linked to `table`, either way.
@@ -445,8 +452,9 @@ mod tests {
     #[test]
     fn links_resolve_their_tables_and_columns() {
         let d = shop();
-        // The key to a missing table is left out.
+        // The key to a missing table is left out, and counted.
         assert_eq!(d.links.len(), 5);
+        assert_eq!(d.outside, 1);
         let items = &d.links[0];
         assert_eq!((items.from, items.from_columns.as_slice(), items.to, items.to_columns.as_slice()), (0, &[1][..], 2, &[0][..]));
         assert!(!items.optional);
