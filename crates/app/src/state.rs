@@ -118,6 +118,9 @@ fn palette(theme: &mut Theme) {
     theme.secondary_foreground = shade(0xa1a1a6, 0x5e5e63);
     theme.button_secondary_foreground = foreground;
     theme.ring = blue;
+    // Focus shows as the border turning blue, without a glow around it, as
+    // in Zed.
+    theme.focus_ring = false;
     theme.selection = blue.opacity(if dark { 0.4 } else { 0.25 });
     theme.caret = blue;
     theme.link = blue;
