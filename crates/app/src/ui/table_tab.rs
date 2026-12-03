@@ -367,6 +367,12 @@ impl TableTab {
         cx.notify();
     }
 
+    /// Structure, at the section named (debug scripts).
+    pub(super) fn show_section(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.show_structure(cx);
+        self.structure.update(cx, |view, cx| view.show_section(name, cx));
+    }
+
     /// The export dialog (it offers every row of the table).
     pub fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         export::open_dialog(self.export_source(None, cx), window, cx);
@@ -948,6 +954,10 @@ impl TableTab {
 
     /// Type `text` into a cell, as a pending edit (debug scripts).
     pub(super) fn set_text(&mut self, row: usize, col: usize, text: String, cx: &mut Context<Self>) {
+        if self.mode == Mode::Structure {
+            self.structure.update(cx, |view, cx| view.set_text(row, col, text, cx));
+            return;
+        }
         self.data.update(cx, |state, cx| {
             if state.delegate_mut().set_text(row, col, text) {
                 state.refresh(cx);

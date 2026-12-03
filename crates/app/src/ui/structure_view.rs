@@ -286,6 +286,43 @@ impl StructureView {
         }
     }
 
+    /// Show the section whose name starts with `name`, any case (debug
+    /// scripts: `structure:info`).
+    pub fn show_section(&mut self, name: &str, cx: &mut Context<Self>) {
+        let name = name.to_lowercase().replace(' ', "");
+        if name.is_empty() {
+            return;
+        }
+        let found = SECTIONS.into_iter().find(|section| {
+            let label = match section {
+                Section::Columns => "columns",
+                Section::Indexes => "indexes",
+                Section::ForeignKeys => "foreignkeys",
+                Section::Triggers => "triggers",
+                Section::Info => "info",
+                Section::Ddl => "ddl",
+            };
+            label.starts_with(&name)
+        });
+        if let Some(section) = found {
+            self.select(section, cx);
+        }
+    }
+
+    /// Type into a cell of the column editor (debug scripts).
+    pub fn set_text(&mut self, row: usize, col: usize, text: String, cx: &mut Context<Self>) {
+        self.columns.update(cx, |editor, cx| {
+            editor.grid.update(cx, |state, cx| {
+                if state.delegate_mut().set_text(row, col, text) {
+                    state.refresh(cx);
+                    cx.notify();
+                }
+            });
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     /// Show the DDL the column edits make, and run it when confirmed.
     fn review_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let edits = self.columns.update(cx, |editor, cx| editor.edits(cx));

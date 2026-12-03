@@ -1514,9 +1514,10 @@ impl Workspace {
                     self.open_table(table, window, cx);
                 }
             }
+            // `structure`, or `structure:SECTION` (`info`, `ddl`, `indexes`…).
             "structure" => {
                 if let Some(TabItem::Table(tab)) = self.tabs.get(self.active) {
-                    tab.update(cx, |tab, cx| tab.show_structure(cx));
+                    tab.update(cx, |tab, cx| tab.show_section(arg, cx));
                 }
             }
             "query" => {
