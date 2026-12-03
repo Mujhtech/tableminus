@@ -1,0 +1,16 @@
+[package]
+name = "tm-driver-sqlserver"
+description = "Microsoft SQL Server driver for TableMinus (TDS via tiberius)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+futures = "0.3"
+tiberius = { version = "0.13.0", default-features = false, features = ["tds73", "rustls", "chrono"] }
+tm-core.workspace = true
+tm-sql.workspace = true
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time"] }
+tokio-util = { version = "0.7.20", features = ["compat"] }
