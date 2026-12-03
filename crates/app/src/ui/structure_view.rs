@@ -1,0 +1,559 @@
+//! The Structure side of a table tab: columns (editable, with the DDL shown
+//! for review before it runs), indexes, foreign keys, triggers, table info
+//! and the table's DDL.
+
+use std::{cell::Cell, rc::Rc, sync::Arc};
+
+use gpui_kit::{
+    assets::IconName,
+    component::{
+        ActiveTheme as _, FocusableExt as _, Disableable as _, Sizable as _, WindowExt as _,
+        button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
+        h_flex,
+        input::{Editor, EditorState, Input, InputState},
+        tab::{Tab, TabBar},
+        table::{TableState},
+        v_flex,
+    },
+    prelude::FluentBuilder as _,
+    *,
+};
+use super::toast::{Toast, ToastExt as _};
+use tm_core::{Database, QueryResult, TableInfo, TableKind, TableStats, TableStructure, Value};
+
+use super::{
+    column_editor::ColumnEditor,
+    grid::ResultGrid,
+    inspector::{Inspector, Subject},
+    sql_dialog,
+};
+
+pub enum StructureEvent {
+    /// The table's structure changed; reload it.
+    Changed,
+}
+
+impl EventEmitter<StructureEvent> for StructureView {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Columns,
+    Indexes,
+    ForeignKeys,
+    Triggers,
+    Info,
+    Ddl,
+}
+
+const SECTIONS: [Section; 6] = [
+    Section::Columns,
+    Section::Indexes,
+    Section::ForeignKeys,
+    Section::Triggers,
+    Section::Info,
+    Section::Ddl,
+];
+
+pub struct StructureView {
+    db: Arc<dyn Database>,
+    table: TableInfo,
+    section: Section,
+    structure: TableStructure,
+    columns: Entity<ColumnEditor>,
+    grid: Entity<TableState<ResultGrid>>,
+    ddl: Entity<EditorState>,
+    triggers: Entity<EditorState>,
+    /// Text to put in the editors at the next render, which has a window.
+    pending_text: Option<(String, String)>,
+    stats: Option<Result<TableStats, String>>,
+    applying: bool,
+    /// The right panel's view of the selected column, index or key.
+    inspector: Inspector,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl StructureView {
+    /// Select `row` of the section shown (debug scripts).
+    pub fn select_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        let grid = match self.section {
+            Section::Columns => self.columns.read(cx).grid.clone(),
+            _ => self.grid.clone(),
+        };
+        grid.update(cx, |state, cx| state.set_selected_row(row, cx));
+    }
+
+    /// The right panel: the selected column, index or foreign key.
+    pub fn render_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let columns_grid = self.columns.read(cx).grid.clone();
+        let (subject, empty) = match self.section {
+            Section::Columns => (Some(Subject { kind: "Column", grid: &columns_grid, types: vec![] }), ""),
+            Section::Indexes => (Some(Subject { kind: "Index", grid: &self.grid, types: vec![] }), ""),
+            Section::ForeignKeys => (Some(Subject { kind: "Foreign key", grid: &self.grid, types: vec![] }), ""),
+            Section::Triggers => (None, "Triggers show as SQL in the editor."),
+            Section::Info => (None, "The table's size and counts are in the Info section."),
+            Section::Ddl => (None, "The table's definition is in the editor."),
+        };
+        self.inspector.render(subject, empty, window, cx)
+    }
+
+    pub fn new(db: Arc<dyn Database>, table: TableInfo, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let grid = cx.new(|cx| {
+            TableState::new(ResultGrid::new(), window, cx)
+                .col_movable(false)
+                .cell_selectable(true)
+        });
+        let ddl = cx.new(|cx| EditorState::new(window, cx).language("sql").line_number(true));
+        let triggers = cx.new(|cx| EditorState::new(window, cx).language("sql").line_number(true));
+        let columns = cx.new(|cx| ColumnEditor::new(window, cx));
+        let subscriptions = vec![cx.observe(&columns, |_, _, cx| cx.notify())];
+        Self {
+            db,
+            table,
+            section: Section::Columns,
+            structure: TableStructure::default(),
+            columns,
+            grid,
+            ddl,
+            triggers,
+            pending_text: None,
+            stats: None,
+            applying: false,
+            inspector: Inspector::default(),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn editable(&self) -> bool {
+        self.table.kind == TableKind::Table && self.db.can_edit()
+    }
+
+    pub fn set_structure(&mut self, structure: TableStructure, cx: &mut Context<Self>) {
+        let ddl = structure
+            .ddl
+            .clone()
+            .unwrap_or_else(|| "-- This server doesn't describe the table as SQL.".into());
+        let triggers = if structure.triggers.is_empty() {
+            "-- No triggers".to_string()
+        } else {
+            structure
+                .triggers
+                .iter()
+                .map(|t| match &t.definition {
+                    Some(definition) => format!("-- {} ({})\n{definition}\n", t.name, t.timing),
+                    None => format!("-- {} ({})\n", t.name, t.timing),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        self.pending_text = Some((ddl, triggers));
+        let editable = self.editable();
+        self.columns
+            .update(cx, |editor, cx| editor.set_columns(&structure.columns, editable, cx));
+        self.structure = structure;
+        self.stats = None;
+        self.show(cx);
+    }
+
+    fn select(&mut self, section: Section, cx: &mut Context<Self>) {
+        self.section = section;
+        if section == Section::Info && self.stats.is_none() {
+            self.load_stats(cx);
+        }
+        self.show(cx);
+    }
+
+    fn load_stats(&mut self, cx: &mut Context<Self>) {
+        let db = self.db.clone();
+        let table = self.table.clone();
+        let task = cx.background_spawn(async move { db.stats(&table).map_err(|e| super::error_text(&e)) });
+        cx.spawn(async move |this, cx| {
+            let stats = task.await;
+            this.update(cx, |this, cx| {
+                this.stats = Some(stats);
+                this.show(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Fill the grid with the current section.
+    fn show(&mut self, cx: &mut Context<Self>) {
+        let text = |s: &str| Value::from(s);
+        let list = |items: &[String]| Value::from(items.join(", "));
+        let (columns, rows): (&[&str], Vec<Vec<Value>>) = match self.section {
+            Section::Columns | Section::Ddl | Section::Triggers => (&[], vec![]),
+            Section::Indexes => (
+                &["name", "columns", "unique", "primary"],
+                self.structure
+                    .indexes
+                    .iter()
+                    .map(|i| {
+                        vec![
+                            text(&i.name),
+                            list(&i.columns),
+                            text(if i.unique { "YES" } else { "NO" }),
+                            text(if i.primary { "YES" } else { "" }),
+                        ]
+                    })
+                    .collect(),
+            ),
+            Section::ForeignKeys => (
+                &["name", "columns", "references", "on update", "on delete"],
+                self.structure
+                    .foreign_keys
+                    .iter()
+                    .map(|fk| {
+                        vec![
+                            text(&fk.name),
+                            list(&fk.columns),
+                            Value::from(format!("{} ({})", fk.ref_table.display_name(), fk.ref_columns.join(", "))),
+                            fk.on_update.clone().into(),
+                            fk.on_delete.clone().into(),
+                        ]
+                    })
+                    .collect(),
+            ),
+            Section::Info => (&["property", "value"], self.info_rows()),
+        };
+        let result = QueryResult {
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            rows,
+            ..Default::default()
+        };
+        self.grid.update(cx, |state, cx| {
+            state.delegate_mut().set_result(&result, false);
+            state.refresh(cx);
+        });
+        cx.notify();
+    }
+
+    fn info_rows(&self) -> Vec<Vec<Value>> {
+        let row = |k: &str, v: String| vec![Value::from(k), Value::from(v)];
+        let mut rows = vec![
+            row("Name", self.table.display_name()),
+            row("Kind", if self.table.kind == TableKind::View { "View".into() } else { "Table".into() }),
+            row("Columns", self.structure.columns.len().to_string()),
+            row("Indexes", self.structure.indexes.len().to_string()),
+        ];
+        match &self.stats {
+            None => rows.push(row("Rows", "Loading…".into())),
+            Some(Err(err)) => rows.push(row("Rows", format!("Unavailable: {err}"))),
+            Some(Ok(stats)) => {
+                if let Some(n) = stats.rows {
+                    rows.push(row("Rows", if stats.estimated { format!("≈ {n} (estimate)") } else { n.to_string() }));
+                }
+                if let Some(bytes) = stats.size_bytes {
+                    rows.push(row("Size", human_bytes(bytes)));
+                }
+                if let Some(comment) = &stats.comment {
+                    rows.push(row("Comment", comment.clone()));
+                }
+                rows.extend(stats.extra.iter().map(|(k, v)| row(k, v.clone())));
+            }
+        }
+        rows
+    }
+
+    /// Show the DDL the column edits make, and run it when confirmed.
+    fn review_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let edits = self.columns.update(cx, |editor, cx| editor.edits(cx));
+        let changes = tm_schema::changes(&edits);
+        if changes.is_empty() {
+            self.columns.update(cx, |editor, cx| editor.discard(cx));
+            return;
+        }
+        let dialect = self.db.dialect();
+        match tm_schema::alter_table(dialect, &self.table, &changes) {
+            Ok(statements) => self.confirm_and_run("Apply structure changes?", statements, false, window, cx),
+            Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
+        }
+    }
+
+    fn confirm_and_run(
+        &mut self,
+        title: &'static str,
+        statements: Vec<String>,
+        danger: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        let note = (!statements.is_empty() && !self.db.edits_are_atomic())
+            .then(|| "These run one at a time; if one fails, the ones before it stay applied.".into());
+        let to_run = statements.clone();
+        sql_dialog::confirm(window, cx, title, note, &statements, self.db.dialect(), "Apply", danger, move |window, cx| {
+            let statements = to_run.clone();
+            weak.update(cx, |this, cx| this.run(statements, window, cx)).ok();
+        });
+    }
+
+    fn run(&mut self, statements: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.applying = true;
+        cx.notify();
+        let db = self.db.clone();
+        let task = cx.background_spawn(async move { sql_dialog::run_batch(db.as_ref(), &statements) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| {
+                this.applying = false;
+                match result {
+                    Ok(_) => {
+                        window.push_toast(Toast::success("Structure updated"), cx);
+                        cx.emit(StructureEvent::Changed);
+                    }
+                    Err(err) => window.push_toast(Toast::error(format!("{}", super::error_text(&err))), cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn new_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let table = self.table.clone();
+        let name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Index name")
+                .default_value(format!("{}_idx", table.name))
+        });
+        let columns = cx.new(|cx| InputState::new(window, cx).placeholder("Columns, comma separated"));
+        let unique = Rc::new(Cell::new(false));
+        let weak = cx.entity().downgrade();
+        let dialect = self.db.dialect();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (name, columns, unique, weak, table) =
+                (name.clone(), columns.clone(), unique.clone(), weak.clone(), table.clone());
+            let checked = unique.get();
+            dialog
+                .title("New index")
+                .w(px(420.))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(Input::new(&name))
+                        .child(Input::new(&columns))
+                        .child(Checkbox::new("unique").focus_ring(false).label("Unique").checked(checked).on_click({
+                            let unique = unique.clone();
+                            move |on: &bool, window, _| {
+                                unique.set(*on);
+                                window.refresh();
+                            }
+                        })),
+                )
+                .footer(
+                    h_flex().gap_2().justify_end().child(Button::new("create-index-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx))).child(Button::new("create-index").primary().label("Review…").on_click(
+                        move |_, window, cx| {
+                            let index = name.read(cx).value().trim().to_string();
+                            let cols: Vec<String> = columns
+                                .read(cx)
+                                .value()
+                                .split(',')
+                                .map(|c| c.trim().to_string())
+                                .filter(|c| !c.is_empty())
+                                .collect();
+                            match tm_schema::create_index(dialect, &table, &index, &cols, unique.get()) {
+                                Ok(statement) => {
+                                    window.close_dialog(cx);
+                                    weak.update(cx, |this, cx| {
+                                        this.confirm_and_run("Create index?", vec![statement], false, window, cx)
+                                    })
+                                    .ok();
+                                }
+                                Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
+                            }
+                        },
+                    )),
+                )
+        });
+    }
+
+    fn drop_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.grid.read(cx);
+        let Some(row) = state.selected_row().or_else(|| state.selected_cell().map(|(r, _)| r)) else {
+            window.push_toast(Toast::info("Select an index first"), cx);
+            return;
+        };
+        let Some(index) = self.structure.indexes.get(row).cloned() else {
+            return;
+        };
+        let statement = if index.primary {
+            Err(tm_schema::SchemaError("the primary key is part of the table; change it with ALTER TABLE".into()))
+        } else {
+            tm_schema::drop_index(self.db.dialect(), &self.table, &index.name)
+        };
+        match statement {
+            Ok(statement) => self.confirm_and_run("Drop index?", vec![statement], true, window, cx),
+            Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
+        }
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let editable = self.editable();
+        match self.section {
+            Section::Columns if editable => {
+                let changed = self.columns.read(cx).has_changes(cx);
+                Some(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            Button::new("add-column")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .label("Column")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.columns.update(cx, |editor, cx| editor.add_column(window, cx))
+                                })),
+                        )
+                        .child(
+                            Button::new("drop-column")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Minus)
+                                .tooltip("Drop the selected column")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.columns.update(cx, |editor, cx| editor.delete_selected(cx))
+                                })),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Double-click a cell to edit it"),
+                        )
+                        .when(changed, |d| {
+                            d.child(
+                                Button::new("discard-columns")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Discard")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.columns.update(cx, |editor, cx| editor.discard(cx))
+                                    })),
+                            )
+                            .child(
+                                Button::new("review-columns")
+                                    .primary()
+                                    .xsmall()
+                                    .label("Review & Apply…")
+                                    .loading(self.applying)
+                                    .on_click(cx.listener(|this, _, window, cx| this.review_columns(window, cx))),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            }
+            Section::Indexes if editable => Some(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("add-index")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .label("Index")
+                            .on_click(cx.listener(|this, _, window, cx| this.new_index(window, cx))),
+                    )
+                    .child(
+                        Button::new("drop-index")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Minus)
+                            .tooltip("Drop the selected index")
+                            .disabled(self.structure.indexes.is_empty())
+                            .on_click(cx.listener(|this, _, window, cx| this.drop_index(window, cx))),
+                    )
+                    .into_any_element(),
+            ),
+            Section::Info => Some(
+                Button::new("reload-stats")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::RefreshCw)
+                    .label("Refresh")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.stats = None;
+                        this.load_stats(cx);
+                        this.show(cx);
+                    }))
+                    .into_any_element(),
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// `1536` → `1.5 KB`.
+pub fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut size = bytes as f64;
+    let mut unit = 0;
+    while size >= 1024. && unit < UNITS.len() - 1 {
+        size /= 1024.;
+        unit += 1;
+    }
+    if unit == 0 { format!("{bytes} B") } else { format!("{size:.1} {}", UNITS[unit]) }
+}
+
+impl Render for StructureView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((ddl, triggers)) = self.pending_text.take() {
+            self.ddl.update(cx, |editor, cx| editor.set_value(ddl, window, cx));
+            self.triggers.update(cx, |editor, cx| editor.set_value(triggers, window, cx));
+        }
+        let s = &self.structure;
+        let label = |section: Section| match section {
+            Section::Columns => format!("Columns ({})", s.columns.len()),
+            Section::Indexes => format!("Indexes ({})", s.indexes.len()),
+            Section::ForeignKeys => format!("Foreign Keys ({})", s.foreign_keys.len()),
+            Section::Triggers => format!("Triggers ({})", s.triggers.len()),
+            Section::Info => "Info".to_string(),
+            Section::Ddl => "DDL".to_string(),
+        };
+        let selected = SECTIONS.iter().position(|x| *x == self.section).unwrap_or(0);
+        let toolbar = self.render_toolbar(cx);
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .p_1()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        TabBar::new("structure-sections")
+                            .segmented()
+                            .small()
+                            .children(SECTIONS.map(|section| Tab::new().label(label(section))))
+                            .selected_index(selected)
+                            .on_click(cx.listener(|this, ix: &usize, _, cx| this.select(SECTIONS[*ix], cx))),
+                    )
+                    .children(toolbar),
+            )
+            .child(div().flex_1().overflow_hidden().child(match self.section {
+                Section::Columns => self.columns.clone().into_any_element(),
+                Section::Ddl => Editor::new(&self.ddl).bordered(false).h_full().into_any_element(),
+                Section::Triggers => Editor::new(&self.triggers).bordered(false).h_full().into_any_element(),
+                _ => super::grid::data_table(&self.grid, cx).into_any_element(),
+            }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::human_bytes;
+
+    #[test]
+    fn sizes_read_like_finder() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(1536), "1.5 KB");
+        assert_eq!(human_bytes(5 * 1024 * 1024 * 1024), "5.0 GB");
+    }
+}
