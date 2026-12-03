@@ -1,0 +1,139 @@
+# TableMinus roadmap
+
+## Goal
+
+Build a native GPUI database client that matches TablePlus feature for feature:
+fast, keyboard-driven, safe to point at production, and pleasant to look at.
+
+Done means someone who uses TablePlus every day could switch to TableMinus for a
+week and not miss anything in the sections below.
+
+## Workspace
+
+Each concern is its own crate, so it can be tested and reused without the UI.
+
+| Crate | Owns |
+| --- | --- |
+| `tableminus` (`crates/app`) | The GPUI application: windows, views, actions, keymap |
+| `tm-core` | Shared types: `Value`, `QueryResult`, `TableInfo`, `ColumnInfo`, `Dialect`, `ConnectionConfig`, and the `Database` trait |
+| `tm-sql` | SQL text: statement splitting, statement under the cursor, formatting, keywords |
+| `tm-edit` | Pending grid changes (updates, inserts, deletes) and the statements that commit them (SQL, ClickHouse mutations, Mongo and Redis commands) |
+| `tm-schema` | Structure changes: ALTER / CREATE / DROP / TRUNCATE and indexes, per engine |
+| `tm-export` | Export of result sets: CSV, TSV, JSON, SQL `INSERT`, Markdown |
+| `tm-import` | CSV import: parsing, column matching, typed batched INSERTs |
+| `tm-dump` | Backup to SQL (through any driver, or pg_dump / mysqldump / sqlite3) and restore |
+| `tm-store` | Saved connections, query history, favourites, passwords in the system keychain |
+| `tm-ssh` | SSH tunnels that local drivers connect through |
+| `tm-http` | Blocking HTTPS + JSON client for the HTTP-based drivers, and a mock server for their tests |
+| `tm-driver-sqlite` | SQLite driver (rusqlite, bundled) |
+| `tm-driver-postgres` | PostgreSQL and CockroachDB driver (TLS via `sslmode`) |
+| `tm-driver-mysql` | MySQL / MariaDB driver |
+| `tm-driver-duckdb` | DuckDB driver (bundled, results via Arrow) |
+| `tm-driver-clickhouse` | ClickHouse driver (HTTP interface) |
+| `tm-driver-cassandra` | Cassandra / ScyllaDB driver (CQL, scylla crate) |
+| `tm-driver-redis` | Redis and Valkey driver: a `keys` table and Redis commands |
+| `tm-driver-mongo` | MongoDB driver: collections as tables, mongosh-style calls |
+| `tm-driver-d1` | Cloudflare D1 driver (Cloudflare API) |
+| `tm-driver-bigquery` | Google BigQuery driver (REST API; service account or gcloud) |
+| `tm-driver-snowflake` | Snowflake driver (SQL API v2; access token) |
+| `tm-driver-sqlserver` | SQL Server / Azure SQL driver (TDS via tiberius) |
+| `tm-driver-oracle` | Oracle driver (ODPI-C via the `oracle` crate; needs Instant Client) |
+| `tm-connect` | Opening a connection: SSH tunnel, then the right driver (one cargo feature per driver) |
+
+More engines are new `tm-driver-*` crates behind the same trait.
+
+"Checked on screen" below means someone has looked at it in the running app.
+Since the structure, import, backup, console and preferences work landed, the
+app has been built and bundled but its new screens haven't been clicked
+through yet; those items are `[~]` until they are.
+
+## Milestones
+
+Status: `[x]` done · `[~]` partial · `[ ]` not started
+
+### M1: Foundations
+- [x] GPUI window, theme, components (gpui-kit)
+- [x] SQLite and PostgreSQL drivers
+- [x] Connections screen: create, edit, test, delete, open a SQLite file
+- [x] Sidebar of tables and views with search
+- [x] Table tab: paged grid, WHERE filter, Data / Structure toggle
+- [x] SQL tab: highlighted editor, run, results grid
+- [x] Cargo workspace, one crate per concern
+
+### M2: Everyday querying
+- [x] MySQL / MariaDB driver
+- [x] ⌘↩ runs the statement under the cursor (or the selection), ⌘⇧↩ runs everything
+- [x] Several result sets from one run, one result tab each
+- [x] Query history (searchable, per connection)
+- [x] Saved queries (favourites)
+- [x] Format SQL (⌘I)
+- [~] Autocomplete: keywords, tables, columns, `alias.` columns (engine tested; not yet checked on screen)
+- [x] Cancel a running query (⌘.)
+- [~] EXPLAIN view (⌘⇧E; plan as rows, per engine; not yet checked on screen)
+
+### M3: Editing data
+- [x] Double-click a cell to edit; Tab / ⇧Tab / Enter / Esc
+- [x] Set NULL, set DEFAULT, set empty string
+- [x] Insert row (⌘I), duplicate row (⌘D), delete rows (⌘⌫)
+- [x] Changes are pending until committed: highlighted cells, inserted and deleted rows
+- [x] Review the generated SQL before committing (⌘⇧P)
+- [x] ⌘S commits in a transaction, discard throws pending changes away
+- [x] Details panel on the right (⌘⇧D): the selected row of a table or query
+  result (editable where the grid is), or the selected column, index or
+  foreign key of a table's structure
+- [x] Copy rows as TSV, CSV, JSON or SQL `INSERT`
+- [~] Filter builder (⌘F): column, operator, value; several filters combined (SQL tested; UI not yet checked on screen)
+- [x] Server-side sort (ORDER BY) instead of sorting one page
+- [~] Follow a foreign key to the referenced row (arrow in FK cells; not yet checked on screen)
+
+### M4: Connections like TablePlus
+- [x] SSH tunnel (key, agent or password via system `ssh`; tested live against an OpenSSH server)
+- [x] SSL / TLS options: Postgres `sslmode`, MySQL (require / verify, tested live), Mongo, Cassandra, SQL Server, Redis, ClickHouse
+- [x] Passwords in the macOS keychain, not in the JSON file
+- [x] Connection colour and tag (local, development, testing, staging, production)
+- [x] Safe mode: confirm writes on production connections (grid commits and SQL)
+- [x] Connection groups
+- [x] Connect from a URL (`postgres://…`, `sqlserver://…?TrustServerCertificate=true`, …)
+- [~] Import / export connections as JSON, without passwords (store tested; not yet checked on screen)
+- [~] Each connection in its own window (⌘N; not yet checked on screen)
+- [~] Switch database / schema / keyspace / dataset (⌘K): every driver lists them; not yet checked on screen
+- [~] Open anything (⌘P): tables, views, functions, procedures, sequences
+
+### M5: Structure
+- [x] Columns, indexes, foreign keys, triggers and DDL from every driver (tested live)
+- [~] Edit structure: add, rename, change, drop columns; add and drop indexes; DDL review before it runs (DDL tested live on Postgres, MySQL, SQL Server, ClickHouse; UI not yet checked on screen)
+- [~] Create, drop and truncate tables (sidebar menu, New Table dialog)
+- [~] Functions, procedures and sequences in the sidebar, opening their definition
+- [~] Table info: rows (exact or estimate), size, comment, engine details
+
+### M6: Import, export, backup
+- [~] Export the loaded rows, or every row of the table, read page by page (⌘E)
+- [~] Import CSV into a table: delimiter sniffing, header matching, typed values
+- [~] Back up to SQL and restore from SQL (round trip tested live on Postgres and MySQL; pg_dump / mysqldump / sqlite3 used when installed)
+
+### M7: Polish
+- [~] Dark mode following the system, or set in Preferences
+- [~] Preferences window (⌘,): appearance, font size, rows per page, safe mode, history
+- [~] Console of every statement and metadata request (⌘⇧L)
+- [x] Menu bar with every action and its shortcut
+- [x] App icon and bundle (`scripts/bundle.sh`): ad-hoc signed, or Developer ID + notarization when configured
+
+### M8: More engines
+Every engine has its own form fields (`Driver::fields`), URL scheme, quoting
+and filter syntax. Self-hosted engines are tested live against Docker; the
+cloud ones against a mock of their HTTP API (not yet against the real
+services).
+
+- [x] CockroachDB (Postgres driver; catalog differences handled)
+- [x] DuckDB (file or in-memory)
+- [x] ClickHouse (grid edits as `ALTER TABLE … UPDATE / DELETE` mutations, applied one by one)
+- [x] Cassandra / ScyllaDB (edits commit as a logged BATCH)
+- [x] Redis and Valkey (keys table with type, TTL, size, preview; commands per line; edit values, TTLs and names)
+- [x] MongoDB (sampled columns, query-document filter, `db.coll.find(…)` calls; `authSource`, TLS; edit documents)
+- [~] Cloudflare D1 (mock-tested; edits sent as one request)
+- [~] BigQuery (mock-tested, incl. service-account sign-in; edits as one transaction; scripts with DECLARE run as one job; dry-run EXPLAIN)
+- [~] Snowflake (mock-tested; edits as BEGIN … COMMIT)
+- [~] Connection form, engine picker and per-engine filter bar (builds; not yet checked on screen)
+- [x] Editing documents and keys in the grid (Mongo `updateOne`, Redis `SET`/`HSET`; tested live)
+- [x] SQL Server / Azure SQL (tested live against SQL Server 2022)
+- [~] Oracle (builds; not yet run against a server)

@@ -1,0 +1,129 @@
+# TableMinus
+
+A TablePlus-style database client, built to try out [GPUI](https://gpui.rs)
+(via [gpui-kit](https://gpui-kit.com), GPUI plus a styled component library).
+
+The goal and progress are tracked in [ROADMAP.md](ROADMAP.md).
+
+## Run
+
+```sh
+cargo run                               # connections screen
+cargo run -- samples/demo.sqlite        # open a SQLite file directly
+cargo test --workspace                  # every crate's tests
+scripts/bundle.sh                       # dist/TableMinus.app, icon, ad-hoc signature
+```
+
+`scripts/bundle.sh --debug` reuses the debug build. Set `CODESIGN_IDENTITY`
+to a Developer ID to sign with the hardened runtime, and `NOTARY_PROFILE` (a
+`xcrun notarytool store-credentials` profile) to notarize as well.
+
+Needs Rust 1.100+ (pinned in `rust-toolchain.toml`). The first build compiles
+DuckDB's C++ (a few minutes); `cargo build --no-default-features --features …`
+on `tm-connect` leaves drivers out.
+
+Driver tests also run against live servers when these are set (a
+CockroachDB URL works for `TM_TEST_POSTGRES`; `TM_TEST_REDIS` takes a
+comma-separated list, so Redis and Valkey run together):
+
+```sh
+export TM_TEST_POSTGRES=postgres://postgres:pw@127.0.0.1:5432/postgres
+export TM_TEST_MYSQL=mysql://root:pw@127.0.0.1:3306/test
+export TM_TEST_REDIS=redis://127.0.0.1:6379/0,valkey://127.0.0.1:6380/0
+export TM_TEST_CLICKHOUSE=clickhouse://default:pw@127.0.0.1:8123/default
+export TM_TEST_MONGO='mongodb://root:pw@127.0.0.1:27017/tm_test?authSource=admin'
+export TM_TEST_CASSANDRA=cassandra://127.0.0.1:9042/tm_test
+export TM_TEST_SQLSERVER='sqlserver://sa:pw@127.0.0.1:1433/master?TrustServerCertificate=true'
+export TM_TEST_ORACLE=oracle://system:pw@127.0.0.1:1521/FREEPDB1   # needs Instant Client
+export TM_TEST_SSH=user:password@127.0.0.1:2222                     # SSH password tunnels,
+export TM_TEST_SSH_TARGET=127.0.0.1:22                              # to an address the server reaches
+```
+
+The same variables drive live tests of structure editing (`tm-schema`) and of
+dump-and-restore (`tm-dump`, Postgres and MySQL).
+
+The D1, BigQuery and Snowflake drivers are tested against a local mock of
+their APIs.
+
+Debug builds take a script in `TM_DEV`, to reach a screen for a screenshot
+without a mouse. A run with it does not bring the app forward.
+
+Steps are separated by `;` and run a moment apart:
+
+- anywhere: `wait` (does nothing), `toast:MESSAGE` (or `toast:error …`,
+  `toast:success …`), and `shot:NAME`, which writes the window as `NAME.png`
+  into `TM_SHOTS` (default: the current directory);
+- on the connections screen: `picker` opens the engine picker, `form` the
+  first connection's form; `TM_DEV=settings` opens Preferences instead;
+- once a file or connection is open: `open:TABLE`, `structure`, `query:SQL`,
+  `sort:COLUMN`, `select:ROW`, `panel` (the details panel), `console`,
+  `backup` and `newtable`.
+
+Shots need the `shots` feature. They render the window off screen, and a run
+that sets `TM_SHOTS` never shows its windows, so it can run while you work:
+
+```sh
+TM_DEV='wait;open:orders;panel;select:2;shot:orders' TM_SHOTS=/tmp \
+  cargo run --features shots -- samples/demo.sqlite
+```
+
+A step that holds a `;` (several statements) writes it `\;`. The first step
+is sometimes skipped, so start with `wait`.
+
+## What works
+
+- **Engines**: SQLite, PostgreSQL, MySQL/MariaDB, CockroachDB, DuckDB,
+  ClickHouse, Cassandra/ScyllaDB, Redis, Valkey, MongoDB, Cloudflare D1,
+  BigQuery, Snowflake, SQL Server, Oracle. Redis query tabs run commands (one
+  per line); MongoDB ones run `db.users.find({ age: { $gt: 30 } })`-style calls
+- **Connections**: tags with colours (production asks before writing), groups,
+  SSH tunnels (key, agent or password), TLS options, connect from a URL,
+  import / export (without passwords), passwords in the macOS keychain, one
+  connection per window (⌘N)
+- **Sidebar**: a tree of schemas (each folds; the default one starts open),
+  then tables, views, functions, procedures and sequences, each folding too;
+  history, favourites; right-click a table to open its structure,
+  export, back up, import CSV, truncate or drop it
+- **Table tabs**: paged grid, WHERE filter, server-side sort; inline editing
+  with pending changes, SQL review and ⌘S commit, on every engine including
+  Redis keys and MongoDB documents
+- **Details panel** (⌘⇧D, on the right): every field of the selected row,
+  editable where the grid is; in a table's structure, the selected column,
+  index or foreign key; in a SQL tab, the selected result row
+- **Structure**: edit columns (add, rename, change, drop) and indexes with the
+  DDL shown before it runs; triggers, table info (rows, size), DDL; new table
+- **SQL tabs**: highlighted editor, run statement under cursor (⌘↩) or all
+  (⌘⇧↩), one result tab per statement, EXPLAIN (⌘⇧E), format (⌘I), cancel
+  (⌘.), save to favourites (⌘⇧S)
+- **Import / export / backup**: CSV import with column matching; export of
+  the page or the whole table as CSV, TSV, JSON, SQL `INSERT` or Markdown;
+  back up to SQL (through the driver, or pg_dump / mysqldump / sqlite3) and
+  restore from an SQL file
+- **Console** of everything sent to the server (⌘⇧L); **Preferences** (⌘,):
+  appearance, font size, rows per page, safe mode, history
+- ⌘P open anything, ⌘K switch database, ⌘T new query, ⌘W close tab, ⌘R
+  reload, ⌘0 sidebar
+
+## Layout
+
+A Cargo workspace, one crate per concern (see the table in ROADMAP.md):
+
+```
+crates/
+  app/              the GPUI app (binary `tableminus`)
+  core/             Value, QueryResult, Dialect, ConnectionConfig, Database trait, console log
+  sql/              split, statement under cursor, format, read-only check
+  edit/             pending changes -> UPDATE / INSERT / DELETE (or Mongo / Redis commands)
+  schema/           structure changes -> ALTER / CREATE / DROP per engine
+  export/           CSV, TSV, JSON, SQL, Markdown
+  import/           CSV -> batched INSERTs
+  dump/             backup to SQL and restore
+  store/            connections, history, favourites, keychain
+  ssh/              SSH tunnels through the system ssh
+  http/             HTTPS + JSON client (and mock server) for HTTP drivers
+  driver-sqlite/    driver-postgres/    driver-mysql/    driver-duckdb/
+  driver-clickhouse/  driver-cassandra/  driver-redis/   driver-mongo/
+  driver-d1/        driver-bigquery/    driver-snowflake/
+  driver-sqlserver/ driver-oracle/
+  connect/          tunnel + pick the driver
+```
