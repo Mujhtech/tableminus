@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::{
-    component::{ActiveTheme as _, WindowExt as _, v_flex},
+    component::{ActiveTheme as _, WindowExt as _, button::ButtonVariant, v_flex},
     prelude::FluentBuilder as _,
     *,
 };
@@ -61,6 +61,9 @@ pub fn confirm(
     let on_ok = Rc::new(on_ok);
     window.open_alert_dialog(cx, move |alert, _, cx| {
         let on_ok = on_ok.clone();
+        // Dropping and truncating say so in red, as macOS's destructive
+        // buttons do.
+        let alert = if danger { alert.ok_variant(ButtonVariant::Danger) } else { alert };
         alert
             .confirm()
             .title(title.clone())

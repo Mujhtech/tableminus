@@ -361,7 +361,9 @@ impl StructureView {
         let note = (!statements.is_empty() && !self.db.edits_are_atomic())
             .then(|| "These run one at a time; if one fails, the ones before it stay applied.".into());
         let to_run = statements.clone();
-        sql_dialog::confirm(window, cx, title, note, &statements, self.db.dialect(), "Apply", danger, move |window, cx| {
+        // The one dangerous change here is dropping an index: its button says so.
+        let ok = if danger { "Drop" } else { "Apply" };
+        sql_dialog::confirm(window, cx, title, note, &statements, self.db.dialect(), ok, danger, move |window, cx| {
             let statements = to_run.clone();
             weak.update(cx, |this, cx| this.run(statements, window, cx)).ok();
         });

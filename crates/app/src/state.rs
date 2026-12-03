@@ -110,6 +110,13 @@ fn palette(theme: &mut Theme) {
     theme.button_primary_hover = blue.opacity(0.9);
     theme.button_primary_active = blue.opacity(0.8);
     theme.button_primary_foreground = hex(0xffffff);
+    // Destructive confirmations (drop, truncate): solid system red, as the
+    // primary button is solid blue.
+    let red = if dark { hex(0xff453a) } else { hex(0xff3b30) };
+    theme.button_danger = red;
+    theme.button_danger_hover = red.opacity(0.9);
+    theme.button_danger_active = red.opacity(0.8);
+    theme.button_danger_foreground = hex(0xffffff);
     theme.secondary = shade(0x2f2f31, 0xf0f0f2);
     theme.secondary_hover = shade(0x38383a, 0xe8e8ea);
     theme.secondary_active = shade(0x404042, 0xe0e0e2);
