@@ -18,7 +18,7 @@
 //!   `console`, `find` (⌘P), `fold:schema:NAME`, `follow:ROW,COLUMN` (a
 //!   foreign key's arrow), `drop:TABLE`, `truncate:TABLE`, `import:CSV_PATH`
 //!   (the open table's import dialog), `export:EXTENSION,all|page,PATH`
-//!   (its export dialog's Save), `backup`,
+//!   (its export dialog's Save), `backup`, `backup-to:PATH`, `restore:PATH`,
 //!   `newtable` (see [`super::workspace`]).
 //!
 //! A step that holds a `;` writes it `\;`.

@@ -30,6 +30,29 @@ struct Choices {
     native: bool,
 }
 
+/// What the backup dialog starts with: structure and data, through the
+/// engine's own tool when there is one and the whole database is reached
+/// directly.
+fn default_choices(config: &ConnectionConfig, tables: &[TableInfo]) -> (Choices, Option<PathBuf>) {
+    let native = tm_dump::native_tool(config.driver).filter(|_| tables.len() > 1 && config.ssh.is_none());
+    let choices = Choices { structure: true, data: true, drop_first: false, native: native.is_some() };
+    (choices, native)
+}
+
+/// Back `tables` up to `path` as the dialog would by default, without it
+/// or the file prompt (debug scripts).
+pub fn backup_to(
+    config: ConnectionConfig,
+    db: Arc<dyn Database>,
+    tables: Vec<TableInfo>,
+    path: PathBuf,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (choices, native) = default_choices(&config, &tables);
+    save_to(config, db, tables, choices, native, path, window, cx);
+}
+
 /// The backup dialog for `tables` (every table when the whole database).
 pub fn open_backup(
     config: ConnectionConfig,
@@ -43,14 +66,8 @@ pub fn open_backup(
         return;
     }
     let whole_database = tables.len() > 1;
-    // The engine's own tool, for a whole database reached directly.
-    let native = tm_dump::native_tool(config.driver).filter(|_| whole_database && config.ssh.is_none());
-    let choices = Rc::new(Cell::new(Choices {
-        structure: true,
-        data: true,
-        drop_first: false,
-        native: native.is_some(),
-    }));
+    let (choices, native) = default_choices(&config, &tables);
+    let choices = Rc::new(Cell::new(choices));
     let title = if whole_database {
         format!("Back up {}", if config.current_database().is_empty() { &config.name } else { config.current_database() })
     } else {
@@ -125,10 +142,31 @@ fn save(
             let Ok(Ok(Some(path))) = path.await else {
                 return;
             };
-            cx.update(|window, cx| {
-                window.push_toast(Toast::info(format!("Backing up to {}…", path.display())), cx)
-            })
-            .ok();
+            cx.update(|window, cx| save_to(config, db, tables, choices, native, path, window, cx)).ok();
+        })
+        .detach();
+}
+
+/// The file's name: its folder is where it was just chosen.
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_to(
+    config: ConnectionConfig,
+    db: Arc<dyn Database>,
+    tables: Vec<TableInfo>,
+    choices: Choices,
+    native: Option<PathBuf>,
+    path: PathBuf,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window
+        .spawn(cx, async move |cx| {
+            cx.update(|window, cx| window.push_toast(Toast::info(format!("Backing up to {}…", file_name(&path))), cx))
+                .ok();
             let task = cx.background_spawn({
                 let path = path.clone();
                 async move {
@@ -141,7 +179,7 @@ fn save(
             let result = task.await;
             cx.update(|window, cx| {
                 let note = match result {
-                    Ok(message) => Toast::success(format!("{message}: {}", path.display())),
+                    Ok(message) => Toast::success(format!("{message} to {}", file_name(&path))),
                     Err(err) => Toast::error(format!("Backup failed: {}", super::error_text(&err))),
                 };
                 window.push_toast(note, cx);
@@ -193,6 +231,22 @@ pub fn open_restore(
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
+            cx.update(|window, cx| restore_file(db, guarded, on_done, path, window, cx)).ok();
+        })
+        .detach();
+}
+
+/// Read the SQL file at `path` and offer to run it.
+pub fn restore_file(
+    db: Arc<dyn Database>,
+    guarded: bool,
+    on_done: Rc<dyn Fn(&mut Window, &mut App)>,
+    path: PathBuf,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window
+        .spawn(cx, async move |cx| {
             let text = cx
                 .background_spawn({
                     let path = path.clone();

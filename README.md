@@ -67,8 +67,8 @@ Steps are separated by `;` and run a moment apart:
   `follow:ROW,COLUMN` (a foreign key's arrow), `drop:TABLE`,
   `truncate:TABLE`, `import:CSV_PATH` (the open table's import dialog),
   `export:csv,all,PATH` (Save in its export dialog; `page` for the rows
-  shown; any format's extension),
-  `backup` and `newtable`.
+  shown; any format's extension), `backup` (the dialog), `backup-to:PATH`
+  and `restore:PATH` (without the dialogs), and `newtable`.
 
 Shots need the `shots` feature. They render the window off screen, and a run
 that sets `TM_SHOTS` never shows its windows, so it can run while you work:

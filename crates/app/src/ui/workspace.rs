@@ -428,17 +428,20 @@ impl Workspace {
     }
 
     fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_from(None, window, cx);
+    }
+
+    /// Restore from `path`, or from a file the user picks.
+    fn restore_from(&mut self, path: Option<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.entity().downgrade();
         let guarded = self.config.tag.is_guarded() || AppState::settings(cx).always_confirm;
-        backup::open_restore(
-            self.db.clone(),
-            guarded,
-            Rc::new(move |_, cx| {
-                weak.update(cx, |this, cx| this.load_tables(cx)).ok();
-            }),
-            window,
-            cx,
-        );
+        let on_done: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+            weak.update(cx, |this, cx| this.load_tables(cx)).ok();
+        });
+        match path {
+            Some(path) => backup::restore_file(self.db.clone(), guarded, on_done, path, window, cx),
+            None => backup::open_restore(self.db.clone(), guarded, on_done, window, cx),
+        }
     }
 
     /// The right-click menu of a table in the sidebar.
@@ -1588,6 +1591,12 @@ impl Workspace {
                 }
             }
             "backup" => self.backup(None, window, cx),
+            // `backup-to:PATH` and `restore:PATH`: the whole database, with
+            // the backup dialog's defaults, and without the file prompts.
+            "backup-to" => {
+                backup::backup_to(self.config.clone(), self.db.clone(), self.tables.clone(), arg.into(), window, cx)
+            }
+            "restore" => self.restore_from(Some(arg.into()), window, cx),
             "newtable" => self.new_table(window, cx),
             "sort" => {
                 if let (Some(TabItem::Table(tab)), Ok(col)) = (self.tabs.get(self.active), arg.parse()) {
