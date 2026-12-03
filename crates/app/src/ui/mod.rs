@@ -118,6 +118,14 @@ impl AppView {
             window.dispatch_action(Box::new(actions::OpenSettings), cx);
             return;
         }
+        // Any action by name, sent from the focused view: `action:table::AddFilter`.
+        if let Some(name) = step.strip_prefix("action:") {
+            match cx.build_action(name, None) {
+                Ok(action) => window.dispatch_action(action, cx),
+                Err(err) => eprintln!("action {name}: {err:#}"),
+            }
+            return;
+        }
         if let Some(message) = step.strip_prefix("toast:") {
             let note = match message.split_once(' ') {
                 Some(("error", rest)) => Toast::error(rest.to_string()),
