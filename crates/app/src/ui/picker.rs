@@ -41,9 +41,9 @@ pub struct Picker {
     _subscription: Subscription,
 }
 
-/// Show a picker over `items`; `on_pick` gets the chosen index.
+/// Show a picker over `items`; `on_pick` gets the chosen index. As Zed's
+/// finder: no title, the query on top, near the top of the window.
 pub fn open(
-    title: &'static str,
     placeholder: &'static str,
     items: Vec<PickItem>,
     on_pick: OnPick,
@@ -57,7 +57,12 @@ pub fn open(
             let input = picker.read(cx).input.clone();
             input.update(cx, |input, cx| input.focus(window, cx));
         }
-        dialog.title(title).w(px(520.)).child(picker.clone())
+        dialog
+            .w(px(540.))
+            .p_0()
+            .margin_top(px(72.))
+            .close_button(false)
+            .child(picker.clone())
     });
 }
 
@@ -134,7 +139,6 @@ impl Render for Picker {
         let selected = self.selected.min(count.saturating_sub(1));
         v_flex()
             .key_context("Picker")
-            .gap_2()
             .on_action(cx.listener(move |this, _: &SelectNext, _, cx| {
                 this.selected = (selected + 1).min(count.saturating_sub(1));
                 cx.notify();
@@ -143,11 +147,21 @@ impl Render for Picker {
                 this.selected = selected.saturating_sub(1);
                 cx.notify();
             }))
-            .child(Input::new(&self.input))
+            .child(
+                h_flex()
+                    .h(px(44.))
+                    .px_3()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(Icon::new(IconName::Search).small().text_color(cx.theme().muted_foreground))
+                    .child(div().flex_1().child(Input::new(&self.input).appearance(false).p_0())),
+            )
             .child(
                 v_flex()
                     .id("picker-list")
                     .max_h(px(360.))
+                    .p_1()
                     .overflow_y_scroll()
                     .when(matches.is_empty(), |d| {
                         d.child(div().p_2().text_sm().text_color(cx.theme().muted_foreground).child("No matches"))
@@ -157,13 +171,14 @@ impl Render for Picker {
                         h_flex()
                             .id(("pick", position))
                             .px_2()
-                            .h(px(28.))
+                            .h(px(30.))
                             .gap_2()
-                            .rounded(px(4.))
+                            .rounded(px(5.))
+                            .text_sm()
                             .cursor_pointer()
                             .when(position == selected, |d| d.bg(cx.theme().accent))
                             .hover(|d| d.bg(cx.theme().list_hover))
-                            .child(Icon::new(item.icon).small())
+                            .child(Icon::new(item.icon).small().text_color(cx.theme().muted_foreground))
                             .child(div().whitespace_nowrap().child(item.label.clone()))
                             .when_some(item.detail.clone(), |d, detail| {
                                 d.child(

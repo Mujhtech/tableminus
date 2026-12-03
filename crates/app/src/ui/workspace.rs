@@ -271,8 +271,7 @@ impl Workspace {
                         .collect();
                     let weak = cx.entity().downgrade();
                     picker::open(
-                        "Open database",
-                        "Database name",
+                        "Switch to database…",
                         items,
                         Rc::new(move |ix, window, cx| {
                             let name = databases[ix].clone();
@@ -659,8 +658,7 @@ impl Workspace {
         }));
         let weak = cx.entity().downgrade();
         picker::open(
-            "Open",
-            "Table, view, function…",
+            "Open a table, view or function…",
             items,
             Rc::new(move |ix, window, cx| {
                 weak.update(cx, |this, cx| match tables.get(ix) {
