@@ -149,6 +149,9 @@ impl Form {
     }
 }
 
+/// Engines per row in the "Select a connection type" grid.
+const PICKER_COLUMNS: usize = 5;
+
 pub struct ConnectionsView {
     connections: Vec<ConnectionConfig>,
     search: Entity<InputState>,
@@ -156,6 +159,8 @@ pub struct ConnectionsView {
     form: Option<Form>,
     /// The "Select a connection type" sheet, with the engine picked in it.
     picker: Option<Driver>,
+    /// The picker's grid, for the arrow keys and Enter.
+    picker_focus: FocusHandle,
     /// The highlighted connection in the list.
     selected: Option<u64>,
     status: Option<(bool, SharedString)>,
@@ -187,6 +192,7 @@ impl ConnectionsView {
             url,
             form: None,
             picker: None,
+            picker_focus: cx.focus_handle(),
             selected: None,
             status: None,
             connecting: None,
@@ -214,7 +220,7 @@ impl ConnectionsView {
 
     pub(super) fn run_dev_step(&mut self, step: &str, window: &mut Window, cx: &mut Context<Self>) {
         match step {
-            "picker" => self.open_picker(cx),
+            "picker" => self.open_picker(window, cx),
             _ if step.starts_with("fold:") => self.toggle_group(&step["fold:".len()..], cx),
             // `connect:NAME`: a saved connection, as a double-click.
             _ if step.starts_with("connect:") => {
@@ -720,7 +726,7 @@ impl ConnectionsView {
                     .gap_0p5()
                     .child(
                         link("create-connection", IconName::Plus, "Create a new connection…", cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_picker(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx))),
                     )
                     .child(
                         link("open-file", IconName::FolderOpen, "Open a database file…", cx)
@@ -737,11 +743,38 @@ impl ConnectionsView {
             )
     }
 
-    fn open_picker(&mut self, cx: &mut Context<Self>) {
+    fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.form = None;
         self.status = None;
         self.picker = Some(self.picker.unwrap_or(Driver::Postgres));
+        self.picker_focus.focus(window, cx);
         cx.notify();
+    }
+
+    /// Arrow keys move through the picker's grid and Enter creates a
+    /// connection of the engine picked; in the URL field they edit the URL.
+    fn picker_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picked) = self.picker.filter(|_| self.picker_focus.is_focused(window)) else {
+            return;
+        };
+        let ix = Driver::ALL.iter().position(|d| *d == picked).unwrap_or(0);
+        let next = match event.keystroke.key.as_str() {
+            "left" => ix.checked_sub(1),
+            "right" => Some(ix + 1),
+            "up" => ix.checked_sub(PICKER_COLUMNS),
+            "down" => Some(ix + PICKER_COLUMNS),
+            "enter" => {
+                cx.stop_propagation();
+                self.new_connection(picked, window, cx);
+                return;
+            }
+            _ => return,
+        };
+        cx.stop_propagation();
+        if let Some(driver) = next.and_then(|ix| Driver::ALL.get(ix)) {
+            self.picker = Some(*driver);
+            cx.notify();
+        }
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -836,7 +869,7 @@ impl ConnectionsView {
                             .small()
                             .icon(IconName::Plus)
                             .tooltip("Create a new connection")
-                            .on_click(cx.listener(|this, _, _, cx| this.open_picker(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx))),
                     ),
             )
             .child(
@@ -859,7 +892,7 @@ impl ConnectionsView {
                                     Button::new("empty-create")
                                         .small()
                                         .label("Create a new connection…")
-                                        .on_click(cx.listener(|this, _, _, cx| this.open_picker(cx))),
+                                        .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx))),
                                 ),
                         )
                     }),
@@ -1019,6 +1052,7 @@ impl ConnectionsView {
                 )
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     this.picker = Some(driver);
+                    this.picker_focus.focus(window, cx);
                     if event.click_count() >= 2 {
                         this.new_connection(driver, window, cx);
                     }
@@ -1030,11 +1064,15 @@ impl ConnectionsView {
             .gap_4()
             .child(div().text_base().font_semibold().child("Select a connection type"))
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .justify_center()
+                v_flex()
+                    .id("picker-grid")
+                    .track_focus(&self.picker_focus)
+                    .items_center()
                     .gap_1()
-                    .children(Driver::ALL.into_iter().map(|driver| tile(driver, cx))),
+                    .on_key_down(cx.listener(Self::picker_key))
+                    .children(Driver::ALL.chunks(PICKER_COLUMNS).map(|row| {
+                        h_flex().gap_1().children(row.iter().map(|driver| tile(*driver, cx)))
+                    })),
             )
             .when_some(self.status.clone().filter(|(ok, _)| !ok), |d, (_, message)| {
                 d.child(div().text_xs().text_color(cx.theme().danger).child(message))
