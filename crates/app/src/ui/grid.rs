@@ -4,14 +4,16 @@
 //! editable grid keeps a [`ChangeSet`] of pending edits and draws them like
 //! TablePlus: changed cells tinted, new rows green, deleted rows red.
 
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, FocusableExt as _, Icon, Sizable as _, h_flex,
+        ActiveTheme as _, FocusableExt as _, Icon, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        h_flex,
         input::{Input, InputEvent, InputState},
-        menu::PopupMenu,
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         table::{Column, DataTable, TableDelegate, TableState},
     },
     prelude::FluentBuilder as _,
@@ -19,11 +21,72 @@ use gpui_kit::{
 };
 use tm_core::{QueryResult, Value};
 use tm_edit::{Cell, ChangeSet};
+use tm_schema::TypeKind;
 
 use super::actions::{
     CancelCellEdit, NextCell, PrevCell, CopyRowsJson, CopyRowsSql, CopyRowsTsv, DeleteRows, DuplicateRow, SetDefault, SetEmpty,
     SetNull,
 };
+
+/// One entry in a cell's menu of values.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Choice {
+    /// This value, shown as the label.
+    Value(SharedString, Value),
+    /// TRUE or FALSE, held as the column holds them: 1 and 0 where its
+    /// values are numbers.
+    Bool(bool),
+    Null,
+    Default,
+    /// The date, the time or both as they are now, on this computer's clock.
+    Now(TypeKind),
+    /// Type the value in the cell.
+    Manual,
+    Separator,
+}
+
+impl Choice {
+    fn label(&self) -> SharedString {
+        match self {
+            Choice::Value(label, _) => label.clone(),
+            Choice::Bool(true) => "TRUE".into(),
+            Choice::Bool(false) => "FALSE".into(),
+            Choice::Null => "NULL".into(),
+            Choice::Default => "DEFAULT".into(),
+            Choice::Now(_) => "NOW()".into(),
+            Choice::Manual => "Manual input…".into(),
+            Choice::Separator => "".into(),
+        }
+    }
+
+    /// Whether the cell holds this choice now.
+    fn holds(&self, current: &Option<Value>) -> bool {
+        match (self, current) {
+            (Choice::Value(_, value), Some(current)) => value == current,
+            (Choice::Bool(b), Some(Value::Bool(v))) => b == v,
+            (Choice::Bool(b), Some(Value::Int(n))) => (*n != 0) == *b,
+            (Choice::Null, Some(Value::Null)) => true,
+            (Choice::Default, None) => true,
+            _ => false,
+        }
+    }
+}
+
+/// The menu of values for a cell, given the grid, row and column; none
+/// when it has no menu. Cells with one show chevrons at their right edge,
+/// as TablePlus's do.
+pub type ChoicesFn = Rc<dyn Fn(&ResultGrid, usize, usize) -> Vec<Choice>>;
+
+/// The date, the time or both, as they are now on this computer's clock,
+/// written as databases read them.
+pub fn now_text(kind: TypeKind) -> String {
+    let format = match kind {
+        TypeKind::Date => "%Y-%m-%d",
+        TypeKind::Time => "%H:%M:%S",
+        TypeKind::DateTime | TypeKind::Bool => "%Y-%m-%d %H:%M:%S",
+    };
+    jiff::ZonedDateTime::now().strftime(format).to_string()
+}
 
 /// Called when a column header asks for a sort the server should do.
 /// `None` clears the sort.
@@ -60,6 +123,9 @@ pub struct ResultGrid {
     follow: Option<FollowHandler>,
     /// Said in place of rows when there are none.
     pub empty: &'static str,
+    choices: Option<ChoicesFn>,
+    /// Column types by column name, when known; menus of values follow them.
+    pub column_types: HashMap<String, String>,
 }
 
 /// Called with `(row, col)` when the arrow on a foreign-key cell is clicked.
@@ -81,7 +147,97 @@ impl ResultGrid {
             foreign: Default::default(),
             follow: None,
             empty: "No rows",
+            choices: None,
+            column_types: HashMap::new(),
         }
+    }
+
+    pub fn with_choices(mut self, choices: ChoicesFn) -> Self {
+        self.choices = Some(choices);
+        self
+    }
+
+    /// The type of the column at `col`, when known.
+    pub fn type_of(&self, col: usize) -> Option<&str> {
+        let name = self.columns.get(col)?;
+        self.column_types.get(name).map(String::as_str)
+    }
+
+    /// The value a cell had when loaded; `None` for a new row.
+    pub fn original(&self, row: usize, col: usize) -> Option<&Value> {
+        self.rows.get(row).and_then(|r| r.get(col))
+    }
+
+    /// Set a cell from its menu of values.
+    pub fn choose(&mut self, row: usize, col: usize, choice: &Choice) {
+        let cell = match choice {
+            Choice::Value(_, value) => Cell::Value(value.clone()),
+            Choice::Bool(b) => match self.original(row, col) {
+                Some(Value::Int(_)) => Cell::Value(Value::Int(*b as i64)),
+                _ => Cell::Value(Value::Bool(*b)),
+            },
+            Choice::Null => Cell::Value(Value::Null),
+            Choice::Default => Cell::Default,
+            Choice::Now(kind) => Cell::Value(Value::Text(now_text(*kind))),
+            Choice::Manual | Choice::Separator => return,
+        };
+        self.set_cell(row, col, cell);
+    }
+
+    /// The chevrons that open a cell's menu of values, when it has one.
+    fn choice_menu(&self, row: usize, col: usize, cx: &mut Context<TableState<Self>>) -> Option<AnyElement> {
+        let choices = self.choices.as_ref()?;
+        if self.changes.as_ref()?.is_deleted(row) {
+            return None;
+        }
+        let choices = choices(self, row, col);
+        if choices.is_empty() {
+            return None;
+        }
+        let current = self.current(row, col);
+        let grid = cx.entity().downgrade();
+        let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            choices.iter().fold(menu, |menu, choice| {
+                if *choice == Choice::Separator {
+                    return menu.separator();
+                }
+                let (grid, choice_) = (grid.clone(), choice.clone());
+                menu.item(
+                    PopupMenuItem::new(choice.label())
+                        .checked(choice.holds(&current))
+                        .on_click(move |_, window, cx| {
+                            let Some(grid) = grid.upgrade() else {
+                                return;
+                            };
+                            if choice_ == Choice::Manual {
+                                // Once the menu has handed focus back.
+                                window.defer(cx, move |window, cx| {
+                                    grid.update(cx, |state, cx| {
+                                        state.set_selected_cell(row, col, cx);
+                                        state.delegate_mut().begin_edit(row, col, window, cx);
+                                    })
+                                });
+                                return;
+                            }
+                            grid.update(cx, |state, cx| {
+                                state.set_selected_cell(row, col, cx);
+                                state.delegate_mut().choose(row, col, &choice_);
+                                cx.notify();
+                            });
+                        }),
+                )
+            })
+        };
+        Some(
+            Button::new(("choices", row * 10_000 + col))
+                .ghost()
+                .xsmall()
+                .compact()
+                .tab_stop(false)
+                .icon(Icon::new(IconName::ChevronsUpDown).text_color(cx.theme().muted_foreground))
+                .dropdown_menu(menu)
+                .into_any_element(),
+        )
     }
 
     pub fn with_follow(mut self, handler: FollowHandler) -> Self {
@@ -125,6 +281,14 @@ impl ResultGrid {
         self.loading = false;
         self.editing = None;
         self.changes = editable.then(|| ChangeSet::new(self.rows.len(), self.columns.len()));
+        // Room for the chevrons of columns with a menu of values.
+        if let Some(choices) = self.choices.clone().filter(|_| editable) {
+            for col in 0..self.columns.len() {
+                if !choices(self, 0, col).is_empty() {
+                    self.widths[col] += px(22.);
+                }
+            }
+        }
     }
 
     pub fn has_changes(&self) -> bool {
@@ -501,6 +665,9 @@ impl TableDelegate for ResultGrid {
                     )
                 },
             )
+            .when_some(self.choice_menu(row_ix, col_ix, cx), |d, menu| {
+                d.pr_0p5().gap_1().child(div().flex_shrink_0().child(menu))
+            })
             .into_any_element()
     }
 

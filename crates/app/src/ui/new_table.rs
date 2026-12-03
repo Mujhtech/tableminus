@@ -89,7 +89,7 @@ impl NewTable {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Table name"));
         let dialect = db.dialect();
         let columns = cx.new(|cx| {
-            let mut editor = ColumnEditor::new(window, cx);
+            let mut editor = ColumnEditor::new(dialect, window, cx);
             editor.set_columns(&[], true, cx);
             editor
         });

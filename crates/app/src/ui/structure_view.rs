@@ -108,7 +108,8 @@ impl StructureView {
         });
         let ddl = cx.new(|cx| EditorState::new(window, cx).language("sql").line_number(true));
         let triggers = cx.new(|cx| EditorState::new(window, cx).language("sql").line_number(true));
-        let columns = cx.new(|cx| ColumnEditor::new(window, cx));
+        let dialect = db.dialect();
+        let columns = cx.new(|cx| ColumnEditor::new(dialect, window, cx));
         let subscriptions = vec![cx.observe(&columns, |_, _, cx| cx.notify())];
         Self {
             db,

@@ -2,24 +2,65 @@
 //! key. The Structure view edits a table's columns with it; the New Table
 //! dialog starts it empty.
 
+use std::rc::Rc;
+
 use gpui_kit::{
     component::table::{TableEvent, TableState},
     *,
 };
-use tm_core::{ColumnInfo, QueryResult, Value};
+use tm_core::{ColumnInfo, Dialect, QueryResult, Value};
 use tm_edit::Cell;
 use tm_schema::{ColumnDef, ColumnEdit};
 
-use super::grid::ResultGrid;
+use super::grid::{Choice, ChoicesFn, ResultGrid};
 
 const HEADERS: [&str; 5] = ["column", "type", "nullable", "default", "primary key"];
 const NAME: usize = 0;
+const TYPE: usize = 1;
+const NULLABLE: usize = 2;
+const DEFAULT: usize = 3;
+const PRIMARY_KEY: usize = 4;
 
 pub struct ColumnEditor {
     pub grid: Entity<TableState<ResultGrid>>,
     /// The columns as loaded, in grid order.
     original: Vec<ColumnDef>,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// What the type, nullable, default and key cells offer in their menus, as
+/// TablePlus's structure editor does: the engine's common types, YES or
+/// NO, and defaults that suit the column's type. Any of them can still be
+/// typed.
+fn menus(dialect: Dialect) -> ChoicesFn {
+    Rc::new(move |grid: &ResultGrid, row, col| {
+        let value = |text: &'static str| Choice::Value(text.into(), Value::from(text));
+        match col {
+            TYPE => {
+                let types = tm_schema::column_types(dialect);
+                if types.is_empty() {
+                    return vec![];
+                }
+                let mut choices: Vec<_> = types.iter().map(|t| value(t)).collect();
+                choices.extend([Choice::Separator, Choice::Manual]);
+                choices
+            }
+            NULLABLE | PRIMARY_KEY => vec![value("YES"), value("NO")],
+            DEFAULT => {
+                let data_type = grid.current(row, TYPE).map(|v| v.to_string()).unwrap_or_default();
+                // NULL is no default; EMPTY is the empty string.
+                let mut choices = vec![Choice::Value("EMPTY".into(), Value::from("''")), Choice::Null];
+                let suggestions = tm_schema::default_suggestions(dialect, &data_type);
+                if !suggestions.is_empty() {
+                    choices.push(Choice::Separator);
+                    choices.extend(suggestions.into_iter().map(value));
+                }
+                choices.extend([Choice::Separator, Choice::Manual]);
+                choices
+            }
+            _ => vec![],
+        }
+    })
 }
 
 fn yes(value: bool) -> Value {
@@ -36,9 +77,9 @@ fn is_yes(value: Option<Value>) -> bool {
 }
 
 impl ColumnEditor {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(dialect: Dialect, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let grid = cx.new(|cx| {
-            TableState::new(ResultGrid::new(), window, cx)
+            TableState::new(ResultGrid::new().with_choices(menus(dialect)), window, cx)
                 .col_movable(false)
                 .cell_selectable(true)
         });
@@ -50,9 +91,10 @@ impl ColumnEditor {
             cx.notify();
         });
         Self {
+            // A value picked from a menu is a change the owner shows.
+            _subscriptions: vec![subscription, cx.observe(&grid, |_, _, cx| cx.notify())],
             grid,
             original: vec![],
-            _subscription: subscription,
         }
     }
 
