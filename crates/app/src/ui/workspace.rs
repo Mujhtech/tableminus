@@ -13,6 +13,7 @@ use gpui_kit::{
         input::{Input, InputEvent, InputState},
         menu::{ContextMenuExt as _, PopupMenuItem},
         resizable_panel,
+        spinner::Spinner,
         tab::{Tab, TabBar},
         v_flex, v_resizable,
     },
@@ -176,12 +177,22 @@ impl Workspace {
 
     /// Every request goes through the console (tabs, dialogs, the sidebar),
     /// on background threads: look at it a few times a second.
+    /// Keep `busy` in step with the console. Every request shows for at
+    /// least [`MIN_BUSY`], so even a fast one is seen to happen.
     fn watch_busy(&self, cx: &mut Context<Self>) -> Task<()> {
+        let mut seen = self.console.started();
+        let mut until = std::time::Instant::now();
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+                cx.background_executor().timer(std::time::Duration::from_millis(60)).await;
                 let alive = this.update(cx, |this, cx| {
-                    let busy = this.console.is_busy();
+                    let now = std::time::Instant::now();
+                    let started = this.console.started();
+                    if started != seen || this.console.is_busy() {
+                        seen = started;
+                        until = now + MIN_BUSY;
+                    }
+                    let busy = now < until;
                     if busy != this.busy {
                         this.busy = busy;
                         cx.notify();
@@ -791,6 +802,20 @@ impl Workspace {
                         )
                     })
                     .when_some(tag_color, |d, color| d.child(super::connections::tag_chip(tag.label(), color)))
+                    // A spinner at the pill's end while the database works,
+                    // laid over it so the address doesn't shift.
+                    .when(self.busy, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .right(px(8.))
+                                .top_0()
+                                .bottom_0()
+                                .flex()
+                                .items_center()
+                                .child(Spinner::new().small().color(cx.theme().muted_foreground)),
+                        )
+                    })
                     .tooltip({
                         let subtitle = self.config.subtitle();
                         move |window, cx| gpui_kit::component::tooltip::Tooltip::new(subtitle.clone()).build(window, cx)
@@ -1614,6 +1639,9 @@ fn folds(config: &ConnectionConfig, cx: &App) -> std::collections::HashSet<Strin
     let state = AppState::store(cx).ui_state();
     state.sidebar_folds.get(&place).map(|keys| keys.iter().cloned().collect()).unwrap_or_default()
 }
+
+/// The least time the busy indicator shows for one request.
+const MIN_BUSY: std::time::Duration = std::time::Duration::from_millis(450);
 
 /// How far each level of the sidebar's tree sits in.
 const INDENT: f32 = 14.;
