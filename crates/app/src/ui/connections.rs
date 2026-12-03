@@ -216,6 +216,15 @@ impl ConnectionsView {
         match step {
             "picker" => self.open_picker(cx),
             _ if step.starts_with("fold:") => self.toggle_group(&step["fold:".len()..], cx),
+            // Without the file prompts: `export-connections:PATH` writes every
+            // connection, `import-connections:PATH` adds a file's.
+            _ if step.starts_with("export-connections:") => {
+                let connections = self.connections.clone();
+                self.export_to(&connections, std::path::Path::new(&step["export-connections:".len()..]), cx);
+            }
+            _ if step.starts_with("import-connections:") => {
+                self.import_from(std::path::Path::new(&step["import-connections:".len()..]), cx)
+            }
             "form" => {
                 if let Some(config) = self.connections.first().cloned() {
                     self.open_form(config, true, window, cx);
@@ -463,17 +472,18 @@ impl ConnectionsView {
             let Ok(Ok(Some(path))) = path.await else {
                 return;
             };
-            this.update(cx, |this, cx| {
-                let n = connections.len();
-                this.status = Some(match AppState::store(cx).export_connections(&connections, &path) {
-                    Ok(()) => (true, format!("Exported {n} connection{} (without passwords)", if n == 1 { "" } else { "s" }).into()),
-                    Err(err) => (false, format!("Export failed: {}", super::error_text(&err)).into()),
-                });
-                cx.notify();
-            })
-            .ok();
+            this.update(cx, |this, cx| this.export_to(&connections, &path, cx)).ok();
         })
         .detach();
+    }
+
+    fn export_to(&mut self, connections: &[ConnectionConfig], path: &std::path::Path, cx: &mut Context<Self>) {
+        let n = connections.len();
+        self.status = Some(match AppState::store(cx).export_connections(connections, path) {
+            Ok(()) => (true, format!("Exported {n} connection{} (without passwords)", if n == 1 { "" } else { "s" }).into()),
+            Err(err) => (false, format!("Export failed: {}", super::error_text(&err)).into()),
+        });
+        cx.notify();
     }
 
     fn import_connections(&mut self, cx: &mut Context<Self>) {
@@ -490,21 +500,22 @@ impl ConnectionsView {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            this.update(cx, |this, cx| {
-                match tm_store::Store::read_exported(&path) {
-                    Ok(imported) => {
-                        let n = imported.len();
-                        this.connections.extend(imported);
-                        this.persist(cx);
-                        this.status = Some((true, format!("Imported {n} connection{}; add their passwords", if n == 1 { "" } else { "s" }).into()));
-                    }
-                    Err(err) => this.status = Some((false, format!("{}", super::error_text(&err)).into())),
-                }
-                cx.notify();
-            })
-            .ok();
+            this.update(cx, |this, cx| this.import_from(&path, cx)).ok();
         })
         .detach();
+    }
+
+    fn import_from(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        match tm_store::Store::read_exported(path) {
+            Ok(imported) => {
+                let n = imported.len();
+                self.connections.extend(imported);
+                self.persist(cx);
+                self.status = Some((true, format!("Imported {n} connection{}; add their passwords", if n == 1 { "" } else { "s" }).into()));
+            }
+            Err(err) => self.status = Some((false, format!("{}", super::error_text(&err)).into())),
+        }
+        cx.notify();
     }
 
     fn delete(&mut self, id: u64, cx: &mut Context<Self>) {
