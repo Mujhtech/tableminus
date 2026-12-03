@@ -285,6 +285,11 @@ impl TableTab {
                         this.data.update(cx, |state, cx| {
                             let grid = state.delegate_mut();
                             grid.set_result(&page, editable);
+                            grid.empty = if this.applied_filter.is_some() {
+                                "No rows match the filter"
+                            } else {
+                                "No rows"
+                            };
                             // Mark the columns that hold a foreign key.
                             grid.foreign = grid
                                 .columns

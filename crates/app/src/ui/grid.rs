@@ -58,6 +58,8 @@ pub struct ResultGrid {
     /// Columns that hold a foreign key; their cells get a "follow" arrow.
     pub foreign: std::collections::HashSet<usize>,
     follow: Option<FollowHandler>,
+    /// Said in place of rows when there are none.
+    pub empty: &'static str,
 }
 
 /// Called with `(row, col)` when the arrow on a foreign-key cell is clicked.
@@ -78,6 +80,7 @@ impl ResultGrid {
             generation: 0,
             foreign: Default::default(),
             follow: None,
+            empty: "No rows",
         }
     }
 
@@ -336,6 +339,16 @@ impl ResultGrid {
 impl TableDelegate for ResultGrid {
     fn columns_count(&self, _: &App) -> usize {
         self.columns.len()
+    }
+
+    /// A quiet line of text, as Zed's empty lists have.
+    fn render_empty(&mut self, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
+        h_flex()
+            .size_full()
+            .justify_center()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .when(!self.loading, |d| d.child(self.empty))
     }
 
     fn rows_count(&self, _: &App) -> usize {
