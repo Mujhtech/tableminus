@@ -111,6 +111,8 @@ pub struct Workspace {
     tables_error: Option<SharedString>,
     /// Functions, procedures and sequences.
     objects: Vec<ObjectInfo>,
+    /// Every schema, empty ones too (engines with schemas).
+    schemas: Vec<String>,
     /// Tables with their columns, for SQL autocomplete.
     schema: SharedSchema,
     search: Entity<InputState>,
@@ -155,6 +157,7 @@ impl Workspace {
             toggled,
             tables_error: None,
             objects: vec![],
+            schemas: vec![],
             schema: Default::default(),
             search,
             sidebar_mode: SidebarMode::Items,
@@ -208,13 +211,20 @@ impl Workspace {
     fn load_tables(&mut self, cx: &mut Context<Self>) {
         self.load_objects(cx);
         let db = self.db.clone();
-        let task = cx.background_spawn(async move { db.tables() });
+        let task = cx.background_spawn(async move {
+            let tables = db.tables()?;
+            // Without them the sidebar still shows every schema that holds
+            // something.
+            let schemas = db.schemas().unwrap_or_default();
+            anyhow::Ok((tables, schemas))
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok(tables) => {
+                    Ok((tables, schemas)) => {
                         this.tables = tables;
+                        this.schemas = schemas;
                         this.tables_error = None;
                         this.load_schema(cx);
                     }
@@ -971,34 +981,43 @@ impl Workspace {
             self.tables.iter().enumerate().filter(|(_, t)| matches(t.display_name())).collect();
         let objects: Vec<(usize, &ObjectInfo)> =
             self.objects.iter().enumerate().filter(|(_, o)| matches(o.display_name())).collect();
-        // Schemas in the order the database listed them.
-        let mut schemas: Vec<Option<String>> = Vec::new();
-        for schema in tables.iter().map(|(_, t)| &t.schema).chain(objects.iter().map(|(_, o)| &o.schema)) {
-            if !schemas.contains(schema) {
-                schemas.push(schema.clone());
-            }
-        }
-        let nested = schemas.len() > 1;
-        // The schema open at first: `public`, else the first.
-        let main = schemas
-            .iter()
-            .find(|s| s.as_deref() == Some("public"))
-            .or(schemas.first())
-            .cloned();
-
-        let mut items = Vec::new();
         // Tables in the default schema may come without its name.
         let unnamed = match self.db.dialect() {
             Dialect::Postgres => "public",
             Dialect::SqlServer => "dbo",
             _ => "main",
         };
-        for schema in &schemas {
-            let name = schema.clone().unwrap_or_else(|| unnamed.to_string());
+        let name_of = |schema: &Option<String>| schema.clone().unwrap_or_else(|| unnamed.to_string());
+        // Every schema the database has, empty ones too, as TablePlus lists
+        // them (a search shows only those with a match); then any only seen
+        // on what they hold.
+        let mut schemas: Vec<String> = if searching { Vec::new() } else { self.schemas.clone() };
+        for schema in tables.iter().map(|(_, t)| &t.schema).chain(objects.iter().map(|(_, o)| &o.schema)) {
+            let name = name_of(schema);
+            if !schemas.contains(&name) {
+                schemas.push(name);
+            }
+        }
+        let nested = schemas.len() > 1;
+        let holds = |name: &String| {
+            tables.iter().any(|(_, t)| &name_of(&t.schema) == name)
+                || objects.iter().any(|(_, o)| &name_of(&o.schema) == name)
+        };
+        // The schema open at first: `public` unless it's empty, else the
+        // first that holds something.
+        let main = schemas
+            .iter()
+            .find(|s| s.as_str() == "public" && holds(s))
+            .or_else(|| schemas.iter().find(|s| holds(s)))
+            .or(schemas.first())
+            .cloned();
+
+        let mut items = Vec::new();
+        for name in &schemas {
             if nested {
                 let key = format!("schema:{name}");
-                let open = searching || self.is_open(&key, schema == main.as_ref().unwrap_or(&None));
-                let count = tables.iter().filter(|(_, t)| &t.schema == schema).count();
+                let open = searching || self.is_open(&key, main.as_ref() == Some(name));
+                let count = tables.iter().filter(|(_, t)| &name_of(&t.schema) == name).count();
                 items.push(
                     self.fold_row(key, 0, open, cx)
                         .text_sm()
@@ -1016,11 +1035,25 @@ impl Workspace {
                 if !open {
                     continue;
                 }
+                if !holds(name) {
+                    items.push(
+                        div()
+                            .h(px(26.))
+                            .flex()
+                            .items_center()
+                            .pl(px(6. + INDENT + 18.))
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Empty schema")
+                            .into_any_element(),
+                    );
+                    continue;
+                }
             }
             let level = nested as usize;
             for kind in [TableKind::Table, TableKind::View] {
                 let rows: Vec<&(usize, &TableInfo)> =
-                    tables.iter().filter(|(_, t)| &t.schema == schema && t.kind == kind).collect();
+                    tables.iter().filter(|(_, t)| &name_of(&t.schema) == name && t.kind == kind).collect();
                 if rows.is_empty() {
                     continue;
                 }
@@ -1040,7 +1073,7 @@ impl Workspace {
             }
             for kind in [ObjectKind::Function, ObjectKind::Procedure, ObjectKind::Sequence] {
                 let rows: Vec<&(usize, &ObjectInfo)> =
-                    objects.iter().filter(|(_, o)| &o.schema == schema && o.kind == kind).collect();
+                    objects.iter().filter(|(_, o)| &name_of(&o.schema) == name && o.kind == kind).collect();
                 if rows.is_empty() {
                     continue;
                 }
