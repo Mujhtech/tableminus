@@ -373,6 +373,13 @@ impl ResultGrid {
         self.changes.is_some()
     }
 
+    /// Whether clicking a header sorts. Pending edits are kept by row
+    /// position, so an editable grid sorts only on the server, which
+    /// reloads it.
+    fn sortable(&self) -> bool {
+        self.server_sort.is_some() || self.changes.is_none()
+    }
+
     /// What a cell shows now, pending changes included. `None` is `DEFAULT`.
     pub fn current(&self, row: usize, col: usize) -> Option<Value> {
         let pending = self.changes.as_ref().and_then(|c| c.cell(row, col));
@@ -632,11 +639,13 @@ impl TableDelegate for ResultGrid {
             .justify_between()
             .child(div().overflow_hidden().text_ellipsis().child(self.columns[col_ix].clone()))
             .children(arrow.map(|icon| Icon::new(icon).xsmall().text_color(cx.theme().muted_foreground)))
-            .on_click(cx.listener(move |state, _, window, cx| {
-                // Sorting is not selecting the column.
-                cx.stop_propagation();
-                Self::toggle_sort(state, col_ix, window, cx);
-            }))
+            .when(self.sortable(), |th| {
+                th.on_click(cx.listener(move |state, _, window, cx| {
+                    // Sorting is not selecting the column.
+                    cx.stop_propagation();
+                    Self::toggle_sort(state, col_ix, window, cx);
+                }))
+            })
     }
 
     fn render_tr(
