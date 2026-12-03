@@ -13,7 +13,7 @@
 //!   window need not be visible.
 //! - connections screen: `picker`, `form`, `fold:GROUP` (see
 //!   [`super::connections`]).
-//! - an open connection: `open:TABLE`, `structure`, `query:SQL`,
+//! - an open connection: `open:TABLE`, `structure[:SECTION]`, `query:SQL`,
 //!   `sort:COLUMN_INDEX`, `select:ROW`, `edit:ROW,COLUMN,TEXT`, `panel`,
 //!   `console`, `find` (⌘P), `fold:schema:NAME`, `follow:ROW,COLUMN` (a
 //!   foreign key's arrow), `backup`, `newtable` (see [`super::workspace`]).

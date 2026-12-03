@@ -104,7 +104,7 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [~] Edit structure: add, rename, change, drop columns; add and drop indexes; DDL review before it runs (DDL tested live on Postgres, MySQL, SQL Server, ClickHouse; UI not yet checked on screen)
 - [~] Create, drop and truncate tables (sidebar menu, New Table dialog)
 - [~] Functions, procedures and sequences in the sidebar, opening their definition
-- [~] Table info: rows (exact or estimate), size, comment, engine details
+- [x] Table info: rows (exact or estimate), size, comment, engine details
 
 ### M6: Import, export, backup
 - [~] Export the loaded rows, or every row of the table, read page by page (⌘E)
