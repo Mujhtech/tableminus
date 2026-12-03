@@ -56,7 +56,16 @@ pub fn open(db: Arc<dyn Database>, schema: Option<String>, on_created: Created, 
             let name = view.read(cx).name.clone();
             name.update(cx, |input, cx| input.focus(window, cx));
         }
-        dialog.title("New table").w(px(720.)).child(view.clone())
+        // Enter in the name reviews the table; in a column cell it only
+        // ends the edit. Either way the dialog stays open.
+        let on_enter = view.clone();
+        dialog.title("New table").w(px(720.)).child(view.clone()).on_ok(move |_, window, cx| {
+            let in_name = on_enter.read(cx).name.read(cx).focus_handle(cx).is_focused(window);
+            if in_name {
+                on_enter.update(cx, |this, cx| this.create(window, cx));
+            }
+            false
+        })
     });
 }
 

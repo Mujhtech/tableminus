@@ -373,43 +373,54 @@ impl QueryTab {
             if focus.replace(false) {
                 name.update(cx, |input, cx| input.focus(window, cx));
             }
-            let name = name.clone();
-            let weak = weak.clone();
-            let sql = sql.clone();
+            // Enter in the name saves, as the Save button does.
+            let save: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new({
+                let (name, weak, sql) = (name.clone(), weak.clone(), sql.clone());
+                move |window, cx| {
+                    let title = name.read(cx).value().trim().to_string();
+                    let favorite = Favorite {
+                        id: tm_store::new_id(),
+                        name: if title.is_empty() { "Untitled".into() } else { title },
+                        sql: sql.clone(),
+                        connection_id: Some(connection_id),
+                    };
+                    let saved = AppState::store(cx).save_favorite(favorite);
+                    window.close_dialog(cx);
+                    match saved {
+                        Ok(()) => {
+                            weak.update(cx, |_, cx| cx.emit(QueryTabEvent::Saved)).ok();
+                            window.push_toast(Toast::success("Saved to favourites"), cx);
+                        }
+                        Err(err) => window.push_toast(Toast::error(format!("Could not save: {err}")), cx),
+                    }
+                }
+            });
             dialog
                 .title("Save favourite")
                 .w(px(420.))
                 .child(Input::new(&name))
+                .on_ok({
+                    let save = save.clone();
+                    move |_, window, cx| {
+                        save(window, cx);
+                        false
+                    }
+                })
                 .footer(
-                    h_flex().gap_2().justify_end().child(Button::new("save-favorite-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx))).child(
-                        Button::new("save-favorite")
-                            .primary()
-                            .label("Save")
-                            .on_click(move |_, window, cx| {
-                                let title = name.read(cx).value().trim().to_string();
-                                let favorite = Favorite {
-                                    id: tm_store::new_id(),
-                                    name: if title.is_empty() { "Untitled".into() } else { title },
-                                    sql: sql.clone(),
-                                    connection_id: Some(connection_id),
-                                };
-                                let saved = AppState::store(cx).save_favorite(favorite);
-                                window.close_dialog(cx);
-                                match saved {
-                                    Ok(()) => {
-                                        weak.update(cx, |_, cx| cx.emit(QueryTabEvent::Saved)).ok();
-                                        window.push_toast(
-                                            Toast::success("Saved to favourites"),
-                                            cx,
-                                        );
-                                    }
-                                    Err(err) => window.push_toast(
-                                        Toast::error(format!("Could not save: {err}")),
-                                        cx,
-                                    ),
-                                }
-                            }),
-                    ),
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("save-favorite-cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("save-favorite")
+                                .primary()
+                                .label("Save")
+                                .on_click(move |_, window, cx| save(window, cx)),
+                        ),
                 )
         });
     }

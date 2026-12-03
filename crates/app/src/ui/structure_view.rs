@@ -394,6 +394,31 @@ impl StructureView {
             let (name, columns, unique, weak, table) =
                 (name.clone(), columns.clone(), unique.clone(), weak.clone(), table.clone());
             let checked = unique.get();
+            // Enter in either field reviews, as the Review button does.
+            let review: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new({
+                let (name, columns, unique, weak, table) =
+                    (name.clone(), columns.clone(), unique.clone(), weak.clone(), table.clone());
+                move |window, cx| {
+                    let index = name.read(cx).value().trim().to_string();
+                    let cols: Vec<String> = columns
+                        .read(cx)
+                        .value()
+                        .split(',')
+                        .map(|c| c.trim().to_string())
+                        .filter(|c| !c.is_empty())
+                        .collect();
+                    match tm_schema::create_index(dialect, &table, &index, &cols, unique.get()) {
+                        Ok(statement) => {
+                            window.close_dialog(cx);
+                            weak.update(cx, |this, cx| {
+                                this.confirm_and_run("Create index?", vec![statement], false, window, cx)
+                            })
+                            .ok();
+                        }
+                        Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
+                    }
+                }
+            });
             dialog
                 .title("New index")
                 .w(px(420.))
@@ -410,29 +435,28 @@ impl StructureView {
                             }
                         })),
                 )
+                .on_ok({
+                    let review = review.clone();
+                    move |_, window, cx| {
+                        review(window, cx);
+                        false
+                    }
+                })
                 .footer(
-                    h_flex().gap_2().justify_end().child(Button::new("create-index-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx))).child(Button::new("create-index").primary().label("Review…").on_click(
-                        move |_, window, cx| {
-                            let index = name.read(cx).value().trim().to_string();
-                            let cols: Vec<String> = columns
-                                .read(cx)
-                                .value()
-                                .split(',')
-                                .map(|c| c.trim().to_string())
-                                .filter(|c| !c.is_empty())
-                                .collect();
-                            match tm_schema::create_index(dialect, &table, &index, &cols, unique.get()) {
-                                Ok(statement) => {
-                                    window.close_dialog(cx);
-                                    weak.update(cx, |this, cx| {
-                                        this.confirm_and_run("Create index?", vec![statement], false, window, cx)
-                                    })
-                                    .ok();
-                                }
-                                Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
-                            }
-                        },
-                    )),
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("create-index-cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("create-index")
+                                .primary()
+                                .label("Review…")
+                                .on_click(move |_, window, cx| review(window, cx)),
+                        ),
                 )
         });
     }
