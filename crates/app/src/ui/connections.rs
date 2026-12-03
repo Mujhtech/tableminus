@@ -870,7 +870,7 @@ impl ConnectionsView {
         }
 
         let footer: SharedString = match (&self.status, &self.form, &self.picker) {
-            (Some((_, message)), None, None) => message.clone(),
+            (Some((_, message)), None, None) => super::toast::sentence(message.clone()),
             _ => "Double-click to connect, right-click for more".into(),
         };
         let footer_error = matches!(&self.status, Some((false, _))) && self.form.is_none();
@@ -1110,7 +1110,7 @@ impl ConnectionsView {
                     })),
             )
             .when_some(self.status.clone().filter(|(ok, _)| !ok), |d, (_, message)| {
-                d.child(div().text_xs().text_color(cx.theme().danger).child(message))
+                d.child(div().text_xs().text_color(cx.theme().danger).child(super::toast::sentence(message)))
             })
             .child(
                 h_flex()
@@ -1315,6 +1315,7 @@ impl ConnectionsView {
                 })
             })
             .when_some(self.status.clone(), |d, (ok, message)| {
+                let message = super::toast::sentence(message);
                 d.child(
                     div()
                         .p_2()

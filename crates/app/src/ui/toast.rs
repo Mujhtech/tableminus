@@ -172,9 +172,9 @@ pub fn layer(window: &Window, cx: &App) -> Option<AnyElement> {
 }
 
 /// Errors arrive in lower case ("an index needs at least one column"); a
-/// toast reads as a sentence. A first word that is a name, such as
+/// toast, or any status line, reads as a sentence. A first word that is a name, such as
 /// `pg_dump` or `sqlite3`, keeps its case.
-fn sentence(message: SharedString) -> SharedString {
+pub(super) fn sentence(message: SharedString) -> SharedString {
     let first = message.split_whitespace().next().unwrap_or("");
     let plain = !first.is_empty() && first.chars().all(|c| c.is_ascii_lowercase());
     if !plain {
