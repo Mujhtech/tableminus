@@ -28,21 +28,23 @@ pub struct ConsoleEntry {
     pub error: Option<String>,
 }
 
-/// A shared, bounded log, and a count of the requests still running.
-/// Cloning shares it.
+/// A shared, bounded log, and counts of the requests started and still
+/// running. Cloning shares it.
 #[derive(Clone, Default)]
 pub struct Console {
     entries: Arc<Mutex<VecDeque<ConsoleEntry>>>,
     running: Arc<AtomicUsize>,
+    started: Arc<AtomicUsize>,
 }
 
 /// Counts a request as running until dropped (on error and panic too).
 struct Running<'a>(&'a AtomicUsize);
 
 impl<'a> Running<'a> {
-    fn start(count: &'a AtomicUsize) -> Self {
-        count.fetch_add(1, Ordering::SeqCst);
-        Self(count)
+    fn start(console: &'a Console) -> Self {
+        console.started.fetch_add(1, Ordering::SeqCst);
+        console.running.fetch_add(1, Ordering::SeqCst);
+        Self(&console.running)
     }
 }
 
@@ -56,6 +58,12 @@ impl Console {
     /// Whether a request is running now, for a progress indicator.
     pub fn is_busy(&self) -> bool {
         self.running.load(Ordering::SeqCst) > 0
+    }
+
+    /// How many requests have started: a change since the last look means
+    /// one ran, even if it ended before anyone saw it busy.
+    pub fn started(&self) -> usize {
+        self.started.load(Ordering::SeqCst)
     }
 
     pub fn push(&self, entry: ConsoleEntry) {
@@ -98,7 +106,7 @@ impl Logged {
     fn log<T>(&self, text: impl FnOnce() -> String, run: impl FnOnce() -> Result<T>) -> Result<T> {
         let started = Instant::now();
         let result = {
-            let _running = Running::start(&self.console.running);
+            let _running = Running::start(&self.console);
             run()
         };
         self.console.push(ConsoleEntry {
@@ -271,6 +279,7 @@ mod tests {
         let console = Console::default();
         let db = Arc::new(Logged::new(Arc::new(Fake), console.clone()));
         assert!(!console.is_busy());
+        assert_eq!(console.started(), 0);
         let worker = std::thread::spawn({
             let db = db.clone();
             move || db.execute("slow").map(|_| ())
@@ -280,5 +289,6 @@ mod tests {
         worker.join().unwrap().unwrap();
         db.execute("bad").unwrap_err();
         assert!(!console.is_busy(), "a failed request stops counting too");
+        assert_eq!(console.started(), 2);
     }
 }
