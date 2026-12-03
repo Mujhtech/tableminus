@@ -97,13 +97,13 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [x] Import / export connections as JSON, without passwords; a connection already in the list is skipped
 - [x] Each connection in its own window (⌘N)
 - [~] Switch database / schema / keyspace / dataset (⌘K): every driver lists them; not yet checked on screen
-- [~] Open anything (⌘P): tables, views, functions, procedures, sequences
+- [x] Open anything (⌘P): tables, views, functions, procedures, sequences
 
 ### M5: Structure
 - [x] Columns, indexes, foreign keys, triggers and DDL from every driver (tested live)
 - [x] Edit structure: add, rename, change, drop columns; add and drop indexes; DDL review before it runs (DDL tested live on Postgres, MySQL, SQL Server, ClickHouse); ⌘I, ⌘⌫ and ⌘S as on data
 - [x] Create, drop and truncate tables (sidebar menu, New Table dialog)
-- [~] Functions, procedures and sequences in the sidebar, opening their definition
+- [x] Functions, procedures and sequences in the sidebar, opening their definition (checked on screen with DuckDB macros and sequences)
 - [x] Table info: rows (exact or estimate), size, comment, engine details
 
 ### M6: Import, export, backup
