@@ -1,0 +1,15 @@
+[package]
+name = "tm-dump"
+description = "Dump a database to an SQL file and restore one, through any SQL driver or the engine's own tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tm-core.workspace = true
+tm-sql.workspace = true
+
+[dev-dependencies]
+tm-connect.workspace = true
+tm-driver-sqlite.workspace = true
