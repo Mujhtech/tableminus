@@ -10,7 +10,8 @@
 //! - connections screen: `picker`, `form` (see [`super::connections`]).
 //! - an open connection: `open:TABLE`, `structure`, `query:SQL`,
 //!   `sort:COLUMN_INDEX`, `select:ROW`, `edit:ROW,COLUMN,TEXT`, `panel`,
-//!   `console`, `backup`, `newtable` (see [`super::workspace`]).
+//!   `console`, `find` (⌘P), `backup`, `newtable` (see
+//!   [`super::workspace`]).
 //!
 //! A step that holds a `;` writes it `\;`.
 

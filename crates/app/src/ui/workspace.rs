@@ -1484,6 +1484,7 @@ impl Workspace {
             }
             "console" => self.show_console = true,
             "panel" => self.show_inspector = true,
+            "find" => self.quick_open(window, cx),
             // `edit:ROW,COLUMN,TEXT`: a pending edit in the table shown.
             "edit" => {
                 let mut parts = arg.splitn(3, ',');
