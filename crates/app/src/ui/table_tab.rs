@@ -870,6 +870,7 @@ impl TableTab {
                         .tooltip(move |window, cx| Tooltip::new(error.clone()).build(window, cx))
                         .child(self.error.clone().unwrap_or_default()),
                 ),
+                None if self.mode == Mode::Structure => d,
                 None => d.child(
                     div()
                         .text_xs()
@@ -882,37 +883,40 @@ impl TableTab {
                         )),
                 ),
             })
-            .child(
-                Button::new("prev")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ChevronLeft)
-                    .disabled(!has_prev)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let page = this.page.saturating_sub(1);
-                        this.go_to_page(page, window, cx)
-                    })),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(match page_count {
-                        Some(count) => format!("{} / {count}", self.page + 1),
-                        None => format!("{}", self.page + 1),
-                    }),
-            )
-            .child(
-                Button::new("next")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ChevronRight)
-                    .disabled(!has_next)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let page = this.page + 1;
-                        this.go_to_page(page, window, cx)
-                    })),
-            )
+            // Rows and pages are the data's: Structure shows neither.
+            .when(self.mode == Mode::Data, |d| {
+                d.child(
+                    Button::new("prev")
+                        .ghost()
+                        .small()
+                        .icon(IconName::ChevronLeft)
+                        .disabled(!has_prev)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let page = this.page.saturating_sub(1);
+                            this.go_to_page(page, window, cx)
+                        })),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(match page_count {
+                            Some(count) => format!("{} / {count}", self.page + 1),
+                            None => format!("{}", self.page + 1),
+                        }),
+                )
+                .child(
+                    Button::new("next")
+                        .ghost()
+                        .small()
+                        .icon(IconName::ChevronRight)
+                        .disabled(!has_next)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let page = this.page + 1;
+                            this.go_to_page(page, window, cx)
+                        })),
+                )
+            })
     }
 
     fn import_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
