@@ -9099,6 +9099,7 @@ dependencies = [
  "jiff",
  "lsp-types",
  "serde_json",
+ "tm-ai",
  "tm-connect",
  "tm-core",
  "tm-dump",
@@ -9686,6 +9687,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tm-ai",
  "tm-core",
 ]
 

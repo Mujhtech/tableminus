@@ -69,7 +69,7 @@ fn open_settings(cx: &mut App) {
             return;
         }
     }
-    let bounds = Bounds::centered(None, size(px(560.), px(340.)), cx);
+    let bounds = Bounds::centered(None, size(px(ui::settings::WIDTH), px(ui::settings::START_HEIGHT)), cx);
     let options = WindowOptions {
         is_resizable: false,
         show: !shots_only(),
