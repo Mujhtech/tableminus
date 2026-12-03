@@ -925,6 +925,12 @@ impl TableTab {
             })
     }
 
+    /// Export to a file, skipping the dialogs (debug scripts).
+    pub(super) fn export_to(&mut self, format: Format, all: bool, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let source = Rc::new(self.export_source(None, cx));
+        export::save_to(source, format, all, path, window, cx);
+    }
+
     /// The import dialog for a file, skipping the file prompt (debug scripts).
     pub(super) fn import_file(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.entity().downgrade();

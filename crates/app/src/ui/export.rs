@@ -134,6 +134,15 @@ pub fn save(source: Rc<ExportSource>, format: Format, all: bool, window: &mut Wi
             let Ok(Ok(Some(path))) = path.await else {
                 return;
             };
+            cx.update(|window, cx| save_to(source, format, all, path, window, cx)).ok();
+        })
+        .detach();
+}
+
+/// Write the rows (`all`: every row of the table) to `path`, then say so.
+pub fn save_to(source: Rc<ExportSource>, format: Format, all: bool, path: PathBuf, window: &mut Window, cx: &mut App) {
+    window
+        .spawn(cx, async move |cx| {
             let whole = source.whole.clone().filter(|_| all);
             let page = (!all).then(|| (source.render(format), source.rows.len()));
             let render_source = source.clone();

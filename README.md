@@ -66,6 +66,8 @@ Steps are separated by `;` and run a moment apart:
   `console`, `find` (⌘P), `fold:schema:NAME` (folds a schema),
   `follow:ROW,COLUMN` (a foreign key's arrow), `drop:TABLE`,
   `truncate:TABLE`, `import:CSV_PATH` (the open table's import dialog),
+  `export:csv,all,PATH` (Save in its export dialog; `page` for the rows
+  shown; any format's extension),
   `backup` and `newtable`.
 
 Shots need the `shots` feature. They render the window off screen, and a run

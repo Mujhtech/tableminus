@@ -1543,6 +1543,20 @@ impl Workspace {
                     tab.update(cx, |tab, cx| tab.set_text(row, col, text.to_string(), cx));
                 }
             }
+            // `export:EXTENSION,all|page,PATH`: the export dialog's Save,
+            // without the dialogs.
+            "export" => {
+                let mut parts = arg.splitn(3, ',');
+                let (Some(extension), Some(scope), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+                    return;
+                };
+                let Some(format) = tm_export::Format::ALL.into_iter().find(|f| f.extension() == extension) else {
+                    return;
+                };
+                if let Some(TabItem::Table(tab)) = self.tabs.get(self.active) {
+                    tab.update(cx, |tab, cx| tab.export_to(format, scope == "all", path.into(), window, cx));
+                }
+            }
             // `import:PATH`: the CSV import dialog for a file, without the
             // file prompt.
             "import" => {
