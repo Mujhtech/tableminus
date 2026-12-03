@@ -10,7 +10,8 @@
 //!   `shot-other:NAME` writes the other windows as `NAME-1.png`…;
 //!   `type:TEXT` types into what has focus, `key:KEYS` presses keys
 //!   (`key:enter`, `key:cmd-enter`, `key:down down`), and `click:X,Y`
-//!   clicks at a point of the window, in points from its top left.
+//!   clicks at a point of the window, in points from its top left
+//!   (`click-other:X,Y` of the first other window, such as Preferences).
 //!   Shots need the `shots` feature; they render the frame off screen, so the
 //!   window need not be visible.
 //! - connections screen: `picker`, `form`, `fold:GROUP`, `connect:NAME`,

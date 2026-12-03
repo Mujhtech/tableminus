@@ -130,6 +130,18 @@ impl AppView {
                         cx.update_window(handle, |_, window, cx| dev::shot(&name, window, cx)).ok();
                     }
                     true
+                } else if let Some(at) = step.strip_prefix("click-other:") {
+                    // The first other window (Preferences).
+                    let here = cx.window_handle();
+                    let other = cx.update(|_, cx| cx.windows()).unwrap_or_default().into_iter().find(|h| *h != here);
+                    if let Some(handle) = other {
+                        cx.update_window(handle, |_, window, cx| {
+                            dev::draw(window, cx);
+                            dev::click(at, window, cx);
+                        })
+                        .ok();
+                    }
+                    true
                 } else if let Some(text) = step.strip_prefix("type:") {
                     // Typing goes to the input the last frame registered.
                     cx.update(|window, cx| {
