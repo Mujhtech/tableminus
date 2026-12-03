@@ -20,6 +20,7 @@ use gpui_kit::{
 };
 use super::toast::{Toast, ToastExt as _};
 use tm_core::{ColumnInfo, Database, ForeignKey, TableInfo, TableKind, Tag, Value};
+use tm_schema::TypeKind;
 use tm_edit::{Cell, Target};
 use tm_export::Format;
 
@@ -27,7 +28,7 @@ use super::{
     actions::*,
     export::{self, ExportSource, WholeTable},
     filter_bar::{FilterBar, FilterBarEvent},
-    grid::{FollowHandler, ResultGrid, SortHandler},
+    grid::{ChoicesFn, FollowHandler, MenuIn, ResultGrid, SortHandler},
     inspector::{Inspector, Subject},
     import,
     sql_dialog,
@@ -94,9 +95,19 @@ impl TableTab {
         let follow: FollowHandler = Rc::new(move |row, col, window, cx| {
             weak.update(cx, |tab, cx| tab.follow(row, col, window, cx)).ok();
         });
+        // Every field of the details panel has a menu of values; in the grid,
+        // as in TablePlus, only booleans, dates and times show chevrons.
+        let dialect = db.dialect();
+        let menus: ChoicesFn = Rc::new(move |grid: &ResultGrid, row, col, place| {
+            let kind = super::grid::value_kind(dialect, grid.type_of(col), grid.original(row, col));
+            match (place, kind) {
+                (MenuIn::Grid, None | Some(TypeKind::Text)) => vec![],
+                _ => super::grid::value_choices(dialect, kind),
+            }
+        });
         let data = cx.new(|cx| {
             TableState::new(
-                ResultGrid::new().with_server_sort(sort).with_follow(follow),
+                ResultGrid::new().with_server_sort(sort).with_follow(follow).with_choices(menus),
                 window,
                 cx,
             )
@@ -290,6 +301,8 @@ impl TableTab {
                         let editable = this.editable();
                         this.data.update(cx, |state, cx| {
                             let grid = state.delegate_mut();
+                            grid.column_types =
+                                this.columns.iter().map(|c| (c.name.clone(), c.data_type.clone())).collect();
                             grid.set_result(&page, editable);
                             grid.empty = if this.applied_filter.is_some() {
                                 "No rows match the filter"

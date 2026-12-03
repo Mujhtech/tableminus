@@ -19,7 +19,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use tm_core::{QueryResult, Value};
+use tm_core::{Dialect, QueryResult, Value};
 use tm_edit::{Cell, ChangeSet};
 use tm_schema::TypeKind;
 
@@ -72,10 +72,18 @@ impl Choice {
     }
 }
 
-/// The menu of values for a cell, given the grid, row and column; none
-/// when it has no menu. Cells with one show chevrons at their right edge,
-/// as TablePlus's do.
-pub type ChoicesFn = Rc<dyn Fn(&ResultGrid, usize, usize) -> Vec<Choice>>;
+/// Where a menu of values opens: from chevrons in a grid cell, or from a
+/// field of the details panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuIn {
+    Grid,
+    Panel,
+}
+
+/// The menu of values for a cell, given the grid, row, column and where it
+/// opens; none when it has no menu. Grid cells with one show chevrons at
+/// their right edge, as TablePlus's do.
+pub type ChoicesFn = Rc<dyn Fn(&ResultGrid, usize, usize, MenuIn) -> Vec<Choice>>;
 
 /// The date, the time or both, as they are now on this computer's clock,
 /// written as databases read them.
@@ -83,9 +91,67 @@ pub fn now_text(kind: TypeKind) -> String {
     let format = match kind {
         TypeKind::Date => "%Y-%m-%d",
         TypeKind::Time => "%H:%M:%S",
-        TypeKind::DateTime | TypeKind::Bool => "%Y-%m-%d %H:%M:%S",
+        TypeKind::DateTime | TypeKind::Bool | TypeKind::Text => "%Y-%m-%d %H:%M:%S",
     };
     jiff::ZonedDateTime::now().strftime(format).to_string()
+}
+
+/// What kind of value a cell holds, for its menu: the column type's kind
+/// when the type is known, else the kind of value it was loaded with.
+pub fn value_kind(dialect: Dialect, data_type: Option<&str>, original: Option<&Value>) -> Option<TypeKind> {
+    match data_type.filter(|t| !t.is_empty()) {
+        Some(data_type) => tm_schema::type_kind(dialect, data_type),
+        None => match original {
+            Some(Value::Bool(_)) => Some(TypeKind::Bool),
+            Some(Value::Text(_)) => Some(TypeKind::Text),
+            _ => None,
+        },
+    }
+}
+
+/// A data cell's menu, as TablePlus has it: NULL and DEFAULT for every
+/// column, EMPTY for text, NOW() for dates and times, TRUE and FALSE for
+/// booleans. Engines without column defaults leave DEFAULT out; Redis keys
+/// get no menu.
+pub fn value_choices(dialect: Dialect, kind: Option<TypeKind>) -> Vec<Choice> {
+    if dialect == Dialect::Redis {
+        return vec![];
+    }
+    let mut common = vec![Choice::Null];
+    if !matches!(dialect, Dialect::Mongo | Dialect::Cassandra) {
+        common.push(Choice::Default);
+    }
+    match kind {
+        Some(TypeKind::Bool) => [vec![Choice::Bool(true), Choice::Bool(false), Choice::Separator], common].concat(),
+        Some(kind @ (TypeKind::Date | TypeKind::Time | TypeKind::DateTime)) => {
+            [common, vec![Choice::Separator, Choice::Now(kind), Choice::Separator, Choice::Manual]].concat()
+        }
+        Some(TypeKind::Text) => [common, vec![Choice::Separator, Choice::Value("EMPTY".into(), Value::from(""))]].concat(),
+        None => common,
+    }
+}
+
+/// A dropdown of `choices`, ticking the one `current` holds; `pick` runs
+/// with the one clicked.
+pub fn choices_menu(
+    choices: Vec<Choice>,
+    current: Option<Value>,
+    pick: impl Fn(&Choice, &mut Window, &mut App) + 'static,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    let pick = Rc::new(pick);
+    move |menu, _, _| {
+        choices.iter().fold(menu, |menu, choice| {
+            if *choice == Choice::Separator {
+                return menu.separator();
+            }
+            let (pick, choice_) = (pick.clone(), choice.clone());
+            menu.item(
+                PopupMenuItem::new(choice.label())
+                    .checked(choice.holds(&current))
+                    .on_click(move |_, window, cx| pick(&choice_, window, cx)),
+            )
+        })
+    }
 }
 
 /// Called when a column header asks for a sort the server should do.
@@ -157,6 +223,14 @@ impl ResultGrid {
         self
     }
 
+    /// A cell's menu of values, opening `place`; empty when it has none.
+    pub fn choices(&self, row: usize, col: usize, place: MenuIn) -> Vec<Choice> {
+        match &self.choices {
+            Some(choices) if self.changes.as_ref().is_some_and(|c| !c.is_deleted(row)) => choices(self, row, col, place),
+            _ => vec![],
+        }
+    }
+
     /// The type of the column at `col`, when known.
     pub fn type_of(&self, col: usize) -> Option<&str> {
         let name = self.columns.get(col)?;
@@ -186,48 +260,31 @@ impl ResultGrid {
 
     /// The chevrons that open a cell's menu of values, when it has one.
     fn choice_menu(&self, row: usize, col: usize, cx: &mut Context<TableState<Self>>) -> Option<AnyElement> {
-        let choices = self.choices.as_ref()?;
-        if self.changes.as_ref()?.is_deleted(row) {
-            return None;
-        }
-        let choices = choices(self, row, col);
+        let choices = self.choices(row, col, MenuIn::Grid);
         if choices.is_empty() {
             return None;
         }
-        let current = self.current(row, col);
         let grid = cx.entity().downgrade();
-        let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
-            choices.iter().fold(menu, |menu, choice| {
-                if *choice == Choice::Separator {
-                    return menu.separator();
-                }
-                let (grid, choice_) = (grid.clone(), choice.clone());
-                menu.item(
-                    PopupMenuItem::new(choice.label())
-                        .checked(choice.holds(&current))
-                        .on_click(move |_, window, cx| {
-                            let Some(grid) = grid.upgrade() else {
-                                return;
-                            };
-                            if choice_ == Choice::Manual {
-                                // Once the menu has handed focus back.
-                                window.defer(cx, move |window, cx| {
-                                    grid.update(cx, |state, cx| {
-                                        state.set_selected_cell(row, col, cx);
-                                        state.delegate_mut().begin_edit(row, col, window, cx);
-                                    })
-                                });
-                                return;
-                            }
-                            grid.update(cx, |state, cx| {
-                                state.set_selected_cell(row, col, cx);
-                                state.delegate_mut().choose(row, col, &choice_);
-                                cx.notify();
-                            });
-                        }),
-                )
-            })
-        };
+        let menu = choices_menu(choices, self.current(row, col), move |choice, window, cx| {
+            let Some(grid) = grid.upgrade() else {
+                return;
+            };
+            if *choice == Choice::Manual {
+                // Once the menu has handed focus back.
+                window.defer(cx, move |window, cx| {
+                    grid.update(cx, |state, cx| {
+                        state.set_selected_cell(row, col, cx);
+                        state.delegate_mut().begin_edit(row, col, window, cx);
+                    })
+                });
+                return;
+            }
+            grid.update(cx, |state, cx| {
+                state.set_selected_cell(row, col, cx);
+                state.delegate_mut().choose(row, col, choice);
+                cx.notify();
+            });
+        });
         Some(
             Button::new(("choices", row * 10_000 + col))
                 .ghost()
@@ -284,7 +341,7 @@ impl ResultGrid {
         // Room for the chevrons of columns with a menu of values.
         if let Some(choices) = self.choices.clone().filter(|_| editable) {
             for col in 0..self.columns.len() {
-                if !choices(self, 0, col).is_empty() {
+                if !choices(self, 0, col, MenuIn::Grid).is_empty() {
                     self.widths[col] += px(22.);
                 }
             }

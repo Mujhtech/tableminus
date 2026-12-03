@@ -33,7 +33,7 @@ pub struct ColumnEditor {
 /// NO, and defaults that suit the column's type. Any of them can still be
 /// typed.
 fn menus(dialect: Dialect) -> ChoicesFn {
-    Rc::new(move |grid: &ResultGrid, row, col| {
+    Rc::new(move |grid: &ResultGrid, row, col, _| {
         let value = |text: &'static str| Choice::Value(text.into(), Value::from(text));
         match col {
             TYPE => {

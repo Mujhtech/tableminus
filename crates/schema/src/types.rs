@@ -60,6 +60,8 @@ pub enum TypeKind {
     Time,
     /// A date with a time of day: `timestamp`, `datetime` and the like.
     DateTime,
+    /// Characters: `text`, `varchar(255)`, `String` and the like.
+    Text,
 }
 
 /// What kind of column `data_type` makes, if it is one with menu choices.
@@ -81,6 +83,9 @@ pub fn type_kind(d: Dialect, data_type: &str) -> Option<TypeKind> {
         "time" | "timetz" => Some(TypeKind::Time),
         "datetime" | "datetime2" | "datetime64" | "datetimeoffset" | "smalldatetime" => Some(TypeKind::DateTime),
         _ if base.starts_with("timestamp") => Some(TypeKind::DateTime),
+        "text" | "tinytext" | "mediumtext" | "longtext" | "varchar" | "char" | "character" | "nvarchar" | "nchar"
+        | "varchar2" | "nvarchar2" | "bpchar" | "citext" | "string" | "fixedstring" | "clob" | "nclob" | "ascii"
+        | "ntext" => Some(TypeKind::Text),
         _ => None,
     }
 }
@@ -114,7 +119,7 @@ pub fn default_suggestions(d: Dialect, data_type: &str) -> Vec<&'static str> {
         }
         Some(TypeKind::Bool) if d == Dialect::SqlServer => return vec!["1", "0"],
         Some(TypeKind::Bool) => return vec!["true", "false"],
-        None => {}
+        Some(TypeKind::Text) | None => {}
     }
     let ty = data_type.trim().to_ascii_lowercase();
     let base = ty.split(['(', ' ']).next().unwrap_or("");
@@ -173,6 +178,9 @@ mod tests {
         assert_eq!(type_kind(Dialect::SqlServer, "bit"), Some(TypeKind::Bool));
         assert_eq!(type_kind(Dialect::Postgres, "bit(8)"), None);
         assert_eq!(type_kind(Dialect::Sqlite, "DATE"), Some(TypeKind::Date));
-        assert_eq!(type_kind(Dialect::Postgres, "text"), None);
+        assert_eq!(type_kind(Dialect::Postgres, "text"), Some(TypeKind::Text));
+        assert_eq!(type_kind(Dialect::Postgres, "character varying(40)"), Some(TypeKind::Text));
+        assert_eq!(type_kind(Dialect::ClickHouse, "LowCardinality(String)"), Some(TypeKind::Text));
+        assert_eq!(type_kind(Dialect::Postgres, "uuid"), None);
     }
 }
