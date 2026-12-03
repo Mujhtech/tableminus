@@ -2,7 +2,7 @@ mod assets;
 mod state;
 mod ui;
 
-use gpui_kit::*;
+use gpui_kit::{component::input, *};
 use ui::actions::*;
 
 actions!(tableminus, [Quit, About]);
@@ -112,6 +112,16 @@ fn menus() -> Vec<Menu> {
         Menu {
             name: "Edit".into(),
             items: vec![
+                // The text field's own actions: available wherever one has
+                // focus, and Copy in the grids too.
+                MenuItem::action("Undo", input::Undo),
+                MenuItem::action("Redo", input::Redo),
+                MenuItem::separator(),
+                MenuItem::action("Cut", input::Cut),
+                MenuItem::action("Copy", input::Copy),
+                MenuItem::action("Paste", input::Paste),
+                MenuItem::action("Select All", input::SelectAll),
+                MenuItem::separator(),
                 MenuItem::action("Insert Row", InsertRow),
                 MenuItem::action("Duplicate Row", DuplicateRow),
                 MenuItem::action("Delete Row", DeleteRows),
