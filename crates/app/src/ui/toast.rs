@@ -1,14 +1,22 @@
 //! Toasts: short messages floating over the bottom centre of a window, as
 //! Zed shows them. They slide in, stay a few seconds (errors longer) and go;
-//! a click dismisses one early.
+//! a click dismisses one early. One can offer a button, such as Undo.
 
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use gpui_kit::{
     assets::IconName,
-    component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex},
+    component::{
+        ActiveTheme as _, Icon, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        h_flex, v_flex,
+    },
+    prelude::FluentBuilder as _,
     *,
 };
+
+/// What a toast's button does.
+pub type ToastAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -23,11 +31,19 @@ enum Kind {
 pub struct Toast {
     kind: Kind,
     message: SharedString,
+    action: Option<(SharedString, ToastAction)>,
 }
 
 impl Toast {
     fn new(kind: Kind, message: impl Into<SharedString>) -> Self {
-        Self { kind, message: sentence(message.into()) }
+        Self { kind, message: sentence(message.into()), action: None }
+    }
+
+    /// A button after the message, such as Undo; clicking it also closes
+    /// the toast.
+    pub fn action(mut self, label: impl Into<SharedString>, action: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.action = Some((label.into(), Rc::new(action)));
+        self
     }
 
     pub fn info(message: impl Into<SharedString>) -> Self {
@@ -50,6 +66,8 @@ impl Toast {
     fn duration(&self) -> Duration {
         let reading = Duration::from_millis(40 * self.message.len() as u64);
         let least = match self.kind {
+            // Time to reach for its button.
+            _ if self.action.is_some() => Duration::from_secs(8),
             Kind::Info | Kind::Success => Duration::from_secs(3),
             Kind::Warning => Duration::from_secs(5),
             Kind::Error => Duration::from_secs(7),
@@ -160,6 +178,22 @@ pub fn layer(window: &Window, cx: &App) -> Option<AnyElement> {
                     .items_start()
                     .child(div().h(px(20.)).flex().items_center().flex_shrink_0().child(Icon::new(icon).small().text_color(color)))
                     .child(div().min_w_0().line_height(px(20.)).child(toast.message.clone()))
+                    .when_some(toast.action.clone(), |d, (label, action)| {
+                        d.pr_2().child(
+                            div().h(px(20.)).flex().items_center().flex_shrink_0().child(
+                                Button::new(("toast-action", id))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(label)
+                                    .text_color(theme.primary)
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        dismiss(id, handle, cx);
+                                        action(window, cx);
+                                    }),
+                            ),
+                        )
+                    })
                     .on_click(move |_, _, cx| dismiss(id, handle, cx))
                     .with_animation(
                         ("toast-in", id),

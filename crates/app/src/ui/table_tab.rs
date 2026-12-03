@@ -31,7 +31,6 @@ use super::{
     grid::{ChoicesFn, FollowHandler, MenuIn, NewRowHandler, ResultGrid, SortHandler},
     inspector::{Inspector, Subject},
     import,
-    sql_dialog,
     structure_view::{StructureEvent, StructureView},
 };
 use crate::state::AppState;
@@ -68,7 +67,6 @@ pub struct TableTab {
     shown: usize,
     elapsed: Option<Duration>,
     error: Option<SharedString>,
-    committing: bool,
     /// The footer's reload button, turning.
     reload_spin: super::Spin,
     /// The right panel's view of the selected row.
@@ -168,7 +166,6 @@ impl TableTab {
             shown: 0,
             elapsed: None,
             error: None,
-            committing: false,
             reload_spin: Default::default(),
             inspector: Inspector::default(),
             page_size: AppState::settings(cx).page_size,
@@ -515,122 +512,55 @@ impl TableTab {
         Some(f(changes, &target))
     }
 
-    /// The pending changes, each of which can be left out.
-    fn preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let weak = cx.entity().downgrade();
-        let on_commit: super::changes::CommitHandler = Rc::new(move |window, cx| {
-            weak.update(cx, |tab, cx| tab.commit_data(window, cx)).ok();
-        });
-        super::changes::open_preview(vec![cx.entity()], on_commit, window, cx);
-    }
-
-    /// ⌘S: the changes to what is shown, data or structure.
+    /// ⌘S in the structure applies its changes. The data's go with every
+    /// other open table's, from the toolbar: the workspace takes it.
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.mode {
-            Mode::Data => self.commit_data(window, cx),
+            Mode::Data => cx.propagate(),
             Mode::Structure => self.structure.update(cx, |view, cx| view.commit(window, cx)),
         }
     }
 
-    fn commit_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.data.update(cx, |state, cx| state.delegate_mut().commit_edit(cx));
-        if !self.has_changes(cx) || self.committing {
-            return;
-        }
-        let statements = match self.pending_statements(cx) {
-            Ok(statements) => statements,
-            Err(err) => {
-                self.error = Some(err.into());
-                cx.notify();
-                return;
-            }
-        };
-        let guarded = self.tag.is_guarded() || AppState::settings(cx).always_confirm;
-        let atomic = self.db.edits_are_atomic();
-        if !guarded && atomic {
-            self.run_commit(statements, window, cx);
-            return;
-        }
-        // Safe mode (production, or always by preference), and engines
-        // that apply edits one by one: show the statements and ask first.
-        let title = if self.tag.is_guarded() { "Commit to production?" } else { "Commit changes?" };
-        let note = (!atomic).then(|| {
-            SharedString::from(
-                "This engine applies these one at a time, not as a transaction: \
-                 if one fails, the ones before it stay applied.",
-            )
-        });
-        let weak = cx.entity().downgrade();
-        let to_run = statements.clone();
-        sql_dialog::confirm(
-            window,
-            cx,
-            title,
-            note,
-            &statements,
-            self.db.dialect(),
-            "Commit",
-            self.tag.is_guarded(),
-            move |window, cx| {
-                let statements = to_run.clone();
-                weak.update(cx, |tab, cx| tab.run_commit(statements, window, cx)).ok();
-            },
-        );
-    }
-
-    fn run_commit(&mut self, statements: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.committing = true;
-        self.error = None;
-        cx.notify();
-        let db = self.db.clone();
-        let count = statements.len();
-        let task = cx.background_spawn(async move { db.execute_in_transaction(&statements) });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            this.update_in(cx, |this, window, cx| {
-                this.committing = false;
-                match result {
-                    Ok(_) => {
-                        this.data.update(cx, |state, _| {
-                            if let Some(changes) = &mut state.delegate_mut().changes {
-                                changes.clear();
-                            }
-                        });
-                        this.load(false, cx);
-                        window.push_toast(
-                            Toast::success(format!(
-                                "Committed {count} change{}",
-                                if count == 1 { "" } else { "s" }
-                            )),
-                            cx,
-                        );
-                    }
-                    Err(err) => this.error = Some(format!("Commit failed: {}", super::error_text(&err)).into()),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
+    /// As [`Self::commit`]: the structure's own, else every table's.
     fn discard(&mut self, cx: &mut Context<Self>) {
         match self.mode {
-            Mode::Data => self.discard_data(cx),
+            Mode::Data => cx.propagate(),
             Mode::Structure => self.structure.update(cx, |view, cx| view.discard(cx)),
         }
     }
 
-    pub(super) fn discard_data(&mut self, cx: &mut Context<Self>) {
-        self.data.update(cx, |state, cx| {
+    /// Drop the pending data changes, handing them back, with the page
+    /// they were made on, so Undo can put them back.
+    pub(super) fn take_changes(&mut self, cx: &mut Context<Self>) -> Option<(u64, ChangeSet)> {
+        let taken = self.data.update(cx, |state, cx| {
             let grid = state.delegate_mut();
             grid.cancel_edit();
-            if let Some(changes) = &mut grid.changes {
-                changes.clear();
-            }
+            let page = grid.generation;
+            let changes = grid.changes.as_mut().filter(|c| !c.is_empty())?;
+            let taken = changes.clone();
+            changes.clear();
             state.refresh(cx);
-            cx.notify();
+            Some((page, taken))
         });
+        cx.notify();
+        taken
+    }
+
+    /// Put back changes [`Self::take_changes`] dropped; not once the table
+    /// shows other rows, or has changes again.
+    pub(super) fn restore_changes(&mut self, page: u64, changes: ChangeSet, cx: &mut Context<Self>) -> bool {
+        let restored = self.data.update(cx, |state, cx| {
+            let grid = state.delegate_mut();
+            let fresh = grid.changes.as_ref().is_some_and(|c| c.is_empty());
+            if grid.generation != page || !fresh {
+                return false;
+            }
+            grid.changes = Some(changes);
+            state.refresh(cx);
+            true
+        });
+        cx.notify();
+        restored
     }
 
     /// The cell an action applies to: the right-clicked one, else the selected one.
@@ -824,14 +754,6 @@ impl TableTab {
         let has_next = page_count
             .map(|count| self.page + 1 < count)
             .unwrap_or(self.shown == page_size);
-        let pending = self
-            .data
-            .read(cx)
-            .delegate()
-            .changes
-            .as_ref()
-            .map(|c| c.len())
-            .unwrap_or(0);
 
         h_flex()
             .h(px(super::chrome::STRIP_HEIGHT))
@@ -899,61 +821,6 @@ impl TableTab {
                         .icon(IconName::Import)
                         .tooltip("Import CSV…")
                         .on_click(cx.listener(|this, _, window, cx| this.import_csv(window, cx))),
-                )
-            })
-            .when(pending > 0 && !self.db.edits_are_atomic(), |d| {
-                d.child(
-                    div()
-                        .id("not-atomic")
-                        .text_xs()
-                        .text_color(cx.theme().warning)
-                        .child("Not atomic")
-                        .tooltip(|window, cx| {
-                            Tooltip::new("This engine applies changes one by one; a failure part-way leaves the earlier ones applied.")
-                                .build(window, cx)
-                        }),
-                )
-            })
-            .when(pending > 0, |d| {
-                d.child(
-                    h_flex()
-                        .ml_2()
-                        .gap_1()
-                        .child(
-                            div()
-                                .px_2()
-                                .rounded(px(4.))
-                                .bg(cx.theme().warning.opacity(0.2))
-                                .text_xs()
-                                .child(format!(
-                                    "{pending} change{}",
-                                    if pending == 1 { "" } else { "s" }
-                                )),
-                        )
-                        .child(
-                            Button::new("preview")
-                                .ghost()
-                                .small()
-                                .label("Preview")
-                                .tooltip_with_action("Show SQL", &PreviewChanges, Some("TableTab"))
-                                .on_click(cx.listener(|this, _, window, cx| this.preview(window, cx))),
-                        )
-                        .child(
-                            Button::new("discard")
-                                .ghost()
-                                .small()
-                                .label("Discard")
-                                .on_click(cx.listener(|this, _, _, cx| this.discard_data(cx))),
-                        )
-                        .child(
-                            Button::new("commit")
-                                .primary()
-                                .small()
-                                .label("Commit")
-                                .tooltip_with_action("Commit changes", &Commit, Some("TableTab"))
-                                .loading(self.committing)
-                                .on_click(cx.listener(|this, _, window, cx| this.commit_data(window, cx))),
-                        ),
                 )
             })
             .child(div().flex_1())
@@ -1125,7 +992,6 @@ impl Render for TableTab {
             .size_full()
             .on_action(cx.listener(|this, _: &Commit, window, cx| this.commit(window, cx)))
             .on_action(cx.listener(|this, _: &Discard, _, cx| this.discard(cx)))
-            .on_action(cx.listener(|this, _: &PreviewChanges, window, cx| this.preview(window, cx)))
             .on_action(cx.listener(|this, _: &InsertRow, window, cx| this.insert_row(window, cx)))
             .on_action(cx.listener(|this, _: &DuplicateRow, _, cx| this.duplicate_row(cx)))
             .on_action(cx.listener(|this, _: &DeleteRows, window, cx| this.delete_rows(window, cx)))

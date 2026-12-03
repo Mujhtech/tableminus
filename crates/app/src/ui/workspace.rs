@@ -7,7 +7,7 @@ use gpui_kit::{
     component::tooltip::Tooltip,
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
+        ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         h_flex, h_resizable,
         input::{Input, InputEvent, InputState},
@@ -84,6 +84,27 @@ enum SidebarMode {
 }
 
 /// The colour TablePlus gives a connection's environment.
+/// The toolbar count's tooltip: the changes per table, and how they'll go.
+fn pending_summary(tables: &[(String, usize)], one_by_one: bool, cx: &App) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let (muted, warning) = (theme.muted_foreground, theme.warning);
+    v_flex()
+        .gap_0p5()
+        .py_0p5()
+        .text_xs()
+        .children(tables.iter().map(|(name, count)| {
+            h_flex()
+                .gap_6()
+                .justify_between()
+                .child(name.clone())
+                .child(div().text_color(muted).child(format!("{count} change{}", plural(*count))))
+        }))
+        .when(one_by_one, |d| {
+            d.child(div().mt_1().text_color(warning).child("This engine applies them one at a time"))
+        })
+        .child(div().mt_1().text_color(muted).child("Click to preview the SQL"))
+}
+
 pub fn tag_color(tag: Tag, cx: &App) -> Option<Hsla> {
     let theme = cx.theme();
     match tag {
@@ -687,14 +708,41 @@ impl Workspace {
         super::changes::open_preview(self.table_tabs(), on_commit, window, cx);
     }
 
+    /// Drop every open table's changes, at once rather than after a
+    /// question: the toast offers them back.
     fn discard_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self.pending_changes(cx);
-        for tab in self.table_tabs() {
-            tab.update(cx, |tab, cx| tab.discard_data(cx));
+        if self.committing {
+            return;
         }
-        if count > 0 {
-            window.push_toast(Toast::info(format!("Discarded {count} change{}", plural(count))), cx);
+        let taken: Vec<_> = self
+            .table_tabs()
+            .into_iter()
+            .filter_map(|tab| {
+                let changes = tab.update(cx, |tab, cx| tab.take_changes(cx))?;
+                Some((tab.downgrade(), changes))
+            })
+            .collect();
+        let count: usize = taken.iter().map(|(_, (_, changes))| changes.len()).sum();
+        if count == 0 {
+            return;
         }
+        let undo = move |window: &mut Window, cx: &mut App| {
+            let mut lost = 0;
+            for (tab, (page, changes)) in &taken {
+                let restored = tab
+                    .update(cx, |tab, cx| tab.restore_changes(*page, changes.clone(), cx))
+                    .unwrap_or(false);
+                if !restored {
+                    lost += changes.len();
+                }
+            }
+            if lost > 0 {
+                let message = format!("{lost} change{} could not come back: the table has moved on", plural(lost));
+                window.push_toast(Toast::warning(message), cx);
+            }
+        };
+        let message = format!("Discarded {count} change{}", plural(count));
+        window.push_toast(Toast::info(message).action("Undo", undo), cx);
     }
 
     /// Commit the changes made in every open table together, in one
@@ -876,25 +924,57 @@ impl Workspace {
     /// The toolbar, which is also the window's title bar: it shares its row
     /// with the traffic lights and moves the window from its bare areas.
     /// Every open table's pending changes, with Preview, Discard and Commit
-    /// for them all.
+    /// for them all. The count says where they are, and opens the preview.
     fn render_pending(&self, pending: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let committing = self.committing;
+        let tables: Vec<(String, usize)> = self
+            .table_tabs()
+            .iter()
+            .filter_map(|tab| {
+                let tab = tab.read(cx);
+                let count = tab.data_changes(cx);
+                (count > 0).then(|| (tab.table.display_name(), count))
+            })
+            .collect();
+        let one_by_one = !self.db.edits_are_atomic();
+        let warning = cx.theme().warning;
+        let count = h_flex()
+            .id("pending-count")
+            .h(px(24.))
+            .px_2p5()
+            .gap_1p5()
+            .rounded_full()
+            .bg(warning.opacity(0.14))
+            .hover(|d| d.bg(warning.opacity(0.24)))
+            .cursor_pointer()
+            .text_xs()
+            .font_medium()
+            .whitespace_nowrap()
+            .child(div().size(px(6.)).rounded_full().bg(warning))
+            .child(format!("{pending} change{}", plural(pending)))
+            .tooltip(move |window, cx| {
+                let tables = tables.clone();
+                Tooltip::element(move |_, cx| pending_summary(&tables, one_by_one, cx)).build(window, cx)
+            })
+            .on_click(cx.listener(|this, _, window, cx| this.preview_all(window, cx)));
+        let commit_tip = if self.config.tag.is_guarded() {
+            "Commit to production, after a look at the SQL"
+        } else if one_by_one {
+            "Commit every change, one at a time"
+        } else {
+            "Commit every change, in one transaction"
+        };
         h_flex()
             .gap_1()
-            .child(
-                div()
-                    .px_2()
-                    .rounded(px(4.))
-                    .bg(cx.theme().warning.opacity(0.2))
-                    .text_xs()
-                    .whitespace_nowrap()
-                    .child(format!("{pending} change{}", plural(pending))),
-            )
+            .child(count)
+            .child(div().w(px(2.)))
             .child(
                 Button::new("preview-all")
                     .ghost()
                     .small()
                     .label("Preview")
-                    .tooltip("Every pending change, in every table")
+                    .disabled(committing)
+                    .tooltip_with_action("The SQL, to check or leave changes out", &PreviewChanges, Some("Workspace"))
                     .on_click(cx.listener(|this, _, window, cx| this.preview_all(window, cx))),
             )
             .child(
@@ -902,7 +982,8 @@ impl Workspace {
                     .ghost()
                     .small()
                     .label("Discard")
-                    .tooltip("Discard the changes in every table")
+                    .disabled(committing)
+                    .tooltip("Drop every change (Undo brings them back)")
                     .on_click(cx.listener(|this, _, window, cx| this.discard_all(window, cx))),
             )
             .child(
@@ -910,8 +991,8 @@ impl Workspace {
                     .primary()
                     .small()
                     .label("Commit")
-                    .loading(self.committing)
-                    .tooltip("Commit the changes in every table, together")
+                    .loading(committing)
+                    .tooltip_with_action(commit_tip, &Commit, Some("Workspace"))
                     .on_click(cx.listener(|this, _, window, cx| this.commit_all(window, cx))),
             )
     }
@@ -1901,6 +1982,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewTable, window, cx| this.new_table(window, cx)))
             .on_action(cx.listener(|this, _: &BackupDatabase, window, cx| this.backup(None, window, cx)))
             .on_action(cx.listener(|this, _: &RestoreDatabase, window, cx| this.restore(window, cx)))
+            // The open tables' changes, together; a table's structure keeps
+            // ⌘S and Discard for its own.
+            .on_action(cx.listener(|this, _: &Commit, window, cx| this.commit_all(window, cx)))
+            .on_action(cx.listener(|this, _: &Discard, window, cx| this.discard_all(window, cx)))
+            .on_action(cx.listener(|this, _: &PreviewChanges, window, cx| this.preview_all(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleConsole, _, cx| {
                 this.show_console = !this.show_console;
                 cx.notify();

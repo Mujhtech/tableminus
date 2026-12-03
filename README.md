@@ -109,11 +109,12 @@ is sometimes skipped, so start with `wait`.
   history, favourites; right-click a table to open its structure,
   export, back up, import CSV, truncate or drop it
 - **Table tabs**: paged grid, WHERE filter, server-side sort; inline editing
-  with pending changes, SQL review and ⌘S commit, on every engine including
-  Redis keys and MongoDB documents; ⌘V pastes a value, or a tab-separated
-  block from a spreadsheet, into the selected cell; double-click below the
-  last row to add one. Edit several tables, then commit them all at once
-  from the toolbar, or preview the SQL and leave out any change first
+  with pending changes, on every engine including Redis keys and MongoDB
+  documents; ⌘V pastes a value, or a tab-separated block from a
+  spreadsheet, into the selected cell; double-click below the last row to
+  add one. Edit several tables, then commit them all at once from the
+  toolbar (⌘S), preview the SQL (⌘⇧P) and leave out any change first, or
+  discard them (Undo brings them back)
 - **Details panel** (⌘⇧D, on the right): every field of the selected row,
   editable where the grid is; in a table's structure, the selected column,
   index or foreign key; in a SQL tab, the selected result row

@@ -125,8 +125,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-c", gpui_kit::component::input::Copy, Some("TableTab")),
         KeyBinding::new("cmd-v", gpui_kit::component::input::Paste, Some("TableTab")),
         KeyBinding::new("cmd-c", gpui_kit::component::input::Copy, Some("QueryTab")),
-        KeyBinding::new("cmd-s", Commit, Some("TableTab")),
-        KeyBinding::new("cmd-shift-p", PreviewChanges, Some("TableTab")),
+        // Every open table's changes, from wherever focus is; a table's
+        // structure takes ⌘S for its own.
+        KeyBinding::new("cmd-s", Commit, Some("Workspace")),
+        KeyBinding::new("cmd-shift-p", PreviewChanges, Some("Workspace")),
         KeyBinding::new("cmd-i", InsertRow, Some("TableTab")),
         KeyBinding::new("cmd-d", DuplicateRow, Some("TableTab")),
         KeyBinding::new("cmd-backspace", DeleteRows, Some("TableTab")),

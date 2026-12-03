@@ -77,13 +77,13 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [x] Insert row (⌘I), duplicate row (⌘D), delete rows (⌘⌫)
 - [x] Changes are pending until committed: highlighted cells, inserted and deleted rows
 - [x] Review the generated SQL before committing (⌘⇧P)
-- [x] ⌘S commits in a transaction, discard throws pending changes away
+- [x] ⌘S commits in a transaction, discard throws pending changes away (and Undo in its toast brings them back)
 - [x] Details panel on the right (⌘⇧D): the selected row of a table or query
   result (editable where the grid is), or the selected column, index or
   foreign key of a table's structure
 - [x] Copy rows as TSV, CSV, JSON or SQL `INSERT`
 - [x] ⌘V pastes into the selected cell; tab-separated text (from a spreadsheet, or Copy Row as TSV) fills a block of cells from there
-- [x] Changes in several tables at once: the toolbar counts them and commits them together in one transaction, discards them, or previews every statement grouped by table, where any change can be left out (each tab's own Preview does the same for its table)
+- [x] Changes in several tables at once, in one place: the toolbar counts them (per table on hover) and commits them together in one transaction (⌘S), discards them, or previews every statement grouped by table (⌘⇧P, or a click on the count), where any change can be left out
 - [x] Double-click the empty space below the last row (or an empty table) to add a row, filled with DEFAULT; the same below a structure's last column adds a column. Pending rows show in yellow: a new row all over, an edited one faintly with its changed cells stronger
 - [x] Filter builder (⌘F): column, operator, value; several filters combined
 - [x] Server-side sort (ORDER BY) instead of sorting one page
