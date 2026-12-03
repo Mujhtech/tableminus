@@ -79,7 +79,8 @@ Steps are separated by `;` and run a moment apart:
   the clipboard), `panel` (the details
   panel), `console`, `find` (⌘P), `fold:schema:NAME` (folds a schema),
   `follow:ROW,COLUMN` (a foreign key's arrow), `assistant` (the assistant
-  panel), `ask:TEXT` (sends TEXT to it), `drop:TABLE`, `truncate:TABLE`,
+  panel), `ask:TEXT` (sends TEXT to it), `diagram` (the ER diagram;
+  `diagram:TABLE` shows that table in it), `drop:TABLE`, `truncate:TABLE`,
   `import:CSV_PATH` (the open table's import dialog), `export:csv,all,PATH`
   (Save in its export dialog; `page` for the rows shown; any format's
   extension), `backup` (the dialog), `backup-to:PATH` and `restore:PATH`
@@ -130,6 +131,14 @@ is sometimes skipped, so start with `wait`.
   the page or the whole table as CSV, TSV, JSON, SQL `INSERT` or Markdown;
   back up to SQL (through the driver, or pg_dump / mysqldump / sqlite3) and
   restore from an SQL file
+- **ER diagram** (⌘⇧R, or Show in Diagram on a table): every table as a
+  card of its columns, keys marked, joined by its foreign keys in crow's-foot
+  notation (a ring where the key may be NULL). It lays itself out with
+  referenced tables to the left; drag cards (where they go is kept), drag or
+  scroll to pan, pinch or ⌘-scroll to zoom, Fit and Arrange. Hover or select
+  a table to bring out its links, with its columns and relationships in
+  Details; double-click to open it. A menu picks one schema where there
+  are several
 - **Assistant** (⌘⇧A, beside Details): a chat about the connection's schema
   (it sees table and column names and types, never rows); **Fix with AI** on
   a failed statement, with Replace to put the fix in its place; **Explain with
@@ -162,6 +171,7 @@ crates/
   ssh/              SSH tunnels through the system ssh
   http/             HTTPS + JSON client (and mock server) for HTTP drivers and AI
   ai/               the assistant's providers and prompts
+  diagram/          the ER diagram's model and layout
   driver-sqlite/    driver-postgres/    driver-mysql/    driver-duckdb/
   driver-clickhouse/  driver-cassandra/  driver-redis/   driver-mongo/
   driver-d1/        driver-bigquery/    driver-snowflake/

@@ -25,6 +25,7 @@ Each concern is its own crate, so it can be tested and reused without the UI.
 | `tm-store` | Saved connections, query history, favourites, settings; passwords and AI keys in the system keychain |
 | `tm-ssh` | SSH tunnels that local drivers connect through |
 | `tm-http` | Blocking HTTPS + JSON client for the HTTP-based drivers and the AI providers (replies streamed by line), and a mock server for their tests |
+| `tm-diagram` | The ER diagram: tables and foreign keys as cards and links, and a layered layout |
 | `tm-ai` | The assistant's providers (Anthropic, OpenAI-compatible, Gemini): streamed chat, model lists, and its prompts |
 | `tm-driver-sqlite` | SQLite driver (rusqlite, bundled) |
 | `tm-driver-postgres` | PostgreSQL and CockroachDB driver (TLS via `sslmode`) |
@@ -111,6 +112,8 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [x] Create, drop and truncate tables (sidebar menu, New Table dialog)
 - [x] Functions, procedures and sequences in the sidebar, opening their definition (checked on screen with DuckDB macros and sequences)
 - [x] Table info: rows (exact or estimate), size, comment, engine details
+- [x] ER diagram (⌘⇧R): tables as cards, foreign keys as crow's-foot links, laid out by layers; drag (positions kept per database), pan, zoom, fit, re-arrange; a schema at a time; the selected table's columns and relationships in Details (checked on screen with SQLite and DuckDB)
+- [ ] ER diagram: export as PNG or SVG
 
 ### M6: Import, export, backup
 - [x] Export the loaded rows, or every row of the table, read page by page (⌘E)
