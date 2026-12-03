@@ -67,7 +67,9 @@ Steps are separated by `;` and run a moment apart:
   Preferences instead;
 - once a file or connection is open: `open:NAME` (a table, else a function or
   sequence), `structure` (or `structure:info`, `structure:ddl`…), `query:SQL`,
-  `sort:COLUMN`, `select:ROW`, `edit:ROW,COLUMN,TEXT`, `panel` (the details
+  `sort:COLUMN`, `select:ROW`, `edit:ROW,COLUMN,TEXT`, `paste:TEXT` (⌘V of
+  TEXT into the selected cell, `\t` and `\n` for tabs and newlines, without
+  the clipboard), `panel` (the details
   panel), `console`, `find` (⌘P), `fold:schema:NAME` (folds a schema),
   `follow:ROW,COLUMN` (a foreign key's arrow), `drop:TABLE`, `truncate:TABLE`,
   `import:CSV_PATH` (the open table's import dialog), `export:csv,all,PATH`

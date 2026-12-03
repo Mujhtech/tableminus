@@ -1599,6 +1599,14 @@ impl Workspace {
                     tab.update(cx, |tab, cx| tab.set_text(row, col, text.to_string(), cx));
                 }
             }
+            // `paste:TEXT`: ⌘V of TEXT, with `\t` and `\n` for tabs and
+            // newlines, without the clipboard.
+            "paste" => {
+                let text = arg.replace("\\t", "\t").replace("\\n", "\n");
+                if let Some(TabItem::Table(tab)) = self.tabs.get(self.active) {
+                    tab.update(cx, |tab, cx| tab.paste_text(&text, window, cx));
+                }
+            }
             // `export:EXTENSION,all|page,PATH`: the export dialog's Save,
             // without the dialogs.
             "export" => {

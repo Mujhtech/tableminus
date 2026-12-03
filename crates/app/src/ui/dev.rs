@@ -19,7 +19,8 @@
 //!   [`super::connections`]).
 //! - an open connection: `open:NAME` (a table or a routine),
 //!   `structure[:SECTION]`, `query:SQL`, `sort:COLUMN_INDEX`, `select:ROW`,
-//!   `edit:ROW,COLUMN,TEXT`, `panel`, `console`, `find` (⌘P),
+//!   `edit:ROW,COLUMN,TEXT`, `paste:TEXT` (⌘V of TEXT, `\t` and `\n` for
+//!   tabs and newlines, without the clipboard), `panel`, `console`, `find` (⌘P),
 //!   `fold:schema:NAME`, `follow:ROW,COLUMN` (a foreign key's arrow),
 //!   `drop:TABLE`, `truncate:TABLE`, `import:CSV_PATH` (the open table's import
 //!   dialog), `export:EXTENSION,all|page,PATH` (its export dialog's Save),
