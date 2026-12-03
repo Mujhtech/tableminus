@@ -61,6 +61,20 @@ pub fn driver_color(driver: Driver, _: &App) -> Hsla {
 }
 
 /// The engine's coloured two-letter badge, `size` points square.
+/// A connection's tag as a small tinted chip, the same in the list and in
+/// the title bar's address.
+pub fn tag_chip(label: &str, color: Hsla) -> Div {
+    div()
+        .flex_shrink_0()
+        .px_1p5()
+        .rounded(px(4.))
+        .bg(color.opacity(0.18))
+        .text_color(color)
+        .text_size(px(10.5))
+        .font_semibold()
+        .child(label.to_uppercase())
+}
+
 pub fn driver_badge(driver: Driver, size: f32, cx: &App) -> Div {
     div()
         .size(px(size))
@@ -827,15 +841,7 @@ impl ConnectionsView {
                                     .text_ellipsis()
                                     .child(config.name.clone()),
                             )
-                            .when_some(tag, |d, color| {
-                                d.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(color)
-                                        .child(format!("({})", config.tag.label().to_lowercase())),
-                                )
-                            }),
+                            .when_some(tag, |d, color| d.child(tag_chip(config.tag.label(), color))),
                     )
                     .child(
                         div()

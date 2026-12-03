@@ -788,18 +788,7 @@ impl Workspace {
                                 .child(place),
                         )
                     })
-                    .when_some(tag_color, |d, color| {
-                        d.child(
-                            div()
-                                .px_1p5()
-                                .rounded(px(4.))
-                                .bg(color.opacity(0.18))
-                                .text_color(color)
-                                .text_size(px(10.5))
-                                .font_semibold()
-                                .child(tag.label().to_uppercase()),
-                        )
-                    })
+                    .when_some(tag_color, |d, color| d.child(super::connections::tag_chip(tag.label(), color)))
                     .tooltip({
                         let subtitle = self.config.subtitle();
                         move |window, cx| gpui_kit::component::tooltip::Tooltip::new(subtitle.clone()).build(window, cx)
