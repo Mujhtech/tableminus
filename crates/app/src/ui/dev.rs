@@ -7,7 +7,8 @@
 //!   window as `NAME.png` into `TM_SHOTS` (default: the current directory).
 //!   Shots need the `shots` feature; they render the frame off screen, so the
 //!   window need not be visible.
-//! - connections screen: `picker`, `form` (see [`super::connections`]).
+//! - connections screen: `picker`, `form`, `fold:GROUP` (see
+//!   [`super::connections`]).
 //! - an open connection: `open:TABLE`, `structure`, `query:SQL`,
 //!   `sort:COLUMN_INDEX`, `select:ROW`, `edit:ROW,COLUMN,TEXT`, `panel`,
 //!   `console`, `find` (⌘P), `backup`, `newtable` (see

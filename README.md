@@ -54,7 +54,7 @@ Steps are separated by `;` and run a moment apart:
   `toast:success …`), and `shot:NAME`, which writes the window as `NAME.png`
   into `TM_SHOTS` (default: the current directory);
 - on the connections screen: `picker` opens the engine picker, `form` the
-  first connection's form; `TM_DEV=settings` opens Preferences instead;
+  first connection's form, `fold:GROUP` folds a group; `TM_DEV=settings` opens Preferences instead;
 - once a file or connection is open: `open:TABLE`, `structure`, `query:SQL`,
   `sort:COLUMN`, `select:ROW`, `edit:ROW,COLUMN,TEXT`, `panel` (the details
   panel), `console`, `find` (⌘P), `backup` and `newtable`.

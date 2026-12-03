@@ -201,6 +201,9 @@ impl ConnectionsView {
     pub(super) fn run_dev_step(&mut self, step: &str, window: &mut Window, cx: &mut Context<Self>) {
         match step {
             "picker" => self.open_picker(cx),
+            _ if step.starts_with("fold:") => {
+                self.folded.insert(step["fold:".len()..].to_string());
+            }
             "form" => {
                 if let Some(config) = self.connections.first().cloned() {
                     self.open_form(config, true, window, cx);
