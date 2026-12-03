@@ -135,7 +135,7 @@ struct Form {
     ssh_user: Entity<InputState>,
     ssh_key: Entity<InputState>,
     ssh_password: Entity<InputState>,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// The id of the connection a form edits (or will create).
@@ -338,14 +338,49 @@ impl ConnectionsView {
                     .default_value(ssh.password)
             }),
             base: config,
-            _subscription: subscription,
+            _subscriptions: vec![subscription],
         });
+        // Enter in any field connects, as the default button would; the
+        // name is ready to type in.
+        if let Some(form) = self.form.as_ref() {
+            let fields: Vec<Entity<InputState>> = [&form.name, &form.group]
+                .into_iter()
+                .chain(form.inputs.iter().map(|(.., input)| input))
+                .chain([&form.ssh_host, &form.ssh_port, &form.ssh_user, &form.ssh_key, &form.ssh_password])
+                .cloned()
+                .collect();
+            let name = form.name.clone();
+            let enter: Vec<Subscription> = fields
+                .iter()
+                .map(|field| {
+                    cx.subscribe_in(field, window, |this, _, event: &InputEvent, _, cx| {
+                        if let InputEvent::PressEnter { .. } = event {
+                            this.connect_form(cx);
+                        }
+                    })
+                })
+                .collect();
+            name.update(cx, |input, cx| input.focus(window, cx));
+            if let Some(form) = self.form.as_mut() {
+                form._subscriptions.extend(enter);
+            }
+        }
         self.status = None;
         self.picker = None;
         if existing {
             self.selected = Some(config_id_of(&self.form));
         }
         cx.notify();
+    }
+
+    /// The form's Connect: save it, then connect.
+    fn connect_form(&mut self, cx: &mut Context<Self>) {
+        if self.connecting.is_some() {
+            return;
+        }
+        if let Some(config) = self.save_form(cx) {
+            self.connect(config, false, cx);
+        }
     }
 
     fn new_connection(&mut self, driver: Driver, window: &mut Window, cx: &mut Context<Self>) {
@@ -1331,11 +1366,7 @@ impl ConnectionsView {
                             .primary()
                             .label("Connect")
                             .loading(self.connecting.is_some())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(config) = this.save_form(cx) {
-                                    this.connect(config, false, cx);
-                                }
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.connect_form(cx))),
                     ),
             )
     }
