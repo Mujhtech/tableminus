@@ -403,8 +403,10 @@ impl Database for Redis {
             .iter()
             .enumerate()
             .map(|(ix, key)| {
+                // Whole seconds, as `TTL` shows them; rounded up, so a key
+                // about to expire doesn't read 0.
                 let ttl = match &meta[ix * 2 + 1] {
-                    Reply::Int(ms) if *ms >= 0 => Value::Float(*ms as f64 / 1000.0),
+                    Reply::Int(ms) if *ms >= 0 => Value::Int((*ms + 999) / 1000),
                     _ => Value::Null,
                 };
                 let size = scalar(&values[ix * 2]);
@@ -490,7 +492,7 @@ mod tests {
             let page = db.page(&table, Some("tm:*"), None, 10, 0).unwrap();
             let row = |key: &str| page.rows.iter().find(|r| r[0] == Value::from(key)).unwrap().clone();
             assert_eq!(row("tm:str")[1], Value::from("string"));
-            assert!(matches!(row("tm:str")[2], Value::Float(t) if t > 90.0));
+            assert!(matches!(row("tm:str")[2], Value::Int(t) if t > 90 && t <= 100), "{:?}", row("tm:str")[2]);
             assert_eq!(row("tm:str")[4], Value::from("hello world"));
             assert_eq!(row("tm:hash")[3], Value::Int(2));
             assert_eq!(row("tm:hash")[4], Value::from("{\"a\": \"1\", \"b\": \"2\"}"));

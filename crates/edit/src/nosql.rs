@@ -207,6 +207,15 @@ fn write_ttl(key: &str, cell: &Cell) -> Result<String, EditError> {
     Ok(format!("PEXPIRE {key} {}", (seconds * 1000.0).round() as i64))
 }
 
+/// A TTL the grid loaded, in seconds (`None`: the key doesn't expire).
+fn seconds_of(ttl: &Value) -> Option<f64> {
+    match ttl {
+        Value::Int(n) if *n > 0 => Some(*n as f64),
+        Value::Float(n) if *n > 0.0 => Some(*n),
+        _ => None,
+    }
+}
+
 /// Whether the grid shows the whole value, so writing it back loses nothing.
 fn is_complete(kind: &str, size: &Value, preview: &Value) -> bool {
     let size = match size {
@@ -246,7 +255,7 @@ pub(crate) fn redis(changes: &ChangeSet, target: &Target) -> Result<Vec<String>,
             out.extend(write_value(&key, &kind, &text_of(value), true)?);
             if kind != "string"
                 && !cells.contains_key(&c.ttl)
-                && let Value::Float(seconds) = loaded[c.ttl]
+                && let Some(seconds) = seconds_of(&loaded[c.ttl])
             {
                 out.push(format!("PEXPIRE {} {}", quoted(&key), (seconds * 1000.0).round() as i64));
             }
@@ -356,7 +365,7 @@ mod tests {
         let columns: Vec<String> = ["key", "type", "ttl", "size", "value"].map(String::from).to_vec();
         let rows = vec![
             vec![Value::from("greeting"), Value::from("string"), Value::Null, Value::Int(5), Value::from("hello")],
-            vec![Value::from("user:1"), Value::from("hash"), Value::Float(60.0), Value::Int(1), Value::from("{\"a\": \"1\"}")],
+            vec![Value::from("user:1"), Value::from("hash"), Value::Int(60), Value::Int(1), Value::from("{\"a\": \"1\"}")],
             vec![Value::from("big"), Value::from("list"), Value::Null, Value::Int(500), Value::from("[\"x\"]")],
         ];
         let mut changes = ChangeSet::new(3, 5);
