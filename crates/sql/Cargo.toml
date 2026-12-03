@@ -1,0 +1,10 @@
+[package]
+name = "tm-sql"
+description = "SQL text utilities: statement splitting, statement at cursor, formatting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sqlformat.workspace = true
+tm-core.workspace = true
