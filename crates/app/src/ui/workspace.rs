@@ -1542,6 +1542,15 @@ impl Workspace {
                     tab.update(cx, |tab, cx| tab.set_text(row, col, text.to_string(), cx));
                 }
             }
+            // `follow:ROW,COLUMN`: the arrow in a foreign-key cell.
+            "follow" => {
+                let Some((Ok(row), Ok(col))) = arg.split_once(',').map(|(r, c)| (r.parse(), c.parse())) else {
+                    return;
+                };
+                if let Some(TabItem::Table(tab)) = self.tabs.get(self.active) {
+                    tab.update(cx, |tab, cx| tab.follow(row, col, window, cx));
+                }
+            }
             "select" => {
                 let Ok(row) = arg.parse() else { return };
                 match self.tabs.get(self.active) {

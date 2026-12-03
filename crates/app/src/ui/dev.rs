@@ -15,8 +15,8 @@
 //!   [`super::connections`]).
 //! - an open connection: `open:TABLE`, `structure`, `query:SQL`,
 //!   `sort:COLUMN_INDEX`, `select:ROW`, `edit:ROW,COLUMN,TEXT`, `panel`,
-//!   `console`, `find` (⌘P), `fold:schema:NAME`, `backup`, `newtable` (see
-//!   [`super::workspace`]).
+//!   `console`, `find` (⌘P), `fold:schema:NAME`, `follow:ROW,COLUMN` (a
+//!   foreign key's arrow), `backup`, `newtable` (see [`super::workspace`]).
 //!
 //! A step that holds a `;` writes it `\;`.
 

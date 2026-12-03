@@ -321,7 +321,7 @@ impl TableTab {
 
     /// Follow the foreign key in column `col` of `row` to the rows it
     /// references.
-    fn follow(&mut self, row: usize, col: usize, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn follow(&mut self, row: usize, col: usize, _: &mut Window, cx: &mut Context<Self>) {
         let grid = self.data.read(cx).delegate();
         let Some(name) = grid.columns.get(col) else {
             return;
