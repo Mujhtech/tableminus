@@ -6,12 +6,13 @@ use std::{rc::Rc, sync::Arc};
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, Sizable as _, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
-        input::{Input, InputState},
+        input::{Input, InputEvent, InputState},
         v_flex,
     },
+    prelude::FluentBuilder as _,
     *,
 };
 use super::toast::{Toast, ToastExt as _};
@@ -76,6 +77,7 @@ struct NewTable {
     columns: Entity<ColumnEditor>,
     on_created: Created,
     running: bool,
+    _subscription: Subscription,
 }
 
 impl NewTable {
@@ -86,11 +88,18 @@ impl NewTable {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Table name"));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. orders"));
+        // Create waits for a name.
+        let subscription = cx.subscribe(&name, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let dialect = db.dialect();
         let columns = cx.new(|cx| {
             let mut editor = ColumnEditor::new(dialect, window, cx);
             editor.set_columns(&[], true, cx);
+            editor.quiet_new_rows(cx);
             editor
         });
         // Start with an id column the user can change.
@@ -103,6 +112,7 @@ impl NewTable {
             columns,
             on_created,
             running: false,
+            _subscription: subscription,
         }
     }
 
@@ -161,47 +171,89 @@ impl NewTable {
 
 impl Render for NewTable {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let unnamed = self.name.read(cx).value().trim().is_empty();
+        let label = |text: &'static str| div().w(px(52.)).flex_shrink_0().text_sm().text_color(muted).child(text);
         v_flex()
-            .gap_2()
-            .child(Input::new(&self.name))
+            .gap_3()
             .child(
                 h_flex()
-                    .gap_1()
+                    .gap_2()
+                    .child(label("Name"))
+                    .child(div().flex_1().child(Input::new(&self.name)))
+                    .when_some(self.schema.clone(), |d, schema| {
+                        d.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .pl_2()
+                                .text_sm()
+                                .child(div().text_color(muted).child("in"))
+                                .child(div().font_medium().child(schema)),
+                        )
+                    }),
+            )
+            .child(
+                v_flex()
+                    .gap_1p5()
                     .child(
-                        Button::new("new-table-add-column")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .label("Column")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.columns.update(cx, |editor, cx| editor.add_column(window, cx))
-                            })),
+                        h_flex()
+                            .justify_between()
+                            .child(div().text_sm().text_color(muted).child("Columns"))
+                            .child(
+                                h_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        Button::new("new-table-add-column")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Plus)
+                                            .tooltip("Add a column")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.columns.update(cx, |editor, cx| editor.add_column(window, cx))
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("new-table-drop-column")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Minus)
+                                            .tooltip("Remove the selected column")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.columns.update(cx, |editor, cx| editor.delete_selected(cx))
+                                            })),
+                                    ),
+                            ),
                     )
                     .child(
-                        Button::new("new-table-drop-column")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Minus)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.columns.update(cx, |editor, cx| editor.delete_selected(cx))
-                            })),
+                        div()
+                            .h(px(240.))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .rounded(px(6.))
+                            .overflow_hidden()
+                            .child(self.columns.clone()),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Double-click a cell to edit; nullable and primary key take YES or NO."),
+                            .text_color(muted)
+                            .child("Double-click a cell to type in it, or pick a value from its menu."),
                     ),
             )
-            .child(div().h(px(260.)).border_1().border_color(cx.theme().border).rounded(px(6.)).overflow_hidden().child(self.columns.clone()))
             .child(
-                h_flex().gap_2().justify_end().child(Button::new("new-table-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx))).child(
-                    Button::new("new-table-create")
-                        .primary()
-                        .label("Review & Create…")
-                        .loading(self.running)
-                        .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
-                ),
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(Button::new("new-table-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                    .child(
+                        Button::new("new-table-create")
+                            .primary()
+                            .label("Review & Create…")
+                            .disabled(unnamed)
+                            .loading(self.running)
+                            .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
+                    ),
             )
     }
 }

@@ -119,10 +119,21 @@ impl ColumnEditor {
             ..Default::default()
         };
         self.grid.update(cx, |state, cx| {
-            state.delegate_mut().set_result(&result, editable);
+            let grid = state.delegate_mut();
+            grid.set_result(&result, editable);
+            // Room for a type such as varchar(255) and a default such as
+            // CURRENT_TIMESTAMP beside their chevrons; YES and NO need little.
+            grid.min_widths(&[140., 150., 0., 160.]);
+            grid.set_width(NULLABLE, 96.);
+            grid.set_width(PRIMARY_KEY, 112.);
             state.refresh(cx);
         });
         cx.notify();
+    }
+
+    /// Leave new rows untinted, where every row is new.
+    pub fn quiet_new_rows(&mut self, cx: &mut Context<Self>) {
+        self.grid.update(cx, |state, _| state.delegate_mut().quiet_inserts = true);
     }
 
     pub fn has_changes(&self, cx: &App) -> bool {

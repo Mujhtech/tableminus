@@ -192,6 +192,8 @@ pub struct ResultGrid {
     choices: Option<ChoicesFn>,
     /// Column types by column name, when known; menus of values follow them.
     pub column_types: HashMap<String, String>,
+    /// New rows go untinted, where every row is new (the New Table dialog).
+    pub quiet_inserts: bool,
 }
 
 /// Called with `(row, col)` when the arrow on a foreign-key cell is clicked.
@@ -215,6 +217,21 @@ impl ResultGrid {
             empty: "No rows",
             choices: None,
             column_types: HashMap::new(),
+            quiet_inserts: false,
+        }
+    }
+
+    /// Set the width of the column at `col`.
+    pub fn set_width(&mut self, col: usize, width: f32) {
+        if let Some(w) = self.widths.get_mut(col) {
+            *w = px(width);
+        }
+    }
+
+    /// Widen columns to at least these widths, in order.
+    pub fn min_widths(&mut self, widths: &[f32]) {
+        for (width, min) in self.widths.iter_mut().zip(widths) {
+            *width = (*width).max(px(*min));
         }
     }
 
@@ -635,7 +652,7 @@ impl TableDelegate for ResultGrid {
         div()
             .id(("row", row_ix))
             .group(ROW_GROUP)
-            .when(inserted, |d| d.bg(cx.theme().success.opacity(0.14)))
+            .when(inserted && !self.quiet_inserts, |d| d.bg(cx.theme().success.opacity(0.14)))
             .when(deleted, |d| {
                 d.bg(cx.theme().danger.opacity(0.14))
                     .text_color(cx.theme().muted_foreground)
