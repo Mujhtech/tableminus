@@ -8,7 +8,7 @@ pub mod prompt;
 
 use std::{collections::BTreeMap, time::Duration};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tm_http::{Http, Response};
@@ -300,7 +300,10 @@ impl Client {
         let mut attempt = 0;
         loop {
             let mut reply = Reply::new(self.provider.wire(), &mut *on_text);
-            let response = self.http.post_json_lines(&url, &headers, &body, &mut |line| reply.line(line))?;
+            let response = self
+                .http
+                .post_json_lines(&url, &headers, &body, &mut |line| reply.line(line))
+                .map_err(|err| self.unreachable(err))?;
             if response.ok() {
                 return match reply.error {
                     Some(error) => bail!("{}: {error}", self.provider.label()),
@@ -333,7 +336,7 @@ impl Client {
             ),
         };
         let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
-        let response = self.http.get(&url, &headers)?;
+        let response = self.http.get(&url, &headers).map_err(|err| self.unreachable(err))?;
         if !response.ok() {
             bail!(self.error_text(&response));
         }
@@ -367,6 +370,18 @@ impl Client {
                 })
                 .unwrap_or_default(),
         })
+    }
+
+    /// A request that got no answer, as a sentence.
+    fn unreachable(&self, err: anyhow::Error) -> anyhow::Error {
+        let name = self.provider.label();
+        let cause = err.root_cause().to_string();
+        let cause = cause.trim_start_matches("io: ");
+        if self.is_remote() {
+            anyhow!("Could not reach {name}: {cause}.")
+        } else {
+            anyhow!("Could not reach {name} at {}. Is it running? ({cause})", self.base_url)
+        }
     }
 
     fn bearer(&self) -> Vec<(&'static str, String)> {
@@ -834,5 +849,10 @@ mod tests {
         assert!(no_address.problem().unwrap().starts_with("Set the OpenAI-compatible server's address"));
         // A compatible server may do without a key.
         assert_eq!(Client::new(Provider::Compatible, "http://h/v1", None, "m").problem(), None);
+        // Nothing listens on port 9 of this machine.
+        let down = Client::new(Provider::Ollama, "http://127.0.0.1:9/v1", None, "m");
+        let error = collect(&down, &[Message::user("hi")]).0.unwrap_err().to_string();
+        assert!(error.starts_with("Could not reach Ollama at http://127.0.0.1:9/v1. Is it running? ("), "{error}");
+        assert!(down.models().unwrap_err().to_string().starts_with("Could not reach Ollama"));
     }
 }
