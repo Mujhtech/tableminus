@@ -10,6 +10,9 @@ use std::fmt;
 
 use tm_core::{ColumnInfo, Dialect, TableInfo, TableKind};
 
+mod types;
+pub use types::{TypeKind, column_types, default_suggestions, type_kind};
+
 /// A column as the editor holds it. `default` is an SQL expression, written
 /// as the engine wants it (`'draft'`, `now()`, `0`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
