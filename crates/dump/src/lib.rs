@@ -285,8 +285,7 @@ fn dump_rows<W: Write>(db: &dyn Database, table: &TableInfo, w: &mut Writer<W>) 
 /// error. With `transaction`, all of them apply or none do (DDL commits on
 /// its own in MySQL and Oracle, so there it only covers the data).
 pub fn restore(db: &dyn Database, sql: &str, transaction: bool, mut progress: impl FnMut(usize, usize)) -> Result<u64> {
-    let d = db.dialect();
-    let statements: Vec<String> = tm_sql::batches(sql, d).into_iter().map(|r| sql[r].to_string()).collect();
+    let statements = restore_statements(sql, db.dialect(), transaction);
     if transaction {
         progress(0, statements.len());
         let n = db.execute_in_transaction(&statements)?;
@@ -304,6 +303,34 @@ pub fn restore(db: &dyn Database, sql: &str, transaction: bool, mut progress: im
     }
     progress(statements.len(), statements.len());
     Ok(affected)
+}
+
+/// The statements [`restore`] runs from `sql`. In a `transaction` of its
+/// own, the file's transaction statements (`BEGIN TRANSACTION;`, `COMMIT;`,
+/// as `sqlite3 .dump` writes) go: the engine would refuse them nested. A
+/// `BEGIN … END` inside a trigger or function is part of a longer
+/// statement and stays.
+pub fn restore_statements(sql: &str, dialect: Dialect, transaction: bool) -> Vec<String> {
+    fn controls(statement: &str) -> bool {
+        let text = statement.trim().trim_end_matches(';').to_ascii_uppercase();
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let tail_ok = |rest: &[&str]| match rest {
+            [] => true,
+            [word] => matches!(*word, "TRANSACTION" | "WORK" | "TRAN"),
+            _ => false,
+        };
+        match words.as_slice() {
+            ["BEGIN", "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE", rest @ ..] => tail_ok(rest),
+            ["BEGIN" | "COMMIT" | "END", rest @ ..] => tail_ok(rest),
+            ["START", "TRANSACTION"] => true,
+            _ => false,
+        }
+    }
+    tm_sql::batches(sql, dialect)
+        .into_iter()
+        .map(|r| sql[r].to_string())
+        .filter(|statement| !(transaction && controls(statement)))
+        .collect()
 }
 
 /// The engine's own dump tool, if it is installed.
@@ -468,6 +495,25 @@ mod tests {
         assert_eq!(copy.tables().unwrap().len(), 3);
         assert_eq!(copy.triggers(&TableInfo::new("parent")).unwrap().len(), 1);
         assert!(copy.indexes(&TableInfo::new("child")).unwrap().iter().any(|i| i.name == "child_parent"));
+    }
+
+    #[test]
+    fn restores_a_dump_that_brings_its_own_transaction() {
+        // As `sqlite3 .dump` writes it.
+        let text = "PRAGMA foreign_keys=OFF;
+BEGIN TRANSACTION;
+CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT);
+INSERT INTO t VALUES(1,'a');
+CREATE TRIGGER t_touch AFTER UPDATE ON t BEGIN SELECT 1; END;
+COMMIT;";
+        let statements = restore_statements(text, Dialect::Sqlite, true);
+        assert_eq!(statements.len(), 4, "{statements:#?}");
+        assert!(statements.iter().any(|s| s.contains("CREATE TRIGGER")));
+        // One at a time, the file's own transaction is kept.
+        assert_eq!(restore_statements(text, Dialect::Sqlite, false).len(), 6);
+        let db = Sqlite::in_memory().unwrap();
+        restore(&db, text, true, |_, _| {}).unwrap();
+        assert_eq!(db.execute("SELECT note FROM t").unwrap().rows.len(), 1);
     }
 
     #[test]

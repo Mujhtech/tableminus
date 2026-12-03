@@ -218,13 +218,14 @@ fn confirm_restore(
     cx: &mut App,
 ) {
     let dialect = db.dialect();
-    let statements: Vec<String> = tm_sql::batches(&sql, dialect).into_iter().map(|r| sql[r].to_string()).collect();
+    // One transaction where DDL rolls back with the rest.
+    let transaction = matches!(dialect, Dialect::Postgres | Dialect::Sqlite | Dialect::DuckDb | Dialect::SqlServer);
+    // What will run, as `tm_dump::restore` splits it.
+    let statements = tm_dump::restore_statements(&sql, dialect, transaction);
     if statements.is_empty() {
         window.push_toast(Toast::warning("The file has no statements"), cx);
         return;
     }
-    // One transaction where DDL rolls back with the rest.
-    let transaction = matches!(dialect, Dialect::Postgres | Dialect::Sqlite | Dialect::DuckDb | Dialect::SqlServer);
     let note = if transaction {
         "Runs in one transaction: if a statement fails, nothing is changed."
     } else {
