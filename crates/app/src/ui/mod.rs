@@ -59,10 +59,12 @@ pub struct AppView {
 }
 
 impl AppView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// The `first` window takes the launch's arguments: `tableminus
+    /// path/to/file.sqlite` opens the file straight away, and a debug
+    /// script runs there. Later windows (⌘N) start on the connections.
+    pub fn new(first: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let view = cx.new(|cx| ConnectionsView::new(window, cx));
-        // `tableminus path/to/file.sqlite` opens the file straight away.
-        if let Some(path) = std::env::args().nth(1) {
+        if let Some(path) = std::env::args().nth(1).filter(|_| first) {
             view.update(cx, |view, cx| view.open_file(path, cx));
         }
         let mut this = Self {
@@ -73,7 +75,7 @@ impl AppView {
             }),
         };
         this.watch_connections(&view, window, cx);
-        if let Some(steps) = dev::script() {
+        if let Some(steps) = dev::script().filter(|_| first) {
             this.run_dev_script(steps, window, cx);
         }
         this
