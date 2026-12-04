@@ -12,6 +12,7 @@ use tm_core::{Database, Value};
 use crate::{
     copy::Kind,
     mysql::{Catalog, Table},
+    run::group,
     types::{self, Casts, MAX_NAME, pg_literal, qualified, quote_my, quote_pg},
 };
 
@@ -184,13 +185,16 @@ pub fn check(
                 parts.push((c.name.clone(), "zero", sum(format!("CAST({q} AS CHAR) LIKE '0000-00-00%'"))));
             }
             if types::is_textual(t) {
-                parts.push((c.name.clone(), "nul", sum(format!("INSTR({q}, CHAR(0)) > 0"))));
+                // In bytes: under MySQL 8's accent-blind collations NUL
+                // matches other characters.
+                parts.push((c.name.clone(), "nul", sum(format!("INSTR(CAST({q} AS BINARY), X'00') > 0"))));
             }
             if types::is_time(t) && !cast {
                 parts.push((c.name.clone(), "time", sum(format!("{q} < '00:00:00' OR {q} > '23:59:59.999999'"))));
             }
             if t.starts_with("enum(") && !types::enum_values(t).iter().any(|v| v.is_empty()) {
-                parts.push((c.name.clone(), "enum", sum(format!("{q} = ''"))));
+                // The marker is the enum's index 0.
+                parts.push((c.name.clone(), "enum", sum(format!("{q} + 0 = 0"))));
             }
             if candidates.contains(&(table.name.clone(), c.name.clone())) && !cast {
                 let bad = if types::is_binary_uuid_shape(t) {
@@ -389,8 +393,8 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
     let mut uuid_kept: BTreeMap<(String, String), String> = BTreeMap::new();
     // Unsigned bigints: BIGINT when the data fits.
     let mut unsigned_fits: BTreeSet<(String, String)> = BTreeSet::new();
-    for group in &grouped {
-        let members: Vec<_> = group.iter().filter_map(|n| column_of(n).map(|(t, c)| (n, t, c))).collect();
+    for nodes in &grouped {
+        let members: Vec<_> = nodes.iter().filter_map(|n| column_of(n).map(|(t, c)| (n, t, c))).collect();
         let casted = |t: &Table, c: &str| cast_of(t, c).is_some();
         if members.iter().any(|(n, t, c)| candidates.contains(*n) && !casted(t, &c.name)) {
             let binary = members.iter().filter(|(_, _, c)| types::is_binary_uuid_shape(&c.column_type)).count();
@@ -401,7 +405,7 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
             } else if binary != 0 && binary != members.len() {
                 Some("its foreign keys mix text and binary UUIDs".to_string())
             } else if bad > 0 {
-                Some(format!("{bad} value{} in its key group aren't UUIDs", if bad == 1 { "" } else { "s" }))
+                Some(format!("{} value{} in its key group aren't UUIDs", group(bad), if bad == 1 { "" } else { "s" }))
             } else {
                 None
             };
@@ -476,7 +480,7 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
             let mut note = None;
             let target_type = match &cast {
                 Some(t) => {
-                    note = Some(format!("cast to {t}"));
+                    note = Some("your override".into());
                     Ok(t.to_uppercase())
                 }
                 None => {
@@ -487,7 +491,7 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
                             values.push(String::new());
                             warn(&mut plan, Some(name), format!(
                                 "{place}: {} row{} hold MySQL's empty marker for an invalid value; '' joins the enum so they copy. Find them with SELECT * FROM {} WHERE {} = ''.",
-                                checked.enum_markers, if checked.enum_markers == 1 { "" } else { "s" }, quote_my(name), quote_my(&c.name)
+                                group(checked.enum_markers), if checked.enum_markers == 1 { "" } else { "s" }, quote_my(name), quote_my(&c.name)
                             ));
                         }
                         if target.enums.contains(&type_name) && !resuming && options.phase != Phase::DataOnly {
@@ -504,14 +508,14 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
                     };
                     let is_uuid = uuid.contains(&node);
                     if is_uuid {
-                        note = Some("UUID: every value is one".into());
+                        note = Some("every value is a UUID".into());
                     } else if let Some(why) = uuid_kept.get(&node) {
-                        note = Some("kept as text".into());
+                        note = Some("not every value is a UUID".into());
                         warn(&mut plan, Some(name), format!("{place} looks like a UUID but stays {}: {why}.", c.column_type));
                     }
                     let fits = unsigned_fits.contains(&node);
                     if fits {
-                        note = Some("BIGINT: every value fits".into());
+                        note = Some("every value fits".into());
                     }
                     types::pg_type(&c.column_type, &enum_type, is_uuid, fits)
                 }
@@ -539,7 +543,7 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
             };
             // What the data says about the copy.
             if checked.zero_dates > 0 {
-                let rows = format!("{} row{}", checked.zero_dates, if checked.zero_dates == 1 { "" } else { "s" });
+                let rows = format!("{} row{}", group(checked.zero_dates), if checked.zero_dates == 1 { "" } else { "s" });
                 if c.nullable {
                     warn(&mut plan, Some(name), format!("{place}: {rows} hold the zero date 0000-00-00, which becomes NULL."));
                 } else {
@@ -550,13 +554,13 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
                 }
             }
             if checked.nul_bytes > 0 && kind == Kind::Text {
-                warn(&mut plan, Some(name), format!("{place}: {} value{} hold NUL bytes, which PostgreSQL text can't; they're dropped.", checked.nul_bytes, if checked.nul_bytes == 1 { "" } else { "s" }));
+                warn(&mut plan, Some(name), format!("{place}: {} value{} hold NUL bytes, which PostgreSQL text can't; they're dropped.", group(checked.nul_bytes), if checked.nul_bytes == 1 { "" } else { "s" }));
             }
             if checked.long_times > 0 {
-                block(&mut plan, Some(name), format!("{place}: {} TIME value{} lie outside a day (MySQL TIME is a duration). Cast it to interval: {place}=interval.", checked.long_times, if checked.long_times == 1 { "" } else { "s" }));
+                block(&mut plan, Some(name), format!("{place}: {} TIME value{} lie outside a day (MySQL TIME is a duration). Cast it to interval: {place}=interval.", group(checked.long_times), if checked.long_times == 1 { "" } else { "s" }));
             }
             if checked.not_booleans > 0 && kind == Kind::Bool {
-                block(&mut plan, Some(name), format!("{place} is tinyint(1) but {} value{} aren't 0 or 1. Cast it: {place}=smallint.", checked.not_booleans, if checked.not_booleans == 1 { "" } else { "s" }));
+                block(&mut plan, Some(name), format!("{place} is tinyint(1) but {} value{} aren't 0 or 1. Cast it: {place}=smallint.", group(checked.not_booleans), if checked.not_booleans == 1 { "" } else { "s" }));
             }
 
             let mut definition = format!("{} {target_type}", quote_pg(&c.name));

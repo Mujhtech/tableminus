@@ -434,10 +434,10 @@ fn copy_table(run: &Run, table: &TablePlan, checkpoint: &mut Checkpoint, save: &
         }
     };
     for (column, count) in table.columns.iter().zip(&changed.nul_bytes).filter(|(_, n)| **n > 0) {
-        run.say(format!("{name}.{}: dropped NUL bytes from {count} value{}.", column.name, if *count == 1 { "" } else { "s" }));
+        run.say(format!("{name}.{}: dropped NUL bytes from {} value{}.", column.name, group(*count), if *count == 1 { "" } else { "s" }));
     }
     for (column, count) in table.columns.iter().zip(&changed.zero_dates).filter(|(_, n)| **n > 0) {
-        run.say(format!("{name}.{}: {count} zero date{} became NULL.", column.name, if *count == 1 { "" } else { "s" }));
+        run.say(format!("{name}.{}: {} zero date{} became NULL.", column.name, group(*count), if *count == 1 { "" } else { "s" }));
     }
     if outcome == Outcome::Stopped {
         run.table(name, |t| t.state = TableState::Waiting);
@@ -447,12 +447,13 @@ fn copy_table(run: &Run, table: &TablePlan, checkpoint: &mut Checkpoint, save: &
     checkpoint.tables.get_mut(name).unwrap().done = true;
     save(checkpoint);
     run.table(name, |t| t.state = TableState::Done);
-    let seconds = began.elapsed().as_secs_f64();
-    run.say(format!(
-        "Copied {name}: {} row{} in {seconds:.1}s.",
-        group(copied_now),
-        if copied_now == 1 { "" } else { "s" }
-    ));
+    let elapsed = began.elapsed();
+    let took = if elapsed.as_secs() == 0 {
+        format!("{} ms", elapsed.as_millis())
+    } else {
+        format!("{:.1}s", elapsed.as_secs_f64())
+    };
+    run.say(format!("Copied {name}: {} row{} in {took}.", group(copied_now), if copied_now == 1 { "" } else { "s" }));
     Ok(Outcome::Finished)
 }
 

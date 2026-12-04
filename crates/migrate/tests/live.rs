@@ -85,7 +85,7 @@ INSERT INTO users (id, email, active, role, bio) VALUES
 INSERT INTO orders (user_id, total, shipped, note, flags, data, raw, at_time, yr, ratio)
 WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2500)
 SELECT CONCAT('2f1c7a52-6e1b-4c1e-9c39-0d9b0f6f1a0', 1 + i % 3), i / 4, IF(i = 7, '0000-00-00 00:00:00', '2024-02-29 13:14:15'),
-  IF(i = 1, 'quote '' tab \t backslash \\ end', CONCAT('order ', i)), IF(i % 2 = 0, 'gift,rush', NULL),
+  IF(i = 1, 'quote '' tab \t backslash \\ end', CONCAT('order — ', i)), IF(i % 2 = 0, 'gift,rush', NULL),
   JSON_OBJECT('n', i, 'tags', JSON_ARRAY('a', 'b')), UNHEX('00FF10'), '12:30:00', 2024, i / 3
 FROM n;
 INSERT INTO items (order_id, sku, qty)
@@ -118,6 +118,7 @@ fn migrates_and_resumes() {
     let warnings: Vec<&str> = plan.warnings().map(|w| w.text.as_str()).collect();
     assert!(warnings.iter().any(|w| w.contains("orders.shipped") && w.contains("zero date")), "{warnings:#?}");
     assert!(warnings.iter().any(|w| w.contains("users.bio") && w.contains("NUL")), "{warnings:#?}");
+    assert!(!warnings.iter().any(|w| w.contains("orders.note")), "an em dash isn't a NUL byte: {warnings:#?}");
     assert!(warnings.iter().any(|w| w.contains("users.role") && w.contains("empty marker")), "{warnings:#?}");
     assert!(warnings.iter().any(|w| w.contains("Views")), "{warnings:#?}");
 
