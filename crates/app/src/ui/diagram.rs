@@ -6,6 +6,11 @@
 //! Drag a card to move it (where it goes is kept for the database), drag
 //! the background or scroll to pan, pinch or ⌘-scroll to zoom. Hovering or
 //! selecting a table brings out its links; a double-click opens it.
+//!
+//! The board is painted, not laid out: a drag redraws every card each
+//! frame, and hundreds of cards of a dozen rows each are too many elements
+//! for that. Each card's text is cut to fit once, when the tables are read;
+//! zoomed out too far to read, rows are drawn as bars.
 
 use std::{
     cell::Cell,
@@ -41,6 +46,18 @@ use crate::state::AppState;
 const MAX_TABLES: usize = 400;
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 2.;
+/// Below this zoom the rows' text is too small to read, and drawn as bars.
+const READABLE_ROWS: f32 = 0.5;
+/// And below this, the tables' names.
+const READABLE_NAMES: f32 = 0.3;
+/// Card text sizes at 100%.
+const NAME_SIZE: f32 = 13.;
+const COLUMN_SIZE: f32 = 12.;
+const TYPE_SIZE: f32 = 11.;
+/// A card's side padding, its icon column and the gap after it.
+const PAD: f32 = 10.;
+const ICON: f32 = 12.;
+const GAP: f32 = 6.;
 
 pub enum DiagramEvent {
     OpenTable(TableInfo),
@@ -51,6 +68,49 @@ pub enum DiagramEvent {
 impl EventEmitter<DiagramEvent> for DiagramTab {}
 
 type Loaded = Vec<(TableInfo, Vec<ColumnInfo>, Vec<ForeignKey>)>;
+
+/// A card's text, cut to fit its width at 100% (text widths scale with
+/// the zoom, so it fits at any).
+struct CardText {
+    name: SharedString,
+    /// The name's width at 100%, for its bar when zoomed out.
+    name_width: f32,
+    rows: Vec<RowText>,
+}
+
+struct RowText {
+    name: SharedString,
+    name_width: f32,
+    data_type: SharedString,
+    type_width: f32,
+    primary_key: bool,
+    foreign_key: bool,
+}
+
+/// A card as one frame draws it.
+struct CardPaint {
+    text: Rc<CardText>,
+    /// Its top left, in the view's points.
+    at: Point<Pixels>,
+    width: f32,
+    height: f32,
+    active: bool,
+    dim: bool,
+    /// Rows at the ends of the focused table's links.
+    linked: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    background: Hsla,
+    header: Hsla,
+    active_header: Hsla,
+    border: Hsla,
+    primary: Hsla,
+    foreground: Hsla,
+    muted: Hsla,
+    key: Hsla,
+}
 
 enum Drag {
     /// The background: the view moves.
@@ -78,6 +138,9 @@ pub struct DiagramTab {
     /// Tables of the schema beyond [`MAX_TABLES`].
     left_out: usize,
     diagram: Diagram,
+    /// Each card's text, cut to fit, in the font it was measured in.
+    texts: Vec<Rc<CardText>>,
+    texts_font: SharedString,
     positions: Vec<(f32, f32)>,
     /// Drawing order: the last on top.
     order: Vec<usize>,
@@ -123,6 +186,8 @@ impl DiagramTab {
             loaded: HashMap::new(),
             left_out: 0,
             diagram: Diagram::default(),
+            texts: vec![],
+            texts_font: SharedString::default(),
             positions: vec![],
             order: vec![],
             loading: None,
@@ -262,6 +327,7 @@ impl DiagramTab {
             return;
         };
         self.diagram = Diagram::new(loaded.as_ref().clone());
+        self.texts.clear();
         self.positions = self.diagram.arrange();
         let saved = AppState::store(cx).ui_state().diagram_positions.remove(&self.place).unwrap_or_default();
         for (table, position) in self.diagram.tables.iter().zip(self.positions.iter_mut()) {
@@ -680,100 +746,89 @@ impl DiagramTab {
             )
     }
 
-    /// `related`: the focused table and those linked to it, when it has
-    /// links; the others are dimmed.
-    fn render_card(
-        &self,
-        ix: usize,
-        focus: Option<usize>,
-        related: Option<&BTreeSet<usize>>,
-        ends: &[(usize, usize)],
-        cx: &App,
-    ) -> AnyElement {
-        let theme = cx.theme();
+    /// Cut each card's text to fit, once per diagram and font.
+    fn measure_texts(&mut self, cx: &App) {
+        let family = cx.theme().font_family.clone();
+        if self.texts.len() == self.diagram.tables.len() && self.texts_font == family {
+            return;
+        }
+        let text_system = cx.text_system().clone();
+        let regular = font(family.clone());
+        let semibold = Font { weight: FontWeight::SEMIBOLD, ..regular.clone() };
+        let medium = Font { weight: FontWeight::MEDIUM, ..regular.clone() };
+        let width_of = |text: &str, font: &Font, size: f32| -> f32 {
+            let id = text_system.resolve_font(font);
+            text.chars().map(|c| text_system.advance(id, px(size), c).map(|a| f32::from(a.width)).unwrap_or(0.)).sum()
+        };
+        let fit = |text: &str, font: &Font, size: f32, room: f32| -> (SharedString, f32) {
+            let width = width_of(text, font, size);
+            if width <= room {
+                return (SharedString::from(text.to_string()), width);
+            }
+            let run = TextRun {
+                len: text.len(),
+                font: font.clone(),
+                color: Hsla::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let mut wrapper = text_system.line_wrapper(font.clone(), px(size));
+            let (cut, _) = wrapper.truncate_line(text.to_string().into(), px(room.max(0.)), "…", &[run], TruncateFrom::End);
+            (cut, room)
+        };
+        self.texts = self
+            .diagram
+            .tables
+            .iter()
+            .map(|table| {
+                let w = table.width;
+                let (name, name_width) = fit(&table.info.name, &semibold, NAME_SIZE, w - 2. * PAD - NAME_SIZE - GAP);
+                let rows = table
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        let (data_type, type_width) = fit(&c.data_type.to_lowercase(), &regular, TYPE_SIZE, w * 0.45);
+                        let room = w - 2. * PAD - ICON - 2. * GAP - type_width;
+                        let (name, name_width) = fit(&c.name, if c.primary_key { &medium } else { &regular }, COLUMN_SIZE, room);
+                        RowText { name, name_width, data_type, type_width, primary_key: c.primary_key, foreign_key: c.foreign_key }
+                    })
+                    .collect();
+                Rc::new(CardText { name, name_width, rows })
+            })
+            .collect();
+        self.texts_font = family;
+    }
+
+    /// The cards in view, bottom first. `related`: the focused table and
+    /// those linked to it, when it has links; the others are dimmed.
+    fn cards(&self, focus: Option<usize>, related: Option<&BTreeSet<usize>>, ends: &[(usize, usize)]) -> Vec<CardPaint> {
         let z = self.zoom;
-        let table = &self.diagram.tables[ix];
-        let (x, y) = self.positions[ix];
-        let active = focus == Some(ix);
-        let dim = related.is_some_and(|r| !r.contains(&ix));
-        let s = |v: f32| px(v * z);
-        v_flex()
-            .absolute()
-            .left(self.pan.x + s(x))
-            .top(self.pan.y + s(y))
-            .w(s(table.width))
-            .h(s(table.height()))
-            .overflow_hidden()
-            .rounded(s(8.))
-            .border_1()
-            .border_color(if active { theme.primary } else { theme.border })
-            .bg(theme.background)
-            .shadow_sm()
-            .when(dim, |this| this.opacity(0.35))
-            .child(
-                h_flex()
-                    .h(s(HEADER))
-                    .flex_shrink_0()
-                    .px(s(10.))
-                    .gap(s(6.))
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .bg(if active { theme.primary.opacity(0.12) } else { theme.secondary })
-                    .text_size(s(13.))
-                    .font_semibold()
-                    .child(Icon::new(IconName::Table).size(s(13.)).text_color(theme.primary))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(table.info.name.clone()),
-                    ),
-            )
-            .children(table.columns.iter().enumerate().map(|(c, column)| {
-                let linked = ends.contains(&(ix, c));
-                h_flex()
-                    .h(s(ROW))
-                    .flex_shrink_0()
-                    .px(s(10.))
-                    .gap(s(6.))
-                    .text_size(s(12.))
-                    .when(linked, |this| this.bg(theme.primary.opacity(0.1)))
-                    .child(
-                        div().w(s(12.)).flex_shrink_0().map(|this| {
-                            if column.primary_key {
-                                this.child(Icon::new(IconName::KeyRound).size(s(11.)).text_color(theme.warning))
-                            } else if column.foreign_key {
-                                this.child(Icon::new(IconName::Link).size(s(11.)).text_color(theme.primary))
-                            } else {
-                                this
-                            }
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .when(column.primary_key, |this| this.font_medium())
-                            .child(column.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .max_w(s(table.width * 0.45))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(s(11.))
-                            .text_color(theme.muted_foreground)
-                            .child(column.data_type.to_lowercase()),
-                    )
-            }))
-            .into_any_element()
+        let size = self.viewport.get().size;
+        // Before the first frame the view's size is unknown: draw them all.
+        let (vw, vh) = if size.width > px(0.) { (f32::from(size.width), f32::from(size.height)) } else { (f32::MAX, f32::MAX) };
+        self.order
+            .iter()
+            .filter_map(|&ix| {
+                let table = &self.diagram.tables[ix];
+                let (x, y) = self.positions[ix];
+                let at = point(self.pan.x + px(x * z), self.pan.y + px(y * z));
+                let (width, height) = (table.width, table.height());
+                let (sx, sy) = (f32::from(at.x), f32::from(at.y));
+                if sx > vw || sy > vh || sx + width * z < 0. || sy + height * z < 0. {
+                    return None;
+                }
+                Some(CardPaint {
+                    text: self.texts.get(ix)?.clone(),
+                    at,
+                    width,
+                    height,
+                    active: focus == Some(ix),
+                    dim: related.is_some_and(|r| !r.contains(&ix)),
+                    linked: ends.iter().filter(|(t, _)| *t == ix).map(|(_, c)| *c).collect(),
+                })
+            })
+            .collect()
     }
 
     /// The links, as the canvas draws them: in the view's points, each end
@@ -810,7 +865,8 @@ struct Edge {
 /// Draw the links: a curve between the facing sides, a crow's foot where
 /// it leaves the referencing table, bars (or a bar and a ring, when the
 /// key may be NULL) where it meets the referenced one.
-fn paint_edges(origin: Point<Pixels>, edges: &[Edge], zoom: f32, colors: (Hsla, Hsla, Hsla), window: &mut Window) {
+fn paint_edges(view: Bounds<Pixels>, edges: &[Edge], zoom: f32, colors: (Hsla, Hsla, Hsla), window: &mut Window) {
+    let origin = view.origin;
     let (normal, lit, dim) = colors;
     // The ends stay legible zoomed out, and not heavy zoomed in.
     let z = |v: f32| px(v * zoom.clamp(0.8, 1.25));
@@ -822,6 +878,13 @@ fn paint_edges(origin: Point<Pixels>, edges: &[Edge], zoom: f32, colors: (Hsla, 
         let a = point(from.x + stub * fs, from.y);
         let b = point(to.x + stub * ts, to.y);
         let reach = ((b.x - a.x).abs() / 2.).max(z(50.)) + if fs == ts { (b.y - a.y).abs() * 0.15 } else { px(0.) };
+        // The curve stays within its ends and control points.
+        let xs = [from.x, to.x, a.x + reach * fs, b.x + reach * ts];
+        let (low, high) = (from.y.min(to.y), from.y.max(to.y));
+        let (left, right) = (xs.iter().copied().fold(from.x, Pixels::min), xs.iter().copied().fold(from.x, Pixels::max));
+        if right < view.left() || left > view.right() || high + z(8.) < view.top() || low - z(8.) > view.bottom() {
+            continue;
+        }
         let mut line = PathBuilder::stroke(width);
         line.move_to(from);
         line.line_to(a);
@@ -861,6 +924,144 @@ fn paint_edges(origin: Point<Pixels>, edges: &[Edge], zoom: f32, colors: (Hsla, 
     }
 }
 
+/// The card fonts: regular, medium (keys) and semibold (names).
+struct Fonts {
+    regular: Font,
+    medium: Font,
+    semibold: Font,
+}
+
+impl Fonts {
+    fn new(family: SharedString) -> Self {
+        let regular = font(family);
+        Self {
+            medium: Font { weight: FontWeight::MEDIUM, ..regular.clone() },
+            semibold: Font { weight: FontWeight::SEMIBOLD, ..regular.clone() },
+            regular,
+        }
+    }
+}
+
+/// One line of text, its left edge at `x`, centred in a band `height` tall
+/// from `top`; or, right-aligned, its right edge at `x`.
+#[allow(clippy::too_many_arguments)]
+fn paint_text(
+    text: &SharedString,
+    font: &Font,
+    size: Pixels,
+    color: Hsla,
+    (x, top, height): (Pixels, Pixels, Pixels),
+    right: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let run = TextRun {
+        len: text.len(),
+        font: font.clone(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window.text_system().shape_line(text.clone(), size, &[run], None);
+    let x = if right { x - line.width } else { x };
+    line.paint(point(x, top), height, TextAlign::Left, None, window, cx).ok();
+}
+
+/// A bar standing for text too small to read.
+fn paint_bar(x: Pixels, middle: Pixels, width: Pixels, height: Pixels, color: Hsla, window: &mut Window) {
+    let bounds = Bounds::new(point(x, middle - height / 2.), size(width, height));
+    window.paint_quad(quad(bounds, height / 2., color, px(0.), transparent_black(), BorderStyle::Solid));
+}
+
+/// A card: its shadow, body, title bar, rows, and border on top.
+fn paint_card(
+    card: &CardPaint,
+    origin: Point<Pixels>,
+    zoom: f32,
+    palette: &Palette,
+    fonts: &Fonts,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let s = |v: f32| px(v * zoom);
+    let alpha = if card.dim { 0.35 } else { 1. };
+    let c = |color: Hsla| color.opacity(alpha);
+    let corner = origin + card.at;
+    let (left, top, width) = (corner.x, corner.y, s(card.width));
+    let right = left + width;
+    let bounds = Bounds::new(corner, size(width, s(card.height)));
+    let radius = s(8.);
+    if !card.dim && zoom >= READABLE_NAMES {
+        let shadow = BoxShadow {
+            color: hsla(0., 0., 0., 0.08),
+            offset: point(px(0.), s(1.)),
+            blur_radius: s(3.),
+            spread_radius: px(0.),
+            inset: false,
+        };
+        window.paint_drop_shadows(bounds, Corners::all(radius), &[shadow]);
+    }
+    window.paint_quad(quad(bounds, radius, c(palette.background), px(0.), transparent_black(), BorderStyle::Solid));
+    let header = Bounds::new(corner, size(width, s(HEADER)));
+    let rounded_top = Corners { top_left: radius, top_right: radius, bottom_left: px(0.), bottom_right: px(0.) };
+    let header_color = if card.active { palette.active_header } else { palette.header };
+    window.paint_quad(quad(header, rounded_top, c(header_color), px(0.), transparent_black(), BorderStyle::Solid));
+    window.paint_quad(fill(Bounds::new(point(left, top + s(HEADER) - px(1.)), size(width, px(1.))), c(palette.border)));
+    for &row in &card.linked {
+        let band = Bounds::new(point(left + px(1.), top + s(HEADER + ROW * row as f32)), size(width - px(2.), s(ROW)));
+        window.paint_quad(fill(band, c(palette.primary.opacity(0.1))));
+    }
+    let icon = |path: SharedString, at: Point<Pixels>, side: Pixels, color: Hsla, window: &mut Window, cx: &mut App| {
+        window.paint_svg(Bounds::new(at, size(side, side)), path, None, TransformationMatrix::unit(), color, cx).ok();
+    };
+    // The title bar.
+    let text = &card.text;
+    let name_x = left + s(PAD + NAME_SIZE + GAP);
+    if zoom >= READABLE_NAMES {
+        let side = s(NAME_SIZE);
+        icon(IconName::Table.path(), point(left + s(PAD), top + (s(HEADER) - side) / 2.), side, c(palette.primary), window, cx);
+        paint_text(&text.name, &fonts.semibold, s(NAME_SIZE), c(palette.foreground), (name_x, top, s(HEADER)), false, window, cx);
+    } else {
+        let bar = s(text.name_width).min(right - s(PAD) - name_x);
+        paint_bar(left + s(PAD), top + s(HEADER / 2.), bar + s(NAME_SIZE + GAP), s(9.), c(palette.foreground.opacity(0.3)), window);
+    }
+    // The rows.
+    let readable = zoom >= READABLE_ROWS;
+    for (ix, row) in text.rows.iter().enumerate() {
+        let row_top = top + s(HEADER + ROW * ix as f32);
+        let middle = row_top + s(ROW / 2.);
+        let name_x = left + s(PAD + ICON + GAP);
+        if readable {
+            let side = s(11.);
+            let at = point(left + s(PAD + 0.5), middle - side / 2.);
+            if row.primary_key {
+                icon(IconName::KeyRound.path(), at, side, c(palette.key), window, cx);
+            } else if row.foreign_key {
+                icon(IconName::Link.path(), at, side, c(palette.primary), window, cx);
+            }
+            let font = if row.primary_key { &fonts.medium } else { &fonts.regular };
+            let band = |x: Pixels| (x, row_top, s(ROW));
+            paint_text(&row.name, font, s(COLUMN_SIZE), c(palette.foreground), band(name_x), false, window, cx);
+            let (muted, at) = (c(palette.muted), band(right - s(PAD)));
+            paint_text(&row.data_type, &fonts.regular, s(TYPE_SIZE), muted, at, true, window, cx);
+        } else {
+            let color = if row.primary_key {
+                palette.key.opacity(0.55)
+            } else if row.foreign_key {
+                palette.primary.opacity(0.4)
+            } else {
+                palette.foreground.opacity(0.2)
+            };
+            let bar = s(7.);
+            paint_bar(left + s(PAD), middle, s(ICON + GAP) + s(row.name_width), bar, c(color), window);
+            paint_bar(right - s(PAD + row.type_width), middle, s(row.type_width), bar, c(palette.muted.opacity(0.18)), window);
+        }
+    }
+    let border = if card.active { palette.primary } else { palette.border };
+    window.paint_quad(quad(bounds, radius, transparent_black(), px(1.), c(border), BorderStyle::Solid));
+}
+
 /// The dots of the drawing board, moving with it.
 fn paint_dots(bounds: Bounds<Pixels>, pan: Point<Pixels>, zoom: f32, color: Hsla, window: &mut Window) {
     if zoom < 0.35 {
@@ -891,6 +1092,7 @@ impl Focusable for DiagramTab {
 
 impl Render for DiagramTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.measure_texts(cx);
         if self.fit_pending && self.loading.is_none() && !self.diagram.tables.is_empty() {
             if self.viewport.get().size.width > px(0.) {
                 self.fit(cx);
@@ -938,17 +1140,18 @@ impl Render for DiagramTab {
                 r.extend(focus);
                 r
             });
-            // Cards outside the view are not drawn.
-            let size = self.viewport.get().size;
-            let (vw, vh) = (f32::from(size.width).max(2000.), f32::from(size.height).max(1400.));
-            let visible = |ix: &usize| {
-                let (x, y) = self.positions[*ix];
-                let t = &self.diagram.tables[*ix];
-                let (sx, sy) = (f32::from(self.pan.x) + x * self.zoom, f32::from(self.pan.y) + y * self.zoom);
-                sx < vw && sy < vh && sx + t.width * self.zoom > 0. && sy + t.height() * self.zoom > 0.
+            let cards = self.cards(focus, related.as_ref(), &ends);
+            let palette = Palette {
+                background: theme.background,
+                header: theme.secondary,
+                active_header: theme.primary.opacity(0.12),
+                border: theme.border,
+                primary: theme.primary,
+                foreground: theme.foreground,
+                muted: theme.muted_foreground,
+                key: theme.warning,
             };
-            let cards: Vec<AnyElement> =
-                self.order.iter().filter(|ix| visible(ix)).map(|&ix| self.render_card(ix, focus, related.as_ref(), &ends, cx)).collect();
+            let fonts = Fonts::new(self.texts_font.clone());
             let edges = self.edges(focus);
             let viewport = self.viewport.clone();
             let (pan, zoom) = (self.pan, self.zoom);
@@ -972,15 +1175,17 @@ impl Render for DiagramTab {
                 .child(
                     canvas(
                         move |bounds, _, _| viewport.set(bounds),
-                        move |bounds, _, window, _| {
+                        move |bounds, _, window, cx| {
                             paint_dots(bounds, pan, zoom, dots, window);
-                            paint_edges(bounds.origin, &edges, zoom, colors, window);
+                            paint_edges(bounds, &edges, zoom, colors, window);
+                            for card in &cards {
+                                paint_card(card, bounds.origin, zoom, &palette, &fonts, window, cx);
+                            }
                         },
                     )
                     .absolute()
                     .size_full(),
                 )
-                .children(cards)
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, event, window, cx| this.mouse_down(event, window, cx)))
                 .on_mouse_move(cx.listener(|this, event, _, cx| this.mouse_move(event, cx)))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_drag(cx)))
