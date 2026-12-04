@@ -1,0 +1,228 @@
+//! A migration between real servers. Run with throwaway MySQL 8 and
+//! PostgreSQL servers (root without a password; postgres/postgres):
+//!
+//! ```sh
+//! TM_LIVE_MYSQL_PORT=33061 TM_LIVE_PG_PORT=54321 cargo test -p tm-migrate --test live -- --ignored
+//! ```
+//!
+//! MariaDB 10.6+ works in MySQL's place.
+
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+use tm_core::{ConnectionConfig, Database, Driver, Value};
+use tm_migrate::{Checkpoint, Options, Outcome, Run, Status, run::run};
+
+fn port(name: &str) -> u16 {
+    std::env::var(name).unwrap_or_else(|_| panic!("set {name}")).parse().unwrap()
+}
+
+fn mysql(database: &str) -> std::sync::Arc<dyn Database> {
+    let mut config = ConnectionConfig::new(Driver::Mysql);
+    config.host = "127.0.0.1".into();
+    config.port = port("TM_LIVE_MYSQL_PORT");
+    config.user = "root".into();
+    config.database = database.into();
+    tm_connect::connect(&config).unwrap()
+}
+
+fn postgres() -> std::sync::Arc<dyn Database> {
+    let mut config = ConnectionConfig::new(Driver::Postgres);
+    config.host = "127.0.0.1".into();
+    config.port = port("TM_LIVE_PG_PORT");
+    config.user = "postgres".into();
+    config.password = "postgres".into();
+    config.database = "postgres".into();
+    tm_connect::connect(&config).unwrap()
+}
+
+fn one(db: &dyn Database, sql: &str) -> Value {
+    db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e:#}")).rows.remove(0).remove(0)
+}
+
+const FIXTURE: &str = r#"
+SET SESSION sql_mode = '';
+CREATE TABLE users (
+  id CHAR(36) PRIMARY KEY,
+  email VARCHAR(255) NOT NULL,
+  active TINYINT(1) NOT NULL DEFAULT 1,
+  role ENUM('admin','user') NOT NULL DEFAULT 'user',
+  bio TEXT,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY email (email(20))
+) COMMENT='people who buy';
+CREATE TABLE orders (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  user_id CHAR(36) NOT NULL,
+  total DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+  shipped DATETIME NULL,
+  note VARCHAR(100) COMMENT 'free text',
+  flags SET('gift','rush'),
+  data JSON,
+  raw VARBINARY(8),
+  at_time TIME,
+  yr YEAR,
+  ratio DOUBLE,
+  KEY user_id (user_id),
+  CONSTRAINT orders_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+) AUTO_INCREMENT = 10;
+CREATE TABLE items (
+  order_id BIGINT UNSIGNED NOT NULL,
+  sku VARCHAR(20) NOT NULL,
+  qty INT NOT NULL,
+  PRIMARY KEY (order_id, sku),
+  CONSTRAINT items_order FOREIGN KEY (order_id) REFERENCES orders (id)
+);
+CREATE TABLE log (line TEXT, at DATETIME);
+CREATE VIEW totals AS SELECT user_id, SUM(total) AS t FROM orders GROUP BY user_id;
+INSERT INTO users (id, email, active, role, bio) VALUES
+  ('2f1c7a52-6e1b-4c1e-9c39-0d9b0f6f1a01', 'ada@example.com', 1, 'admin', 'tab\there\nnew line, back\\slash, it''s ✓ 🦀'),
+  ('2f1c7a52-6e1b-4c1e-9c39-0d9b0f6f1a02', 'bob@example.com', 0, 'user', CONCAT('nul', CHAR(0), 'byte')),
+  ('2f1c7a52-6e1b-4c1e-9c39-0d9b0f6f1a03', 'cy@example.com', 1, '', NULL);
+INSERT INTO orders (user_id, total, shipped, note, flags, data, raw, at_time, yr, ratio)
+WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2500)
+SELECT CONCAT('2f1c7a52-6e1b-4c1e-9c39-0d9b0f6f1a0', 1 + i % 3), i / 4, IF(i = 7, '0000-00-00 00:00:00', '2024-02-29 13:14:15'),
+  IF(i = 1, 'quote '' tab \t backslash \\ end', CONCAT('order ', i)), IF(i % 2 = 0, 'gift,rush', NULL),
+  JSON_OBJECT('n', i, 'tags', JSON_ARRAY('a', 'b')), UNHEX('00FF10'), '12:30:00', 2024, i / 3
+FROM n;
+INSERT INTO items (order_id, sku, qty)
+WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 900)
+SELECT 10 + i % 300, CONCAT(CHAR(65 + i % 3), '-', i), i FROM n;
+INSERT INTO log (line, at)
+WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1234)
+SELECT CONCAT('line ', i), NOW() FROM n;
+"#;
+
+#[test]
+#[ignore = "needs MySQL and PostgreSQL servers"]
+fn migrates_and_resumes() {
+    let admin = mysql("");
+    admin.execute("DROP DATABASE IF EXISTS tm_live").unwrap();
+    admin.execute("CREATE DATABASE tm_live CHARACTER SET utf8mb4").unwrap();
+    let source = mysql("tm_live");
+    let mariadb = matches!(one(source.as_ref(), "SELECT VERSION()"), Value::Text(v) if v.to_lowercase().contains("mariadb"));
+    source
+        .execute(if mariadb { "SET SESSION max_recursive_iterations = 10000" } else { "SET SESSION cte_max_recursion_depth = 10000" })
+        .unwrap();
+    source.execute(FIXTURE).unwrap();
+    let target = postgres();
+    target.execute("DROP SCHEMA IF EXISTS shop CASCADE").unwrap();
+
+    let options = Options { schema: "shop".into(), batch_size: 100, ..Default::default() };
+    let plan = tm_migrate::prepare(source.as_ref(), target.as_ref(), &options, false, &mut |_, _, _| {}).unwrap();
+    let blockers: Vec<_> = plan.blockers().collect();
+    assert!(blockers.is_empty(), "{blockers:#?}");
+    let warnings: Vec<&str> = plan.warnings().map(|w| w.text.as_str()).collect();
+    assert!(warnings.iter().any(|w| w.contains("orders.shipped") && w.contains("zero date")), "{warnings:#?}");
+    assert!(warnings.iter().any(|w| w.contains("users.bio") && w.contains("NUL")), "{warnings:#?}");
+    assert!(warnings.iter().any(|w| w.contains("users.role") && w.contains("empty marker")), "{warnings:#?}");
+    assert!(warnings.iter().any(|w| w.contains("Views")), "{warnings:#?}");
+
+    // Stop part way through orders, then resume.
+    let (stop, status) = (AtomicBool::new(false), Mutex::new(Status::default()));
+    let job = Run { source: source.as_ref(), target: target.as_ref(), plan: &plan, stop: &stop, status: &status };
+    let mut checkpoint = Checkpoint::default();
+    let outcome = run(&job, &mut checkpoint, &mut |c| {
+        if c.tables.get("orders").is_some_and(|t| t.copied >= 700) {
+            stop.store(true, Ordering::SeqCst);
+        }
+    })
+    .unwrap();
+    assert_eq!(outcome, Outcome::Stopped);
+    let saved = serde_json::to_string(&checkpoint).unwrap();
+    let mut checkpoint: Checkpoint = serde_json::from_str(&saved).unwrap();
+    assert!(checkpoint.tables["orders"].copied >= 700 && !checkpoint.tables["orders"].done);
+
+    let source = mysql("tm_live");
+    let target = postgres();
+    let plan = tm_migrate::prepare(source.as_ref(), target.as_ref(), &checkpoint.options, true, &mut |_, _, _| {}).unwrap();
+    let stop = AtomicBool::new(false);
+    let job = Run { source: source.as_ref(), target: target.as_ref(), plan: &plan, stop: &stop, status: &status };
+    assert_eq!(run(&job, &mut checkpoint, &mut |_| {}).unwrap(), Outcome::Finished);
+    let status = status.lock().unwrap();
+    assert!(!status.log.iter().any(|l| l.error), "{:#?}", status.log);
+
+    let pg = target.as_ref();
+    for (table, rows) in [("users", 3), ("orders", 2500), ("items", 900), ("log", 1234)] {
+        assert_eq!(one(pg, &format!("SELECT count(*) FROM shop.{table}")), Value::Int(rows), "{table}");
+    }
+    let column_type = |table: &str, column: &str| {
+        one(pg, &format!("SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'shop.{table}'::regclass AND attname = '{column}'"))
+    };
+    assert_eq!(column_type("users", "id"), Value::from("uuid"));
+    assert_eq!(column_type("orders", "user_id"), Value::from("uuid"));
+    assert_eq!(column_type("orders", "id"), Value::from("bigint"));
+    assert_eq!(column_type("users", "active"), Value::from("boolean"));
+    assert_eq!(column_type("orders", "data"), Value::from("jsonb"), "MariaDB's JSON is LONGTEXT and a check");
+    assert_eq!(
+        one(pg, "SELECT bio FROM shop.users WHERE email = 'ada@example.com'"),
+        Value::from("tab\there\nnew line, back\\slash, it's ✓ 🦀")
+    );
+    assert_eq!(one(pg, "SELECT bio FROM shop.users WHERE email = 'bob@example.com'"), Value::from("nulbyte"));
+    assert_eq!(one(pg, "SELECT role::text FROM shop.users WHERE email = 'cy@example.com'"), Value::from(""));
+    assert_eq!(one(pg, "SELECT note FROM shop.orders WHERE id = 10"), Value::from("quote ' tab \t backslash \\ end"));
+    assert_eq!(one(pg, "SELECT shipped IS NULL FROM shop.orders WHERE id = 16"), Value::Bool(true));
+    assert_eq!(one(pg, "SELECT encode(raw, 'hex') FROM shop.orders WHERE id = 10"), Value::from("00ff10"));
+    assert_eq!(one(pg, "SELECT data->>'n' FROM shop.orders WHERE id = 11"), Value::from("2"));
+    assert_eq!(one(pg, "SELECT flags FROM shop.orders WHERE id = 11"), Value::from("gift,rush"));
+    // Keys, indexes, comments and the identity.
+    assert_eq!(one(pg, "SELECT count(*) FROM pg_constraint WHERE connamespace = 'shop'::regnamespace AND contype = 'f'"), Value::Int(2));
+    assert_eq!(one(pg, "SELECT count(*) FROM pg_indexes WHERE schemaname = 'shop' AND indexname = 'users_email'"), Value::Int(1));
+    assert_eq!(one(pg, "SELECT obj_description('shop.users'::regclass)"), Value::from("people who buy"));
+    // The identity goes on where MySQL's AUTO_INCREMENT would (which
+    // allocates in blocks for INSERT … SELECT, past the last id).
+    let _ = source.execute("SET SESSION information_schema_stats_expiry = 0");
+    let next = one(source.as_ref(), "SELECT AUTO_INCREMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'tm_live' AND TABLE_NAME = 'orders'");
+    assert!(matches!(next, Value::Int(n) if n >= 2510), "{next:?}");
+    assert_eq!(one(pg, "INSERT INTO shop.orders (user_id) VALUES ('2f1c7a52-6e1b-4c1e-9c39-0d9b0f6f1a01') RETURNING id"), next);
+    let manual = tm_migrate::run::manual_sql(&plan, &status);
+    assert!(manual.contains("CREATE TRIGGER"), "{manual}");
+    // The trigger written for ON UPDATE CURRENT_TIMESTAMP runs, and works.
+    let trigger = plan.manual.iter().find(|m| m.sql.contains("CREATE TRIGGER")).unwrap();
+    pg.execute(&trigger.sql).unwrap_or_else(|e| panic!("{}: {e:#}", trigger.sql));
+    pg.execute("UPDATE shop.users SET updated_at = '2000-01-01', created_at = '2000-01-01'").unwrap();
+    pg.execute("UPDATE shop.users SET email = 'ada@example.org' WHERE email = 'ada@example.com'").unwrap();
+    assert_eq!(one(pg, "SELECT updated_at > created_at FROM shop.users WHERE email = 'ada@example.org'"), Value::Bool(true));
+    assert_eq!(one(pg, "SELECT updated_at = created_at FROM shop.users WHERE email = 'bob@example.com'"), Value::Bool(true));
+
+    admin.execute("DROP DATABASE tm_live").unwrap();
+    pg.execute("DROP SCHEMA shop CASCADE").unwrap();
+}
+
+#[test]
+#[ignore = "needs MySQL and PostgreSQL servers"]
+fn copies_a_large_table() {
+    let admin = mysql("");
+    admin.execute("DROP DATABASE IF EXISTS tm_large").unwrap();
+    admin.execute("CREATE DATABASE tm_large").unwrap();
+    let source = mysql("tm_large");
+    source
+        .execute(
+            "CREATE TABLE big (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(40), amount DECIMAL(12,2), at DATETIME);
+             INSERT INTO big (name, amount, at) VALUES ('a', 1.5, '2024-01-01 00:00:00');",
+        )
+        .unwrap();
+    for _ in 0..18 {
+        source.execute("INSERT INTO big (name, amount, at) SELECT CONCAT('name ', id), id / 7, NOW() FROM big").unwrap();
+    }
+    let rows = match one(source.as_ref(), "SELECT COUNT(*) FROM big") {
+        Value::Int(n) => n,
+        other => panic!("{other:?}"),
+    };
+    let target = postgres();
+    target.execute("DROP SCHEMA IF EXISTS large CASCADE").unwrap();
+    let options = Options { schema: "large".into(), ..Default::default() };
+    let plan = tm_migrate::prepare(source.as_ref(), target.as_ref(), &options, false, &mut |_, _, _| {}).unwrap();
+    let (stop, status) = (AtomicBool::new(false), Mutex::new(Status::default()));
+    let job = Run { source: source.as_ref(), target: target.as_ref(), plan: &plan, stop: &stop, status: &status };
+    let started = std::time::Instant::now();
+    assert_eq!(run(&job, &mut Checkpoint::default(), &mut |_| {}).unwrap(), Outcome::Finished);
+    let seconds = started.elapsed().as_secs_f64();
+    eprintln!("{rows} rows in {seconds:.2}s: {:.0} rows/s", rows as f64 / seconds);
+    assert_eq!(one(target.as_ref(), "SELECT count(*) FROM large.big"), Value::Int(rows));
+    admin.execute("DROP DATABASE tm_large").unwrap();
+    target.execute("DROP SCHEMA large CASCADE").unwrap();
+}

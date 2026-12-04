@@ -9,3 +9,7 @@ license.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 tm-core.workspace = true
+
+[dev-dependencies]
+tm-connect = { path = "../connect", default-features = false, features = ["mysql", "postgres"] }
+serde_json.workspace = true
