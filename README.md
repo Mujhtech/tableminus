@@ -84,7 +84,10 @@ Steps are separated by `;` and run a moment apart:
   `import:CSV_PATH` (the open table's import dialog), `export:csv,all,PATH`
   (Save in its export dialog; `page` for the rows shown; any format's
   extension), `backup` (the dialog), `backup-to:PATH` and `restore:PATH`
-  (without the dialogs), and `newtable`.
+  (without the dialogs), `newtable`, and on MySQL `migrate[:TARGET]`
+  (Migrate to PostgreSQL, into the saved connection TARGET),
+  `migrate-check`, `migrate-run`, `migrate-view:tables|issues|log|sql` and
+  `migrate-expand:TABLE`.
 
 Shots need the `shots` feature. They render the window off screen, and a run
 that sets `TM_SHOTS` never shows its windows, so it can run while you work:
@@ -131,6 +134,17 @@ is sometimes skipped, so start with `wait`.
   the page or the whole table as CSV, TSV, JSON, SQL `INSERT` or Markdown;
   back up to SQL (through the driver, or pg_dump / mysqldump / sqlite3) and
   restore from an SQL file
+- **Migrate to PostgreSQL** (File menu, on a MySQL or MariaDB connection):
+  copies the database into a schema of a saved PostgreSQL connection, after
+  [pgstream](https://github.com/Mujhtech/pgstream). Check is the dry run:
+  what each table and column becomes, and what stops the move or changes on
+  the way (zero dates, NUL bytes, `TIME` past a day, `tinyint(1)` that isn't
+  0 or 1). `char(36)` keys become `uuid` and `bigint unsigned` becomes
+  `bigint` where the data allows. Migrate makes the tables, copies the rows
+  from one snapshot in key order with `COPY`, then adds indexes, foreign
+  keys, comments and identities. Stop keeps a checkpoint; Resume goes on
+  from it, after a restart too. What needs a person (`ON UPDATE` triggers,
+  full-text indexes, keys that failed) is written out as SQL to review.
 - **ER diagram** (⌘⇧R, or Show in Diagram on a table): every table as a
   card of its columns, keys marked, joined by its foreign keys in crow's-foot
   notation (a ring where the key may be NULL). It lays itself out with
@@ -168,6 +182,7 @@ crates/
   export/           CSV, TSV, JSON, SQL, Markdown
   import/           CSV -> batched INSERTs
   dump/             backup to SQL and restore
+  migrate/          MySQL / MariaDB -> PostgreSQL: plan, data checks, resumable copy
   store/            connections, history, favourites, settings, keychain
   ssh/              SSH tunnels through the system ssh
   http/             HTTPS + JSON client (and mock server) for HTTP drivers and AI

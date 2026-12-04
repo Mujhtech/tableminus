@@ -26,6 +26,7 @@ Each concern is its own crate, so it can be tested and reused without the UI.
 | `tm-ssh` | SSH tunnels that local drivers connect through |
 | `tm-http` | Blocking HTTPS + JSON client for the HTTP-based drivers and the AI providers (replies streamed by line), and a mock server for their tests |
 | `tm-diagram` | The ER diagram: tables and foreign keys as cards and links, and a layered layout |
+| `tm-migrate` | MySQL / MariaDB to PostgreSQL: the plan, the checks the data decides, and a resumable copy with `COPY` |
 | `tm-ai` | The assistant's providers (Anthropic, OpenAI-compatible, Gemini): streamed chat, model lists, and its prompts |
 | `tm-driver-sqlite` | SQLite driver (rusqlite, bundled) |
 | `tm-driver-postgres` | PostgreSQL and CockroachDB driver (TLS via `sslmode`) |
@@ -119,6 +120,8 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [x] Export the loaded rows, or every row of the table, read page by page (⌘E)
 - [x] Import CSV into a table: delimiter sniffing, header matching, typed values
 - [x] Back up to SQL and restore from SQL (round trip tested live on Postgres and MySQL, and on screen with SQLite; pg_dump / mysqldump / sqlite3 used when installed)
+- [x] Migrate a MySQL or MariaDB database to PostgreSQL, after pgstream: dry-run check, data-decided types, one-snapshot keyset copy with COPY, stop and resume from a checkpoint, SQL left for review (tested live: MySQL 8.4 and MariaDB 11.4 into PostgreSQL 17)
+- [ ] Migrate: views, routines and triggers translated, not only listed
 
 ### M7: Polish
 - [x] Dark mode following the system, or set in Preferences
