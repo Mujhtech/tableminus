@@ -179,7 +179,10 @@ pub fn timed_drag(at: &str, window: &mut Window, cx: &mut App) {
         let position = point(px(x1 + (x2 - x1) * t), px(y1 + (y2 - y1) * t));
         let start = std::time::Instant::now();
         window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: Some(button), modifiers }), cx);
-        draw(window, cx);
+        // As the platform would: only what the move invalidated, cached
+        // views reused (`draw` refreshes everything, for animations).
+        #[cfg(feature = "shots")]
+        window.draw(cx).clear(cx);
         frames.push(start.elapsed().as_secs_f64() * 1000.);
     }
     let to = point(px(x2), px(y2));
