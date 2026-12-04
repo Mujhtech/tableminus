@@ -50,3 +50,33 @@ tm-diagram = { path = "crates/diagram" }
 tm-sql = { path = "crates/sql" }
 tm-ssh = { path = "crates/ssh" }
 tm-store = { path = "crates/store" }
+
+# GPUI lays out and paints every frame on the CPU. Unoptimized, as a debug
+# build has it, a busy window manages a few frames a second, so the
+# rendering crates are optimized in debug builds too; ours stay quick to
+# build.
+[profile.dev.package]
+gpui-pre = { opt-level = 3 }
+gpui-pre-macos = { opt-level = 3 }
+gpui-pre-apple = { opt-level = 3 }
+gpui-pre-platform = { opt-level = 3 }
+gpui-pre-collections = { opt-level = 3 }
+gpui-pre-sum-tree = { opt-level = 3 }
+gpui-pre-util = { opt-level = 3 }
+gpui-pre-scheduler = { opt-level = 3 }
+gpui-pre-refineable = { opt-level = 3 }
+gpui-pre-shared-string = { opt-level = 3 }
+gpui-base = { opt-level = 3 }
+gpui-component = { opt-level = 3 }
+taffy = { opt-level = 3 }
+lyon_geom = { opt-level = 3 }
+lyon_path = { opt-level = 3 }
+resvg = { opt-level = 3 }
+usvg = { opt-level = 3 }
+tiny-skia = { opt-level = 3 }
+tiny-skia-path = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+zed-font-kit = { opt-level = 3 }
+etagere = { opt-level = 3 }
+image = { opt-level = 3 }
+png = { opt-level = 3 }
