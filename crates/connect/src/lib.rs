@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use tm_core::{
     ColumnInfo, ConnectionConfig, Database, Dialect, Driver, ForeignKey, IndexInfo, ObjectInfo, QueryResult,
-    TableInfo, TableStats, TableStructure, TriggerInfo,
+    TableInfo, TableStats, TableStructure, TriggerInfo, Value,
 };
 use tm_ssh::Tunnel;
 
@@ -137,6 +137,12 @@ impl Database for Tunneled {
     }
     fn execute(&self, sql: &str) -> Result<QueryResult> {
         self.db.execute(sql)
+    }
+    fn stream(&self, sql: &str, size: usize, batch: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<bool>) -> Result<()> {
+        self.db.stream(sql, size, batch)
+    }
+    fn copy_in(&self, statement: &str, data: &[u8]) -> Result<u64> {
+        self.db.copy_in(statement, data)
     }
     fn execute_in_transaction(&self, statements: &[String]) -> Result<u64> {
         self.db.execute_in_transaction(statements)

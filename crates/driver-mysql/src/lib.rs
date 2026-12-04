@@ -391,6 +391,31 @@ impl Database for Mysql {
         Ok(last)
     }
 
+    /// Rows as the server sends them: a table of any size in bounded
+    /// memory.
+    fn stream(&self, sql: &str, size: usize, batch: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<bool>) -> Result<()> {
+        let size = size.max(1);
+        let mut conn = self.conn.lock().unwrap();
+        let mut result = conn.query_iter(sql)?;
+        let Some(set) = result.iter() else {
+            return Ok(());
+        };
+        let columns: Vec<mysql::Column> = set.columns().as_ref().to_vec();
+        let mut rows = Vec::with_capacity(size);
+        for row in set {
+            rows.push(row?.unwrap().into_iter().zip(&columns).map(|(value, column)| decode(value, column)).collect());
+            if rows.len() == size && !batch(std::mem::replace(&mut rows, Vec::with_capacity(size)))? {
+                // The rest is still read off the wire; a stop that can't
+                // wait for it cancels the query.
+                return Ok(());
+            }
+        }
+        if !rows.is_empty() {
+            batch(rows)?;
+        }
+        Ok(())
+    }
+
     fn execute_in_transaction(&self, statements: &[String]) -> Result<u64> {
         let mut conn = self.conn.lock().unwrap();
         let mut tx = conn.start_transaction(TxOpts::default())?;

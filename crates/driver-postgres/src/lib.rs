@@ -568,6 +568,14 @@ impl Database for Postgres {
         Ok(result)
     }
 
+    fn copy_in(&self, statement: &str, data: &[u8]) -> Result<u64> {
+        use std::io::Write as _;
+        let mut client = self.client.lock().unwrap();
+        let mut writer = client.copy_in(statement)?;
+        writer.write_all(data)?;
+        Ok(writer.finish()?)
+    }
+
     fn execute_in_transaction(&self, statements: &[String]) -> Result<u64> {
         let mut client = self.client.lock().unwrap();
         let mut tx = client.transaction()?;

@@ -13,7 +13,7 @@ use anyhow::Result;
 
 use crate::{
     ColumnInfo, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, QueryResult, TableInfo,
-    TableStats, TableStructure, TriggerInfo,
+    TableStats, TableStructure, TriggerInfo, Value,
 };
 
 /// Entries kept; older ones fall off the front.
@@ -174,6 +174,12 @@ impl Database for Logged {
     fn execute(&self, sql: &str) -> Result<QueryResult> {
         self.log(|| sql.to_string(), || self.db.execute(sql))
     }
+    fn stream(&self, sql: &str, size: usize, batch: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<bool>) -> Result<()> {
+        self.log(|| sql.to_string(), || self.db.stream(sql, size, batch))
+    }
+    fn copy_in(&self, statement: &str, data: &[u8]) -> Result<u64> {
+        self.log(|| format!("{statement}\n-- {} bytes", data.len()), || self.db.copy_in(statement, data))
+    }
     fn execute_in_transaction(&self, statements: &[String]) -> Result<u64> {
         self.log(
             || {
@@ -255,6 +261,10 @@ mod tests {
             if sql == "slow" {
                 std::thread::sleep(Duration::from_millis(200));
             }
+            if sql == "five" {
+                let rows = (0..5).map(|n| vec![Value::Int(n)]).collect();
+                return Ok(QueryResult { columns: vec!["n".into()], rows, ..Default::default() });
+            }
             Ok(QueryResult::default())
         }
         fn execute_in_transaction(&self, _: &[String]) -> Result<u64> {
@@ -275,6 +285,28 @@ mod tests {
         assert_eq!(entries[1].error.as_deref(), Some("syntax error"));
         assert_eq!(entries[2].text, "-- transaction\nDELETE FROM t;\n");
         assert_eq!(entries[3].text, "SELECT * FROM \"t\" LIMIT 10 OFFSET 0");
+    }
+
+    #[test]
+    fn streams_in_parts_and_stops_when_asked() {
+        let console = Console::default();
+        let db = Logged::new(Arc::new(Fake), console.clone());
+        let mut sizes = Vec::new();
+        db.stream("five", 2, &mut |rows| {
+            sizes.push(rows.len());
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(sizes, [2, 2, 1]);
+        let mut seen = 0;
+        db.stream("five", 2, &mut |rows| {
+            seen += rows.len();
+            Ok(false)
+        })
+        .unwrap();
+        assert_eq!(seen, 2);
+        assert_eq!(console.entries()[0].text, "five");
+        assert!(db.copy_in("COPY t FROM STDIN", b"1\n").is_err(), "no COPY but on PostgreSQL");
     }
 
     #[test]

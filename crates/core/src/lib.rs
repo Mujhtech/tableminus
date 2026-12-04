@@ -265,6 +265,28 @@ pub trait Database: Send + Sync {
     /// returned rows is kept (or the last row count when none did).
     fn execute(&self, sql: &str) -> Result<QueryResult>;
 
+    /// The rows of one query, `size` at a time, without holding them all:
+    /// `batch` gets each part and stops the read by returning false. The
+    /// default runs the query whole and hands it over in parts; drivers
+    /// that can read as they go override it.
+    fn stream(&self, sql: &str, size: usize, batch: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<bool>) -> Result<()> {
+        let mut rows = self.execute(sql)?.rows;
+        while !rows.is_empty() {
+            let rest = rows.split_off(size.max(1).min(rows.len()));
+            if !batch(std::mem::replace(&mut rows, rest))? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Load rows in bulk: `statement` is a `COPY … FROM STDIN` and `data` its
+    /// rows in PostgreSQL's text format. Returns the rows loaded. Only
+    /// engines that speak COPY have it.
+    fn copy_in(&self, _statement: &str, _data: &[u8]) -> Result<u64> {
+        anyhow::bail!("this engine has no COPY")
+    }
+
     /// Run statements in one transaction: all of them apply, or none do.
     /// Returns the total number of rows changed.
     fn execute_in_transaction(&self, statements: &[String]) -> Result<u64>;
