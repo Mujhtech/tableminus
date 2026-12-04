@@ -199,6 +199,12 @@ impl AppView {
                         dev::click(at, window, cx);
                     })
                     .is_ok()
+                } else if let Some(at) = step.strip_prefix("timed-drag:") {
+                    cx.update(|window, cx| {
+                        dev::draw(window, cx);
+                        dev::timed_drag(at, window, cx);
+                    })
+                    .is_ok()
                 } else if let Some(at) = step.strip_prefix("drag:") {
                     cx.update(|window, cx| {
                         dev::draw(window, cx);

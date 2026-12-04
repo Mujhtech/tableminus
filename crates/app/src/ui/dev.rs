@@ -14,7 +14,9 @@
 //!   (`dblclick:X,Y` double-clicks; `click-other:X,Y` clicks in the first
 //!   other window, such as Preferences; `hover:X,Y` only moves there, for
 //!   a tooltip; `drag:X,Y,X2,Y2` presses at one point and lets go at the
-//!   other; `scroll:X,Y,DX,DY` scrolls by DX,DY points there, and
+//!   other, and `timed-drag:X,Y,X2,Y2` does so drawing a frame per move
+//!   and prints the frames' times; `scroll:X,Y,DX,DY` scrolls by DX,DY
+//!   points there, and
 //!   `zoom:X,Y,DY` does so holding ⌘).
 //!   Shots need the `shots` feature; they render the frame off screen, so the
 //!   window need not be visible.
@@ -153,6 +155,38 @@ pub fn drag(at: &str, window: &mut Window, cx: &mut App) {
         window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: Some(button), modifiers }), cx);
     }
     window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position: to, modifiers, click_count: 1 }), cx);
+}
+
+/// Drag from `X,Y` to `X2,Y2` in 60 moves, drawing a frame after each, and
+/// print how long the frames took: what a hand on the mouse waits for.
+/// Needs the `shots` feature, without which nothing is drawn.
+pub fn timed_drag(at: &str, window: &mut Window, cx: &mut App) {
+    let parts: Vec<f32> = at.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    let [x1, y1, x2, y2] = parts[..] else {
+        eprintln!("{at}: want X,Y,X2,Y2");
+        return;
+    };
+    let modifiers = Modifiers::default();
+    let button = MouseButton::Left;
+    let from = point(px(x1), px(y1));
+    window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: from, pressed_button: None, modifiers }), cx);
+    let down = MouseDownEvent { button, position: from, modifiers, click_count: 1, first_mouse: false };
+    window.dispatch_event(PlatformInput::MouseDown(down), cx);
+    draw(window, cx);
+    let mut frames = Vec::new();
+    for step in 1..=60 {
+        let t = step as f32 / 60.;
+        let position = point(px(x1 + (x2 - x1) * t), px(y1 + (y2 - y1) * t));
+        let start = std::time::Instant::now();
+        window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: Some(button), modifiers }), cx);
+        draw(window, cx);
+        frames.push(start.elapsed().as_secs_f64() * 1000.);
+    }
+    let to = point(px(x2), px(y2));
+    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position: to, modifiers, click_count: 1 }), cx);
+    let mean = frames.iter().sum::<f64>() / frames.len() as f64;
+    let worst = frames.iter().copied().fold(0., f64::max);
+    eprintln!("timed-drag: {} frames, mean {mean:.1} ms, worst {worst:.1} ms", frames.len());
 }
 
 /// Scroll by `DX,DY` points at `X,Y`; with `platform`, as with ⌘ held.
