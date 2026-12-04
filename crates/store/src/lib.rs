@@ -24,6 +24,8 @@ const HISTORY: &str = "history.jsonl";
 const FAVORITES: &str = "favorites.json";
 const SETTINGS: &str = "settings.json";
 const UI: &str = "ui.json";
+/// A folder of migration checkpoints, one file each.
+const MIGRATIONS: &str = "migrations";
 /// History is trimmed back to this many entries when it grows past twice that.
 const HISTORY_LIMIT: usize = 5_000;
 
@@ -383,6 +385,41 @@ impl Store {
         all.retain(|f| f.id != id);
         self.write_json(FAVORITES, &all)
     }
+
+    /// The checkpoint a stopped migration left under `key`, as saved.
+    pub fn migration(&self, key: &str) -> Option<serde_json::Value> {
+        self.read_json::<Option<serde_json::Value>>(&migration_file(key))
+    }
+
+    /// Keep a running migration's checkpoint, so it can resume after a stop
+    /// or a crash.
+    pub fn save_migration(&self, key: &str, checkpoint: &serde_json::Value) -> Result<()> {
+        fs::create_dir_all(self.path(MIGRATIONS))?;
+        self.write_json(&migration_file(key), checkpoint)
+    }
+
+    /// Forget a migration that finished, or one that won't be resumed.
+    pub fn clear_migration(&self, key: &str) -> Result<()> {
+        match fs::remove_file(self.path(&migration_file(key))) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// `key` as a file name: anything but letters, digits, `-` and `_`
+/// percent-encoded, so different keys never share a file.
+fn migration_file(key: &str) -> String {
+    let mut name = String::from(MIGRATIONS);
+    name.push('/');
+    for byte in key.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => name.push(byte as char),
+            other => name.push_str(&format!("%{other:02X}")),
+        }
+    }
+    name.push_str(".json");
+    name
 }
 
 #[derive(Serialize, Deserialize)]
@@ -425,6 +462,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::at(dir.path(), Box::new(MemorySecrets::default()));
         (dir, store)
+    }
+
+    #[test]
+    fn keeps_migration_checkpoints() {
+        let (_dir, store) = store();
+        assert_eq!(store.migration("1/shop"), None);
+        let checkpoint = serde_json::json!({ "structure": true });
+        store.save_migration("1/shop", &checkpoint).unwrap();
+        store.save_migration("1_shop", &serde_json::json!({})).unwrap();
+        assert_eq!(store.migration("1/shop"), Some(checkpoint), "keys that differ keep apart");
+        store.clear_migration("1/shop").unwrap();
+        store.clear_migration("1/shop").unwrap();
+        assert_eq!(store.migration("1/shop"), None);
+        assert_eq!(migration_file("a b/é"), "migrations/a%20b%2F%C3%A9.json");
     }
 
     #[test]
