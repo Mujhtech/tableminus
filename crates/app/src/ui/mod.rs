@@ -15,6 +15,7 @@ mod export;
 mod filter_bar;
 mod grid;
 mod import;
+mod migrate;
 mod inspector;
 mod new_table;
 pub mod picker;

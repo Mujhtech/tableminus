@@ -30,6 +30,8 @@ actions!(
         BackupDatabase,
         /// Run an SQL file against the connection.
         RestoreDatabase,
+        /// Copy a MySQL database into a PostgreSQL schema.
+        MigrateToPostgres,
     ]
 );
 

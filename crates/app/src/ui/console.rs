@@ -57,7 +57,7 @@ impl ConsolePanel {
 }
 
 /// `14:03:07`, local time.
-fn clock(at: std::time::SystemTime) -> String {
+pub(super) fn clock(at: std::time::SystemTime) -> String {
     let secs = at.duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let offset = local_offset_seconds();
     let day = (secs + offset).rem_euclid(86_400);

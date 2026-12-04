@@ -9107,6 +9107,7 @@ dependencies = [
  "tm-edit",
  "tm-export",
  "tm-import",
+ "tm-migrate",
  "tm-schema",
  "tm-sql",
  "tm-store",

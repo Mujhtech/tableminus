@@ -30,6 +30,9 @@
 //!   `fold:schema:NAME`, `follow:ROW,COLUMN` (a foreign key's arrow),
 //!   `assistant` (its panel), `ask:TEXT` (a message to it),
 //!   `diagram[:TABLE]` (the ER diagram, at TABLE if given),
+//!   `migrate[:TARGET]` (Migrate to PostgreSQL, into the saved connection
+//!   TARGET), `migrate-check`, `migrate-run`,
+//!   `migrate-view:tables|issues|log|sql`, `migrate-expand:TABLE`,
 //!   `drop:TABLE`, `truncate:TABLE`, `import:CSV_PATH` (the open table's import
 //!   dialog), `export:EXTENSION,all|page,PATH` (its export dialog's Save),
 //!   `backup`, `backup-to:PATH`, `restore:PATH`, `newtable` (see

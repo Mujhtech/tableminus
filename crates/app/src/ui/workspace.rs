@@ -21,7 +21,7 @@ use gpui_kit::{
     *,
 };
 use super::toast::{Toast, ToastExt as _};
-use tm_core::{Console, ConnectionConfig, Database, Logged, ObjectInfo, ObjectKind, TableInfo, TableKind, Tag};
+use tm_core::{Console, ConnectionConfig, Database, Driver, Logged, ObjectInfo, ObjectKind, TableInfo, TableKind, Tag};
 use tm_sql::SchemaTable;
 use tm_store::{Favorite, HistoryEntry, UiState};
 
@@ -32,6 +32,7 @@ use super::{
     completion::SharedSchema,
     console::ConsolePanel,
     diagram::{DiagramEvent, DiagramTab},
+    migrate::MigrateTab,
     new_table,
     picker::{self, PickItem},
     query_tab::{QueryTab, QueryTabEvent},
@@ -53,6 +54,7 @@ enum TabItem {
     Table(Entity<TableTab>),
     Query(Entity<QueryTab>),
     Diagram(Entity<DiagramTab>),
+    Migrate(Entity<MigrateTab>),
 }
 
 impl TabItem {
@@ -61,6 +63,7 @@ impl TabItem {
             TabItem::Table(tab) => tab.read(cx).table.display_name().into(),
             TabItem::Query(tab) => tab.read(cx).title.clone(),
             TabItem::Diagram(_) => "ER Diagram".into(),
+            TabItem::Migrate(_) => "Migrate to PostgreSQL".into(),
         }
     }
 
@@ -70,6 +73,7 @@ impl TabItem {
             TabItem::Table(_) => IconName::Table,
             TabItem::Query(_) => IconName::SquareTerminal,
             TabItem::Diagram(_) => IconName::Network,
+            TabItem::Migrate(_) => IconName::ArrowRightLeft,
         }
     }
 
@@ -78,6 +82,7 @@ impl TabItem {
             TabItem::Table(tab) => tab.read(cx).focus_handle(cx),
             TabItem::Query(tab) => tab.read(cx).editor.read(cx).focus_handle(cx),
             TabItem::Diagram(tab) => tab.read(cx).focus_handle(cx),
+            TabItem::Migrate(tab) => tab.read(cx).focus_handle(cx),
         }
     }
 }
@@ -708,6 +713,29 @@ impl Workspace {
         }
     }
 
+    /// The tab that copies this MySQL database into PostgreSQL.
+    fn open_migrate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.config.driver != Driver::Mysql {
+            let name = self.config.driver.label();
+            window.push_toast(Toast::info(format!("Migrating to PostgreSQL starts from MySQL or MariaDB, not {name}.")), cx);
+            return;
+        }
+        if self.config.current_database().is_empty() {
+            window.push_toast(Toast::info("Open a database first: the migration copies one database."), cx);
+            return;
+        }
+        let ix = match self.tabs.iter().position(|tab| matches!(tab, TabItem::Migrate(_))) {
+            Some(ix) => ix,
+            None => {
+                let (config, tables) = (self.config.clone(), self.tables.clone());
+                let tab = cx.new(|cx| MigrateTab::new(config, &tables, window, cx));
+                self.tabs.push(TabItem::Migrate(tab));
+                self.tabs.len() - 1
+            }
+        };
+        self.activate(ix, window, cx);
+    }
+
     /// Open `table` (from a foreign key) showing only the rows matching
     /// `condition`.
     fn open_filtered(
@@ -746,7 +774,7 @@ impl Workspace {
             .iter()
             .filter_map(|tab| match tab {
                 TabItem::Table(tab) => Some(tab.clone()),
-                TabItem::Query(_) | TabItem::Diagram(_) => None,
+                TabItem::Query(_) | TabItem::Diagram(_) | TabItem::Migrate(_) => None,
             })
             .collect()
     }
@@ -1013,6 +1041,10 @@ impl Workspace {
             Some(TabItem::Diagram(tab)) => {
                 let tables = self.tables.clone();
                 tab.update(cx, |tab, cx| tab.set_tables(tables, cx));
+            }
+            Some(TabItem::Migrate(tab)) => {
+                let tables = self.tables.clone();
+                tab.update(cx, |tab, cx| tab.set_tables(&tables, cx));
             }
             _ => {}
         }
@@ -1858,7 +1890,7 @@ impl Workspace {
             Some(TabItem::Table(tab)) => tab.update(cx, |tab, cx| tab.render_inspector(window, cx)),
             Some(TabItem::Query(tab)) => tab.update(cx, |tab, cx| tab.render_inspector(window, cx)),
             Some(TabItem::Diagram(tab)) => tab.read(cx).render_inspector(cx),
-            None => div()
+            Some(TabItem::Migrate(_)) | None => div()
                 .pt_8()
                 .text_sm()
                 .text_center()
@@ -1963,6 +1995,7 @@ impl Workspace {
             TabItem::Table(tab) => tab.clone().into_any_element(),
             TabItem::Query(tab) => tab.clone().into_any_element(),
             TabItem::Diagram(tab) => tab.clone().into_any_element(),
+            TabItem::Migrate(tab) => tab.clone().into_any_element(),
         };
 
         v_flex()
@@ -2036,6 +2069,26 @@ impl Workspace {
             "panel" => self.show_inspector = true,
             "assistant" => self.toggle_assistant(window, cx),
             // `diagram`, or `diagram:TABLE` to show one table in it.
+            // `migrate[:TARGET]`: the migration tab, into the saved
+            // PostgreSQL connection named TARGET; then `migrate-check`,
+            // `migrate-run`, `migrate-view:tables|issues|log|sql` and
+            // `migrate-expand:TABLE`.
+            "migrate" => {
+                self.open_migrate(window, cx);
+                if let Some(TabItem::Migrate(tab)) = self.tabs.get(self.active).filter(|_| !arg.is_empty()) {
+                    tab.update(cx, |tab, cx| tab.choose_target_named(arg, cx));
+                }
+            }
+            "migrate-check" | "migrate-run" | "migrate-view" | "migrate-expand" => {
+                if let Some(TabItem::Migrate(tab)) = self.tabs.get(self.active) {
+                    tab.update(cx, |tab, cx| match verb {
+                        "migrate-check" => tab.start(false, false, window, cx),
+                        "migrate-run" => tab.start(true, false, window, cx),
+                        "migrate-view" => tab.show_view(arg, cx),
+                        _ => tab.expand(arg, cx),
+                    });
+                }
+            }
             "diagram" => {
                 let table = (!arg.is_empty())
                     .then(|| self.tables.iter().find(|t| t.name == arg || t.display_name() == arg).cloned())
@@ -2163,6 +2216,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| this.toggle_details(cx)))
             .on_action(cx.listener(|this, _: &ToggleAssistant, window, cx| this.toggle_assistant(window, cx)))
             .on_action(cx.listener(|this, _: &ShowDiagram, window, cx| this.open_diagram(None, window, cx)))
+            .on_action(cx.listener(|this, _: &MigrateToPostgres, window, cx| this.open_migrate(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.sidebar_visible = !this.sidebar_visible;
                 cx.notify();

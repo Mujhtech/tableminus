@@ -13,6 +13,7 @@ lsp-types.workspace = true
 serde_json.workspace = true
 tm-ai.workspace = true
 tm-connect.workspace = true
+tm-migrate.workspace = true
 tm-core.workspace = true
 tm-diagram.workspace = true
 tm-dump.workspace = true

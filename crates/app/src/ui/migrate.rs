@@ -1,0 +1,1142 @@
+//! Migrate to PostgreSQL: a MySQL or MariaDB database copied into a schema
+//! of a saved PostgreSQL connection, after pgstream.
+//!
+//! Check is the dry run. It reads the schema, asks the data what the
+//! schema can't say, and lists what each table becomes, what changes on
+//! the way, and what stops the move. Migrate makes the tables, copies the
+//! rows from one snapshot, then adds indexes and keys. Stop keeps a
+//! checkpoint, and Resume goes on from it, after a restart too.
+
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use gpui_kit::{
+    assets::IconName,
+    component::{
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+        button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
+        h_flex,
+        input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        menu::{DropdownMenu as _, PopupMenuItem},
+        progress::Progress,
+        spinner::Spinner,
+        tab::{Tab, TabBar},
+        v_flex,
+    },
+    prelude::FluentBuilder as _,
+    *,
+};
+use tm_core::{ConnectionConfig, Driver, TableInfo, TableKind};
+use tm_migrate::{
+    Checkpoint, Options, Outcome, Phase, Plan, Run, Status, TableState,
+    run::{self, TableProgress},
+};
+
+use super::toast::{Toast, ToastExt as _};
+use crate::state::AppState;
+
+const PHASES: [Phase; 3] = [Phase::All, Phase::SchemaOnly, Phase::DataOnly];
+const SETTINGS_WIDTH: f32 = 300.;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Busy {
+    Checking,
+    Migrating,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Tables,
+    Issues,
+    Log,
+    Manual,
+}
+
+/// How the last run ended.
+enum Ended {
+    Finished(Duration),
+    Stopped,
+    Failed(SharedString),
+}
+
+pub struct MigrateTab {
+    focus_handle: FocusHandle,
+    /// The MySQL connection, at the database the window is on.
+    source: ConnectionConfig,
+    /// Saved PostgreSQL connections, passwords filled in.
+    targets: Vec<ConnectionConfig>,
+    target: Option<u64>,
+    schema: Entity<InputState>,
+    batch: Entity<InputState>,
+    casts: Entity<TextareaState>,
+    phase: Phase,
+    /// The database's tables, and those left out of the move.
+    tables: Vec<String>,
+    excluded: BTreeSet<String>,
+    plan: Option<Arc<Plan>>,
+    /// The target the plan was made for.
+    planned_for: Option<u64>,
+    busy: Option<Busy>,
+    /// The table being checked, its place and the count.
+    checking: Arc<Mutex<(String, usize, usize)>>,
+    /// The plan of a run under way, as soon as it is made.
+    planned: Arc<Mutex<Option<Arc<Plan>>>>,
+    status: Arc<Mutex<Status>>,
+    stop: Arc<AtomicBool>,
+    /// When the run started, and the rows copied before it (a resume).
+    started: Option<(Instant, u64)>,
+    ended: Option<Ended>,
+    /// Check failed: why.
+    error: Option<SharedString>,
+    /// What a stopped migration into this target and schema left.
+    saved: Option<Checkpoint>,
+    view: View,
+    expanded: Option<String>,
+    _subscriptions: Vec<Subscription>,
+    _work: Task<()>,
+    _progress: Task<()>,
+}
+
+impl Drop for MigrateTab {
+    /// Closing the tab stops a run between batches; its checkpoint stays.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Focusable for MigrateTab {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl MigrateTab {
+    pub fn new(source: ConnectionConfig, tables: &[TableInfo], window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let targets: Vec<ConnectionConfig> =
+            AppState::store(cx).connections().into_iter().filter(|c| c.driver == Driver::Postgres).collect();
+        let schema_name = source.current_database().to_string();
+        let schema = cx.new(|cx| InputState::new(window, cx).placeholder("public").default_value(schema_name));
+        let batch = cx.new(|cx| InputState::new(window, cx).default_value(Options::default().batch_size.to_string()));
+        let casts = cx.new(|cx| {
+            TextareaState::new(window, cx).auto_grow(3, 8).placeholder("tinyint(1)=smallint\norders.total=numeric(12,2)")
+        });
+        let subscriptions = vec![
+            cx.subscribe(&schema, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.load_saved(cx);
+                }
+            }),
+            cx.subscribe(&batch, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&casts, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        ];
+        let mut tab = Self {
+            focus_handle: cx.focus_handle(),
+            target: targets.first().map(|t| t.id),
+            targets,
+            tables: tables.iter().filter(|t| t.kind == TableKind::Table).map(|t| t.name.clone()).collect(),
+            source,
+            schema,
+            batch,
+            casts,
+            phase: Phase::All,
+            excluded: BTreeSet::new(),
+            plan: None,
+            planned_for: None,
+            busy: None,
+            checking: Arc::default(),
+            planned: Arc::default(),
+            status: Arc::default(),
+            stop: Arc::default(),
+            started: None,
+            ended: None,
+            error: None,
+            saved: None,
+            view: View::Tables,
+            expanded: None,
+            _subscriptions: subscriptions,
+            _work: Task::ready(()),
+            _progress: Task::ready(()),
+        };
+        tab.load_saved(cx);
+        tab
+    }
+
+    /// The database's tables changed (a reload).
+    pub fn set_tables(&mut self, tables: &[TableInfo], cx: &mut Context<Self>) {
+        self.tables = tables.iter().filter(|t| t.kind == TableKind::Table).map(|t| t.name.clone()).collect();
+        cx.notify();
+    }
+
+    fn schema_name(&self, cx: &App) -> String {
+        self.schema.read(cx).value().trim().to_string()
+    }
+
+    fn target_config(&self) -> Option<&ConnectionConfig> {
+        self.targets.iter().find(|t| Some(t.id) == self.target)
+    }
+
+    /// Names the checkpoint of a move from this database into this
+    /// connection's schema.
+    fn key(&self, cx: &App) -> Option<String> {
+        let target = self.target_config()?;
+        Some(format!(
+            "{}:{}>{}:{}:{}",
+            self.source.id,
+            self.source.current_database(),
+            target.id,
+            target.database,
+            self.schema_name(cx)
+        ))
+    }
+
+    fn load_saved(&mut self, cx: &mut Context<Self>) {
+        self.saved = self
+            .key(cx)
+            .and_then(|key| AppState::store(cx).migration(&key))
+            .and_then(|json| serde_json::from_value::<Checkpoint>(json).ok())
+            .filter(|c| c.structure || !c.tables.is_empty());
+        cx.notify();
+    }
+
+    fn options(&self, cx: &App) -> Options {
+        let batch_size = self.batch.read(cx).value().trim().replace([',', '_'], "").parse().unwrap_or(0);
+        Options {
+            schema: self.schema_name(cx),
+            batch_size: if batch_size == 0 { Options::default().batch_size } else { batch_size.min(1_000_000) },
+            phase: self.phase,
+            tables: (!self.excluded.is_empty())
+                .then(|| self.tables.iter().filter(|t| !self.excluded.contains(*t)).cloned().collect()),
+            casts: self.casts.read(cx).value().to_string(),
+        }
+    }
+
+    /// The plan was made with other settings, or for another target.
+    fn stale(&self, cx: &App) -> bool {
+        self.plan.as_ref().is_some_and(|plan| plan.options != self.options(cx) || self.planned_for != self.target)
+    }
+
+    fn choose_target(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.target = Some(id);
+        self.load_saved(cx);
+    }
+
+    fn set_phase(&mut self, phase: Phase, cx: &mut Context<Self>) {
+        self.phase = phase;
+        cx.notify();
+    }
+
+    fn toggle_table(&mut self, name: &str, cx: &mut Context<Self>) {
+        if !self.excluded.remove(name) {
+            self.excluded.insert(name.to_string());
+        }
+        cx.notify();
+    }
+
+    fn toggle_all(&mut self, cx: &mut Context<Self>) {
+        if self.excluded.is_empty() {
+            self.excluded = self.tables.iter().cloned().collect();
+        } else {
+            self.excluded.clear();
+        }
+        cx.notify();
+    }
+
+    /// Check (`migrate` false) or migrate; `resume` goes on from the saved
+    /// checkpoint, with the settings it was made with.
+    pub fn start(&mut self, migrate: bool, resume: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(target) = self.target_config().cloned() else {
+            window.push_toast(Toast::warning("Choose a PostgreSQL connection to migrate into."), cx);
+            return;
+        };
+        if self.schema_name(cx).is_empty() {
+            window.push_toast(Toast::warning("Name the schema to make the tables in."), cx);
+            return;
+        }
+        let Some(key) = self.key(cx) else { return };
+        let checkpoint = match (resume, &self.saved) {
+            (true, Some(saved)) => saved.clone(),
+            (true, None) => return,
+            (false, _) => Checkpoint::default(),
+        };
+        if resume {
+            // The form shows the settings the run continues with.
+            let options = checkpoint.options.clone();
+            self.phase = options.phase;
+            self.excluded = match &options.tables {
+                Some(only) => self.tables.iter().filter(|t| !only.contains(*t)).cloned().collect(),
+                None => BTreeSet::new(),
+            };
+            self.batch.update(cx, |input, cx| input.set_value(options.batch_size.to_string(), window, cx));
+            self.casts.update(cx, |input, cx| input.set_value(options.casts.clone(), window, cx));
+        }
+        let options = if resume { checkpoint.options.clone() } else { self.options(cx) };
+        // A plan just checked with these settings is used as it is.
+        let reuse = (migrate && !resume && !self.stale(cx)).then(|| self.plan.clone()).flatten();
+        let resuming = resume;
+
+        self.busy = Some(if migrate { Busy::Migrating } else { Busy::Checking });
+        self.error = None;
+        self.ended = None;
+        self.stop = Arc::new(AtomicBool::new(false));
+        self.status = Arc::default();
+        *self.checking.lock().unwrap() = (String::new(), 0, 0);
+        self.started = migrate.then(|| (Instant::now(), checkpoint.tables.values().map(|t| t.copied).sum()));
+        if migrate {
+            self.view = View::Tables;
+        }
+        let source = self.source.clone();
+        let (stop, status, checking) = (self.stop.clone(), self.status.clone(), self.checking.clone());
+        let shared_plan = self.planned.clone();
+        let store = AppState::store(cx);
+        let work = cx.background_spawn(async move {
+            let mut checkpoint = checkpoint;
+            let mut planned: Option<Arc<Plan>> = reuse.clone();
+            let result = (|| -> anyhow::Result<Option<Outcome>> {
+                use anyhow::Context as _;
+                let source = tm_connect::connect(&source).context("connecting to MySQL")?;
+                let target = tm_connect::connect(&target).context("connecting to PostgreSQL")?;
+                let plan = match reuse {
+                    Some(plan) => plan,
+                    None => {
+                        let mut progress = |name: &str, n: usize, total: usize| {
+                            *checking.lock().unwrap() = (name.to_string(), n, total);
+                        };
+                        let plan = tm_migrate::prepare(source.as_ref(), target.as_ref(), &options, resuming, &mut progress)?;
+                        Arc::new(plan)
+                    }
+                };
+                planned = Some(plan.clone());
+                *shared_plan.lock().unwrap() = Some(plan.clone());
+                if !migrate || plan.blockers().next().is_some() {
+                    return Ok(None);
+                }
+                let job = Run { source: source.as_ref(), target: target.as_ref(), plan: &plan, stop: &stop, status: &status };
+                let mut save = |checkpoint: &Checkpoint| {
+                    if let Ok(json) = serde_json::to_value(checkpoint) {
+                        let _ = store.save_migration(&key, &json);
+                    }
+                };
+                let outcome = run::run(&job, &mut checkpoint, &mut save)?;
+                if outcome == Outcome::Finished {
+                    let _ = store.clear_migration(&key);
+                }
+                Ok(Some(outcome))
+            })();
+            (planned, result)
+        });
+        let target_id = self.target;
+        self._work = cx.spawn_in(window, async move |this, cx| {
+            let (plan, result) = work.await;
+            this.update_in(cx, |this, window, cx| this.finished(plan, result, target_id, migrate, window, cx)).ok();
+        });
+        // Redraw as the run goes.
+        self._progress = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+                let going = this.update(cx, |this, cx| {
+                    if let Some(plan) = this.planned.lock().unwrap().take() {
+                        this.plan = Some(plan);
+                        this.planned_for = target_id;
+                    }
+                    cx.notify();
+                    this.busy.is_some()
+                });
+                if !matches!(going, Ok(true)) {
+                    return;
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn finished(
+        &mut self,
+        plan: Option<Arc<Plan>>,
+        result: anyhow::Result<Option<Outcome>>,
+        target: Option<u64>,
+        migrate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.busy = None;
+        if plan.is_some() {
+            self.plan = plan;
+            self.planned_for = target;
+        }
+        let elapsed = self.started.map(|(at, _)| at.elapsed()).unwrap_or_default();
+        match result {
+            Ok(None) => {
+                let blocked = self.plan.as_ref().is_some_and(|p| p.blockers().next().is_some());
+                if blocked {
+                    self.view = View::Issues;
+                    if migrate {
+                        window.push_toast(Toast::warning("Nothing was written: fix the problems first."), cx);
+                    }
+                }
+            }
+            Ok(Some(Outcome::Finished)) => {
+                self.ended = Some(Ended::Finished(elapsed));
+                self.view = View::Log;
+                let into = self.target_config().map(|t| t.name.clone()).unwrap_or_default();
+                window.push_toast(Toast::success(format!("Migrated into {into}, schema {}.", self.schema_name(cx))), cx);
+            }
+            Ok(Some(Outcome::Stopped)) => self.ended = Some(Ended::Stopped),
+            Err(err) => {
+                let text: SharedString = super::error_text(&err).into();
+                if migrate && self.plan.is_some() {
+                    self.ended = Some(Ended::Failed(text));
+                    self.view = View::Log;
+                } else {
+                    self.error = Some(text);
+                }
+            }
+        }
+        self.load_saved(cx);
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        self.stop.store(true, Ordering::SeqCst);
+        cx.notify();
+    }
+
+    /// Forget a stopped migration: the next one starts afresh.
+    fn forget(&mut self, cx: &mut Context<Self>) {
+        if let Some(key) = self.key(cx) {
+            let _ = AppState::store(cx).clear_migration(&key);
+        }
+        self.load_saved(cx);
+    }
+
+    fn manual_sql(&self) -> Option<(usize, String)> {
+        let plan = self.plan.as_ref()?;
+        let status = self.status.lock().unwrap();
+        let count = plan.manual.len() + status.manual.len();
+        (count > 0).then(|| (count, run::manual_sql(plan, &status)))
+    }
+
+    fn save_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, sql)) = self.manual_sql() else { return };
+        let name = format!("{}-manual.sql", self.source.current_database());
+        let path = cx.prompt_for_new_path(&super::export::dirs_downloads(), Some(&name));
+        window
+            .spawn(cx, async move |cx| {
+                let Ok(Ok(Some(path))) = path.await else { return };
+                let saved = std::fs::write(&path, sql);
+                cx.update(|window, cx| match saved {
+                    Ok(()) => window.push_toast(Toast::success(format!("Saved {}.", path.display())), cx),
+                    Err(err) => window.push_toast(Toast::error(format!("Couldn't save: {err}")), cx),
+                })
+                .ok();
+            })
+            .detach();
+    }
+
+    fn copy_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, sql)) = self.manual_sql() {
+            cx.write_to_clipboard(ClipboardItem::new_string(sql));
+            window.push_toast(Toast::success("Copied the SQL."), cx);
+        }
+    }
+
+    /// For scripted runs: choose the target by name.
+    pub fn choose_target_named(&mut self, name: &str, cx: &mut Context<Self>) {
+        if let Some(id) = self.targets.iter().find(|t| t.name == name).map(|t| t.id) {
+            self.choose_target(id, cx);
+        }
+    }
+
+    /// For scripted runs: show one of the result views by name.
+    pub fn show_view(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.view = match name {
+            "issues" => View::Issues,
+            "log" => View::Log,
+            "sql" | "manual" => View::Manual,
+            _ => View::Tables,
+        };
+        cx.notify();
+    }
+
+    /// For scripted runs: open a table's columns.
+    pub fn expand(&mut self, table: &str, cx: &mut Context<Self>) {
+        self.expanded = Some(table.to_string());
+        cx.notify();
+    }
+
+    fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let busy = self.busy.is_some();
+        let section = |title: &'static str| {
+            div().pt_4().pb_1p5().text_xs().font_semibold().text_color(muted).child(title.to_uppercase())
+        };
+        let hint = |text: &'static str| div().text_xs().text_color(muted).child(text);
+        let view = cx.entity().downgrade();
+        let targets: Vec<(u64, String)> = self.targets.iter().map(|t| (t.id, t.name.clone())).collect();
+        let current = self.target;
+        let target_label = self.target_config().map(|t| t.name.clone()).unwrap_or_else(|| "Choose a connection".into());
+        let source_place = if self.source.host.is_empty() { String::new() } else { format!(" on {}", self.source.host) };
+        let phase_ix = PHASES.iter().position(|p| *p == self.phase).unwrap_or(0);
+        v_flex()
+            .id("migrate-settings")
+            .w(px(SETTINGS_WIDTH))
+            .flex_shrink_0()
+            .h_full()
+            .overflow_y_scroll()
+            .px_4()
+            .pb_4()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar)
+            .child(section("From"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(super::connections::driver_badge(self.source.driver, 26., cx))
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .child(div().text_sm().font_medium().truncate().child(self.source.current_database().to_string()))
+                            .child(div().text_xs().text_color(muted).truncate().child(format!("{}{source_place}", self.source.name))),
+                    ),
+            )
+            .child(section("Into"))
+            .child(if targets.is_empty() {
+                v_flex()
+                    .gap_1()
+                    .child(div().text_sm().child("No PostgreSQL connection is saved."))
+                    .child(hint("Add one in the connection list, then open this tab again."))
+                    .into_any_element()
+            } else {
+                Button::new("migrate-target")
+                    .outline()
+                    .small()
+                    .w_full()
+                    .justify_start()
+                    .icon(IconName::Database)
+                    .label(target_label)
+                    .dropdown_caret(true)
+                    .disabled(busy)
+                    .dropdown_menu(move |menu, _, _| {
+                        targets.iter().fold(menu, |menu, (id, name)| {
+                            let (view, id) = (view.clone(), *id);
+                            menu.item(PopupMenuItem::new(name.clone()).checked(Some(id) == current).on_click(move |_, _, cx| {
+                                view.update(cx, |this, cx| this.choose_target(id, cx)).ok();
+                            }))
+                        })
+                    })
+                    .into_any_element()
+            })
+            .child(
+                v_flex()
+                    .pt_2()
+                    .gap_1()
+                    .child(div().text_xs().child("Schema"))
+                    .child(Input::new(&self.schema).small().disabled(busy)),
+            )
+            .child(section("Copy"))
+            .child(
+                TabBar::new("migrate-phase")
+                    .segmented()
+                    .small()
+                    .child(Tab::new().label("Everything"))
+                    .child(Tab::new().label("Tables only"))
+                    .child(Tab::new().label("Rows only"))
+                    .selected_index(phase_ix)
+                    .when(!busy, |bar| {
+                        bar.on_click(cx.listener(|this, ix: &usize, _, cx| this.set_phase(PHASES[*ix], cx)))
+                    }),
+            )
+            .child(div().pt_1p5().child(hint(match self.phase {
+                Phase::All => "Tables, then rows, then indexes and foreign keys.",
+                Phase::SchemaOnly => "Tables, indexes and foreign keys, without rows.",
+                Phase::DataOnly => "Rows into tables made before, parents first.",
+            })))
+            .child(
+                h_flex()
+                    .pt_3()
+                    .gap_2()
+                    .child(div().text_xs().child("Rows per batch"))
+                    .child(div().w(px(90.)).child(Input::new(&self.batch).small().disabled(busy))),
+            )
+            .child(section("Type overrides"))
+            .child(Textarea::new(&self.casts).small().disabled(busy))
+            .child(div().pt_1p5().child(hint("One per line: table.column=TYPE, or a MySQL type for every column of it.")))
+            .child(
+                h_flex()
+                    .pt_5()
+                    .gap_2()
+                    .child(
+                        Button::new("migrate-check")
+                            .outline()
+                            .small()
+                            .label("Check")
+                            .loading(self.busy == Some(Busy::Checking))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| this.start(false, false, window, cx))),
+                    )
+                    .child(
+                        Button::new("migrate-run")
+                            .primary()
+                            .small()
+                            .icon(IconName::Play)
+                            .label("Migrate")
+                            .loading(self.busy == Some(Busy::Migrating))
+                            .disabled(busy || self.targets.is_empty())
+                            .on_click(cx.listener(|this, _, window, cx| this.start(true, false, window, cx))),
+                    ),
+            )
+    }
+
+    /// The line above the results: what is happening, or what was found.
+    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let row = || h_flex().w_full().min_h(px(40.)).gap_2().px_4().py_2();
+        let note = |icon: IconName, color: Hsla, text: SharedString| {
+            row()
+                .child(Icon::new(icon).small().text_color(color))
+                .child(div().flex_1().min_w_0().text_sm().child(text))
+        };
+        match self.busy {
+            Some(Busy::Checking) => {
+                return row()
+                    .child(Spinner::new().small().color(muted))
+                    .child(div().text_sm().child(self.checking_text()))
+                    .into_any_element();
+            }
+            Some(Busy::Migrating) => return self.render_running(cx).into_any_element(),
+            None => {}
+        }
+        if let Some(error) = &self.error {
+            return note(IconName::CircleX, theme.danger, error.clone()).into_any_element();
+        }
+        if let Some(saved) = &self.saved
+            && !matches!(self.ended, Some(Ended::Failed(_)))
+        {
+            let copied: u64 = saved.tables.values().map(|t| t.copied).sum();
+            let text = if saved.data {
+                "A migration into this schema stopped after copying the rows.".to_string()
+            } else {
+                format!("A migration into this schema stopped after {} rows.", run::group(copied))
+            };
+            return row()
+                .bg(theme.warning.opacity(0.08))
+                .child(Icon::new(IconName::RotateCcw).small().text_color(theme.warning))
+                .child(div().flex_1().min_w_0().text_sm().child(text))
+                .child(
+                    Button::new("migrate-forget")
+                        .ghost()
+                        .small()
+                        .label("Forget")
+                        .tooltip("Start afresh next time; the tables already made stay")
+                        .on_click(cx.listener(|this, _, _, cx| this.forget(cx))),
+                )
+                .child(
+                    Button::new("migrate-resume")
+                        .primary()
+                        .small()
+                        .icon(IconName::Play)
+                        .label("Resume")
+                        .on_click(cx.listener(|this, _, window, cx| this.start(true, true, window, cx))),
+                )
+                .into_any_element();
+        }
+        match &self.ended {
+            Some(Ended::Finished(elapsed)) => {
+                let copied = self.status.lock().unwrap().copied();
+                let text = format!("Migrated {} rows in {}.", run::group(copied), duration(*elapsed));
+                return note(IconName::CircleCheck, theme.success, text.into()).into_any_element();
+            }
+            Some(Ended::Failed(error)) => return note(IconName::CircleX, theme.danger, error.clone()).into_any_element(),
+            Some(Ended::Stopped) | None => {}
+        }
+        let Some(plan) = &self.plan else {
+            return note(
+                IconName::Info,
+                muted,
+                "Check reads the database and shows what each table becomes, before anything is written.".into(),
+            )
+            .into_any_element();
+        };
+        let blockers = plan.blockers().count();
+        let warnings = plan.warnings().count();
+        let tables = plan.tables.len();
+        let mut text = format!("{tables} table{} · ~{} rows", super::plural(tables), run::group(plan.rows()));
+        if !plan.enums.is_empty() {
+            text.push_str(&format!(" · {} enum type{}", plan.enums.len(), super::plural(plan.enums.len())));
+        }
+        let chip = |label: String, color: Hsla, view: View| {
+            div()
+                .id(SharedString::from(label.clone()))
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .text_xs()
+                .text_color(color)
+                .bg(color.opacity(0.1))
+                .cursor_pointer()
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.view = view;
+                    cx.notify();
+                }))
+        };
+        row()
+            .child(div().text_sm().child(text))
+            .when(blockers > 0, |row| {
+                row.child(chip(format!("{blockers} problem{}", super::plural(blockers)), theme.danger, View::Issues))
+            })
+            .when(warnings > 0, |row| {
+                row.child(chip(format!("{warnings} warning{}", super::plural(warnings)), theme.warning, View::Issues))
+            })
+            .when(blockers == 0, |row| row.child(chip("Ready".into(), theme.success, View::Tables)))
+            .child(div().flex_1())
+            .when(self.stale(cx), |row| row.child(div().text_xs().text_color(muted).child("Settings changed: Migrate checks again")))
+            .when(matches!(self.ended, Some(Ended::Stopped)), |row| {
+                row.child(div().text_xs().text_color(muted).child("Stopped"))
+            })
+            .into_any_element()
+    }
+
+    /// What Check is doing.
+    fn checking_text(&self) -> String {
+        let (name, n, total) = self.checking.lock().unwrap().clone();
+        if total == 0 {
+            "Reading the schema…".to_string()
+        } else if n < total {
+            format!("Checking the data of {name} ({} of {total})…", n + 1)
+        } else {
+            "Planning…".to_string()
+        }
+    }
+
+    fn render_running(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let status = self.status.lock().unwrap();
+        let copied = status.copied();
+        let estimate: u64 = status.tables.iter().map(|t| t.rows.max(t.copied)).sum();
+        let (elapsed, rate) = match self.started {
+            Some((at, before)) => {
+                let elapsed = at.elapsed();
+                let seconds = elapsed.as_secs_f64().max(0.001);
+                (elapsed, (copied.saturating_sub(before)) as f64 / seconds)
+            }
+            None => (Duration::ZERO, 0.),
+        };
+        let step = if self.stop.load(Ordering::SeqCst) {
+            "Stopping after this batch…".to_string()
+        } else if status.step.is_empty() {
+            self.checking_text()
+        } else {
+            format!("{}…", status.step)
+        };
+        let percent = if estimate == 0 { 0. } else { (copied as f64 / estimate as f64 * 100.) as f32 };
+        h_flex()
+            .w_full()
+            .gap_3()
+            .px_4()
+            .py_2()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(Spinner::new().xsmall().color(muted))
+                            .child(div().text_sm().truncate().child(step))
+                            .child(div().flex_1())
+                            .child(div().text_xs().text_color(muted).flex_shrink_0().child(format!(
+                                "{} of ~{} rows · {}/s · {}",
+                                run::group(copied),
+                                run::group(estimate),
+                                run::group(rate as u64),
+                                duration(elapsed)
+                            ))),
+                    )
+                    .child(Progress::new("migrate-progress").value(percent).h(px(4.))),
+            )
+            .child(
+                Button::new("migrate-stop")
+                    .small()
+                    .outline()
+                    .icon(IconName::Square)
+                    .label("Stop")
+                    .disabled(self.stop.load(Ordering::SeqCst))
+                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+            )
+    }
+
+    fn render_tables(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let busy = self.busy.is_some();
+        let status = self.status.lock().unwrap().clone();
+        let plan = self.plan.as_ref().filter(|_| !self.stale(cx));
+        if self.tables.is_empty() {
+            return div().p_4().text_sm().text_color(muted).child("This database has no tables.").into_any_element();
+        }
+        let all = self.excluded.is_empty();
+        let mut list = v_flex().w_full().pb_4().child(
+            h_flex()
+                .h(px(30.))
+                .px_4()
+                .gap_2()
+                .border_b_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(muted)
+                .child(
+                    Checkbox::new("migrate-all")
+                        .checked(all)
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _: &bool, _, cx| this.toggle_all(cx))),
+                )
+                .child(div().flex_1().child(format!(
+                    "{} of {} table{}",
+                    self.tables.len() - self.excluded.len(),
+                    self.tables.len(),
+                    super::plural(self.tables.len())
+                )))
+                .child(div().w(px(220.)).child(if plan.is_some() { "Rows" } else { "" })),
+        );
+        for (ix, name) in self.tables.iter().enumerate() {
+            let included = !self.excluded.contains(name);
+            let table = plan.and_then(|p| p.tables.iter().find(|t| &t.name == name));
+            let progress = status.tables.iter().find(|t| &t.name == name);
+            let open = self.expanded.as_deref() == Some(name.as_str()) && table.is_some();
+            let toggle_name = name.clone();
+            let expand_name = name.clone();
+            let changes = table.map_or(0, |t| t.columns.iter().filter(|c| c.note.is_some()).count());
+            let issues = plan.map_or(0, |p| p.issues.iter().filter(|i| i.table.as_deref() == Some(name.as_str())).count());
+            let blocked = plan.is_some_and(|p| p.blockers().any(|i| i.table.as_deref() == Some(name.as_str())));
+            list = list.child(
+                h_flex()
+                    .id(("migrate-table", ix))
+                    .h(px(30.))
+                    .px_4()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.5))
+                    .when(!included, |row| row.opacity(0.5))
+                    .when(table.is_some(), |row| {
+                        row.cursor_pointer().hover(|s| s.bg(theme.list_hover)).on_click(cx.listener(move |this, _, _, cx| {
+                            this.expanded = if this.expanded.as_ref() == Some(&expand_name) { None } else { Some(expand_name.clone()) };
+                            cx.notify();
+                        }))
+                    })
+                    .child(
+                        Checkbox::new(("migrate-include", ix))
+                            .checked(included)
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _: &bool, _, cx| this.toggle_table(&toggle_name, cx))),
+                    )
+                    .child(
+                        Icon::new(if table.is_none() {
+                            IconName::Table
+                        } else if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall()
+                        .text_color(muted),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .child(div().text_sm().truncate().child(name.clone()))
+                            .when(changes > 0, |row| {
+                                row.child(div().text_xs().text_color(muted).flex_shrink_0().child(format!(
+                                    "{changes} column{} decided by the data",
+                                    super::plural(changes)
+                                )))
+                            })
+                            .when(issues > 0, |row| {
+                                row.child(
+                                    Icon::new(if blocked { IconName::CircleX } else { IconName::TriangleAlert })
+                                        .xsmall()
+                                        .text_color(if blocked { theme.danger } else { theme.warning }),
+                                )
+                            }),
+                    )
+                    .child(div().w(px(220.)).flex_shrink_0().child(self.render_table_state(table.map(|t| t.rows), progress, cx))),
+            );
+            if open && let Some(table) = table {
+                list = list.child(self.render_columns(table, cx));
+            }
+        }
+        list.into_any_element()
+    }
+
+    fn render_table_state(&self, estimate: Option<u64>, progress: Option<&TableProgress>, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let text = |text: String| div().text_xs().text_color(muted).child(text);
+        let Some(progress) = progress.filter(|_| self.busy == Some(Busy::Migrating) || self.ended.is_some()) else {
+            return match estimate {
+                Some(rows) => text(format!("~{}", run::group(rows))).into_any_element(),
+                None => div().into_any_element(),
+            };
+        };
+        match progress.state {
+            TableState::Done => h_flex()
+                .gap_1p5()
+                .child(Icon::new(IconName::CircleCheck).xsmall().text_color(theme.success))
+                .child(text(run::group(progress.copied)))
+                .into_any_element(),
+            TableState::Failed => h_flex()
+                .gap_1p5()
+                .child(Icon::new(IconName::CircleX).xsmall().text_color(theme.danger))
+                .child(text(format!("failed after {}", run::group(progress.copied))))
+                .into_any_element(),
+            TableState::Copying => {
+                let total = progress.rows.max(progress.copied).max(1);
+                h_flex()
+                    .gap_2()
+                    .child(Progress::new(SharedString::from(format!("p-{}", progress.name))).value(progress.copied as f32 / total as f32 * 100.).w(px(90.)).h(px(4.)))
+                    .child(text(run::group(progress.copied)))
+                    .into_any_element()
+            }
+            TableState::Waiting if progress.copied > 0 => text(format!("{} so far", run::group(progress.copied))).into_any_element(),
+            TableState::Waiting => text(format!("~{}", run::group(progress.rows))).into_any_element(),
+        }
+    }
+
+    fn render_columns(&self, table: &tm_migrate::plan::TablePlan, cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let mono = theme.mono_font_family.clone();
+        v_flex()
+            .w_full()
+            .pl(px(58.))
+            .pr_4()
+            .py_1p5()
+            .bg(theme.muted.opacity(0.35))
+            .border_b_1()
+            .border_color(theme.border.opacity(0.5))
+            .children(table.columns.iter().map(|c| {
+                let key = table.key.iter().any(|&k| table.columns[k].name == c.name);
+                h_flex()
+                    .h(px(22.))
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        h_flex()
+                            .w(px(150.))
+                            .gap_1()
+                            .child(div().truncate().font_family(mono.clone()).child(c.name.clone()))
+                            .when(key, |d| d.child(Icon::new(IconName::KeyRound).xsmall().text_color(theme.warning))),
+                    )
+                    .child(div().w(px(165.)).truncate().font_family(mono.clone()).text_color(muted).child(c.source_type.clone()))
+                    .child(Icon::new(IconName::ArrowRight).xsmall().text_color(muted))
+                    .child(div().w(px(150.)).truncate().font_family(mono.clone()).child(type_name(&c.target_type)))
+                    .child(div().flex_1().min_w_0().truncate().text_color(muted).children(c.note.clone()))
+            }))
+    }
+
+    fn render_issues(&self, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let Some(plan) = &self.plan else {
+            return div().p_4().text_sm().text_color(muted).child("Check to find what needs attention.").into_any_element();
+        };
+        if plan.issues.is_empty() {
+            return h_flex()
+                .p_4()
+                .gap_2()
+                .child(Icon::new(IconName::CircleCheck).small().text_color(theme.success))
+                .child(div().text_sm().child("Nothing needs attention."))
+                .into_any_element();
+        }
+        let issues = plan.blockers().chain(plan.warnings());
+        v_flex()
+            .w_full()
+            .pb_4()
+            .children(issues.map(|issue| {
+                h_flex()
+                    .items_start()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.5))
+                    .child(
+                        div().pt(px(2.)).child(
+                            Icon::new(if issue.blocker { IconName::CircleX } else { IconName::TriangleAlert })
+                                .small()
+                                .text_color(if issue.blocker { theme.danger } else { theme.warning }),
+                        ),
+                    )
+                    .child(div().flex_1().min_w_0().text_sm().child(issue.text.clone()))
+            }))
+            .into_any_element()
+    }
+
+    fn render_log(&self, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let status = self.status.lock().unwrap();
+        if status.log.is_empty() {
+            return div().p_4().text_sm().text_color(muted).child("Migrate to see each step here.").into_any_element();
+        }
+        v_flex()
+            .w_full()
+            .px_4()
+            .py_2()
+            .gap_1()
+            .children(status.log.iter().map(|line| {
+                h_flex()
+                    .items_start()
+                    .gap_3()
+                    .text_sm()
+                    .child(div().flex_shrink_0().text_xs().pt(px(2.)).text_color(muted).font_family(theme.mono_font_family.clone()).child(super::console::clock(line.at)))
+                    .child(div().flex_1().min_w_0().when(line.error, |d| d.text_color(theme.danger)).child(line.text.clone()))
+            }))
+            .into_any_element()
+    }
+
+    fn render_manual(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let Some((count, sql)) = self.manual_sql() else {
+            let text = if self.plan.is_some() { "Nothing is left for a person to do." } else { "Check to see the SQL left for review." };
+            return div().p_4().text_sm().text_color(muted).child(text).into_any_element();
+        };
+        v_flex()
+            .w_full()
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_2()
+                    .gap_2()
+                    .child(div().flex_1().text_sm().child(format!(
+                        "{count} statement{} to review and run on PostgreSQL yourself.",
+                        super::plural(count)
+                    )))
+                    .child(
+                        Button::new("migrate-copy-sql")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Copy)
+                            .label("Copy")
+                            .on_click(cx.listener(|this, _, window, cx| this.copy_manual(window, cx))),
+                    )
+                    .child(
+                        Button::new("migrate-save-sql")
+                            .outline()
+                            .small()
+                            .icon(IconName::Download)
+                            .label("Save…")
+                            .on_click(cx.listener(|this, _, window, cx| this.save_manual(window, cx))),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .mx_4()
+                    .mb_4()
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.muted.opacity(0.35))
+                    .font_family(theme.mono_font_family.clone())
+                    .text_xs()
+                    .children(sql.lines().map(|line| {
+                        let comment = line.starts_with("--");
+                        div()
+                            .min_h(px(16.))
+                            .when(comment, |d| d.text_color(muted))
+                            .child(line.to_string())
+                    })),
+            )
+            .into_any_element()
+    }
+}
+
+/// A type as the column list shows it: an enum type by its own name, not
+/// quoted and qualified as the DDL has it.
+fn type_name(target_type: &str) -> String {
+    match target_type.rsplit_once("\".\"") {
+        Some((_, name)) if target_type.starts_with('"') => name.trim_end_matches('"').replace("\"\"", "\""),
+        _ => target_type.to_string(),
+    }
+}
+
+/// `2m 05s`, `12.3s`.
+fn duration(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs_f64();
+    if seconds < 60. {
+        format!("{seconds:.1}s")
+    } else {
+        let whole = elapsed.as_secs();
+        format!("{}m {:02}s", whole / 60, whole % 60)
+    }
+}
+
+impl Render for MigrateTab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let issues = self.plan.as_ref().map_or(0, |p| p.issues.len());
+        let manual = self.manual_sql().map_or(0, |(n, _)| n);
+        let count = |label: &str, n: usize| if n > 0 { format!("{label} ({n})") } else { label.to_string() };
+        let view_ix = match self.view {
+            View::Tables => 0,
+            View::Issues => 1,
+            View::Log => 2,
+            View::Manual => 3,
+        };
+        let body = match self.view {
+            View::Tables => self.render_tables(cx),
+            View::Issues => self.render_issues(cx),
+            View::Log => self.render_log(cx),
+            View::Manual => self.render_manual(cx),
+        };
+        h_flex()
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .bg(cx.theme().background)
+            .child(self.render_settings(cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(div().border_b_1().border_color(cx.theme().border).child(self.render_header(cx)))
+                    .child(
+                        TabBar::new("migrate-views")
+                            .child(Tab::new().label("Tables"))
+                            .child(Tab::new().label(count("Issues", issues)))
+                            .child(Tab::new().label("Log"))
+                            .child(Tab::new().label(count("Manual SQL", manual)))
+                            .selected_index(view_ix)
+                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                this.view = [View::Tables, View::Issues, View::Log, View::Manual][*ix];
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().id("migrate-body").flex_1().min_h_0().overflow_y_scroll().child(body)),
+            )
+    }
+}
