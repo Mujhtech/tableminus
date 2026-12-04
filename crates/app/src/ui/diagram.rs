@@ -48,6 +48,8 @@ use crate::state::AppState;
 const MAX_TABLES: usize = 400;
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 2.;
+/// The minimap's width; its height follows the diagram's shape.
+const MINIMAP_WIDTH: f32 = 200.;
 /// How long the view takes to glide where it is sent.
 const GLIDE: Duration = Duration::from_millis(220);
 /// Below this zoom the rows' text is too small to read, and drawn as bars.
@@ -131,6 +133,8 @@ enum Drag {
     Pan { from: Point<Pixels>, pan: Point<Pixels> },
     /// A card, grabbed at `grab` (diagram points from its corner).
     Card { table: usize, grab: (f32, f32), moved: bool },
+    /// In the minimap: the view follows the pointer.
+    Minimap,
 }
 
 pub struct DiagramTab {
@@ -179,6 +183,9 @@ pub struct DiagramTab {
     selected: Option<usize>,
     /// The view's bounds in the window, as last drawn.
     viewport: Rc<Cell<Bounds<Pixels>>>,
+    /// The minimap's bounds in the window, as last drawn; empty when it
+    /// is not shown.
+    minimap: Rc<Cell<Bounds<Pixels>>>,
     fit_pending: bool,
     /// A table to select and show once loaded.
     reveal: Option<TableInfo>,
@@ -225,6 +232,7 @@ impl DiagramTab {
             label_at: point(px(0.), px(0.)),
             selected: None,
             viewport: Rc::new(Cell::new(Bounds::default())),
+            minimap: Rc::new(Cell::new(Bounds::default())),
             fit_pending: true,
             reveal: None,
             focus_handle: cx.focus_handle(),
@@ -588,7 +596,7 @@ impl DiagramTab {
     /// changed; the label then moves to the pointer.
     fn update_hover(&mut self) -> bool {
         let (card, link, local) = match self.pointer {
-            Some(pointer) if self.drag.is_none() => {
+            Some(pointer) if self.drag.is_none() && !self.minimap.get().contains(&pointer) => {
                 let (local, at) = self.local(pointer);
                 let card = self.card_at(at);
                 (card, if card.is_none() { self.link_at(local) } else { None }, local)
@@ -648,6 +656,7 @@ impl DiagramTab {
                 self.positions[*table] = (at.0 - grab.0, at.1 - grab.1);
                 *moved = true;
             }
+            Some(Drag::Minimap) => self.minimap_to(event.position),
             None => return,
         }
         cx.notify();
@@ -723,6 +732,119 @@ impl DiagramTab {
         let table = &d.tables[ix];
         let count = table.columns.len();
         Some((table.info.name.clone(), Some(format!("{count} column{}", super::plural(count)))))
+    }
+
+    /// The minimap's size, when some of the diagram is out of view.
+    fn minimap_size(&self) -> Option<Size<Pixels>> {
+        let (x1, y1, x2, y2) = tm_diagram::bounds(&self.diagram, &self.positions)?;
+        let size = self.viewport.get().size;
+        let (vx, vy) = (-f32::from(self.pan.x) / self.zoom, -f32::from(self.pan.y) / self.zoom);
+        let (vw, vh) = (f32::from(size.width) / self.zoom, f32::from(size.height) / self.zoom);
+        if x1 >= vx && y1 >= vy && x2 <= vx + vw && y2 <= vy + vh {
+            return None;
+        }
+        let height = (MINIMAP_WIDTH * (y2 - y1) / (x2 - x1)).clamp(70., 150.);
+        Some(gpui_kit::size(px(MINIMAP_WIDTH), px(height)))
+    }
+
+    /// How the minimap draws the diagram: its scale, and where the
+    /// diagram's origin falls from the minimap's top left.
+    fn minimap_scale(&self, size: Size<Pixels>) -> Option<(f32, (f32, f32))> {
+        let (x1, y1, x2, y2) = tm_diagram::bounds(&self.diagram, &self.positions)?;
+        let pad = 8.;
+        let (w, h) = (f32::from(size.width) - 2. * pad, f32::from(size.height) - 2. * pad);
+        let scale = (w / (x2 - x1)).min(h / (y2 - y1));
+        let x = pad + (w - (x2 - x1) * scale) / 2. - x1 * scale;
+        let y = pad + (h - (y2 - y1) * scale) / 2. - y1 * scale;
+        Some((scale, (x, y)))
+    }
+
+    /// Bring the diagram point under `position`, in the minimap, to the
+    /// view's middle.
+    fn minimap_to(&mut self, position: Point<Pixels>) {
+        let bounds = self.minimap.get();
+        let Some((scale, (x, y))) = self.minimap_scale(bounds.size) else {
+            return;
+        };
+        let local = position - bounds.origin;
+        self.glide = None;
+        self.place_view(((f32::from(local.x) - x) / scale, (f32::from(local.y) - y) / scale), self.zoom);
+        self.fit_pending = false;
+    }
+
+    /// The minimap: every card a block, the focused ones in the accent,
+    /// and the view a frame. Click or drag in it to move the view.
+    fn render_minimap(&self, size: Size<Pixels>, focused: &Focused, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let Some((scale, (ox, oy))) = self.minimap_scale(size) else {
+            return div().into_any_element();
+        };
+        let to_map = |x: f32, y: f32, w: f32, h: f32| {
+            Bounds::new(point(px(x * scale + ox), px(y * scale + oy)), gpui_kit::size(px(w * scale), px(h * scale)))
+        };
+        let blocks: Vec<(Bounds<Pixels>, Hsla)> = self
+            .diagram
+            .tables
+            .iter()
+            .zip(&self.positions)
+            .enumerate()
+            .map(|(ix, (table, &(x, y)))| {
+                let color = if focused.active == Some(ix) {
+                    theme.primary
+                } else if focused.cards.as_ref().is_some_and(|c| c.contains(&ix)) {
+                    theme.primary.opacity(0.45)
+                } else {
+                    theme.muted_foreground.opacity(0.3)
+                };
+                (to_map(x, y, table.width, table.height()), color)
+            })
+            .collect();
+        let view = self.viewport.get().size;
+        let frame = to_map(
+            -f32::from(self.pan.x) / self.zoom,
+            -f32::from(self.pan.y) / self.zoom,
+            f32::from(view.width) / self.zoom,
+            f32::from(view.height) / self.zoom,
+        );
+        let (accent, minimap) = (theme.primary, self.minimap.clone());
+        div()
+            .id("diagram-minimap")
+            .absolute()
+            .right(px(12.))
+            .bottom(px(12.))
+            .w(size.width)
+            .h(size.height)
+            .overflow_hidden()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .shadow_md()
+            .child(
+                canvas(
+                    move |bounds, _, _| minimap.set(bounds),
+                    move |bounds, _, window, _| {
+                        window.paint_layer(|window| {
+                            for (block, color) in &blocks {
+                                window.paint_quad(fill(*block + bounds.origin, *color));
+                            }
+                            let frame = quad(frame + bounds.origin, px(2.), accent.opacity(0.08), px(1.5), accent, BorderStyle::Solid);
+                            window.paint_quad(frame);
+                        });
+                    },
+                )
+                .size_full(),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.drag = Some(Drag::Minimap);
+                    this.minimap_to(event.position);
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
     }
 
     /// The right panel: the selected table's columns and what it links to.
@@ -1441,6 +1563,13 @@ impl Render for DiagramTab {
                     .absolute()
                     .size_full(),
                 )
+                .map(|this| match self.minimap_size() {
+                    Some(size) => this.child(self.render_minimap(size, &focused, cx)),
+                    None => {
+                        self.minimap.set(Bounds::default());
+                        this
+                    }
+                })
                 .when_some(self.hover_label(), |this, (text, note)| {
                     // Beside the pointer, turned back from the view's far edges.
                     let size = self.viewport.get().size;
