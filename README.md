@@ -14,9 +14,12 @@ cargo test --workspace                  # every crate's tests
 scripts/bundle.sh                       # dist/TableMinus.app, icon, ad-hoc signature
 ```
 
-`scripts/bundle.sh --debug` reuses the debug build. Set `CODESIGN_IDENTITY`
-to a Developer ID to sign with the hardened runtime, and `NOTARY_PROFILE` (a
-`xcrun notarytool store-credentials` profile) to notarize as well.
+`scripts/bundle.sh --debug` reuses the debug build, in which GPUI and the
+crates it draws with are optimized all the same (`[profile.dev.package]` in
+`Cargo.toml`): unoptimized, a busy window draws a few frames a second. Set
+`CODESIGN_IDENTITY` to a Developer ID to sign with the hardened runtime, and
+`NOTARY_PROFILE` (a `xcrun notarytool store-credentials` profile) to
+notarize as well.
 
 Needs Rust 1.100+ (pinned in `rust-toolchain.toml`). The first build compiles
 DuckDB's C++ (a few minutes); `cargo build --no-default-features --features …`
@@ -59,7 +62,9 @@ Steps are separated by `;` and run a moment apart:
   window, in points from its top left; `dblclick:X,Y` double-clicks;
   `click-other:X,Y` clicks in the first other window, such as Preferences;
   `hover:X,Y` only moves the window's pointer there, to show a tooltip;
-  `drag:X,Y,X2,Y2` presses at one point and lets go at the other;
+  `drag:X,Y,X2,Y2` presses at one point and lets go at the other, and
+  `timed-drag:X,Y,X2,Y2` does so drawing a frame per move and prints the
+  frames' mean and worst times (with the `shots` feature);
   `scroll:X,Y,DX,DY` scrolls there, and `zoom:X,Y,DY` does so holding ⌘),
   and `shot:NAME`, which writes the
   window as `NAME.png` into `TM_SHOTS` (default: the current directory);
@@ -148,12 +153,15 @@ is sometimes skipped, so start with `wait`.
 - **ER diagram** (⌘⇧R, or Show in Diagram on a table): every table as a
   card of its columns, keys marked, joined by its foreign keys in crow's-foot
   notation (a ring where the key may be NULL). It lays itself out with
-  referenced tables to the left; drag cards (where they go is kept), drag or
-  scroll to pan, pinch or ⌘-scroll to zoom, Fit and Arrange. Hover or select
-  a table to bring out its links, with its columns and relationships in
-  Details; double-click to open it. It shows one schema at a time (the open
+  referenced tables to the left, a column too tall for the screen wrapping
+  into several and each table level with the tables it links to; zoomed
+  out too far to read, rows show as bars. Drag cards (where they go is
+  kept), drag or scroll to pan, pinch or ⌘-scroll to zoom, Fit and Arrange.
+  Hover or select a table to bring out its links, with its columns and
+  relationships in Details; double-click to open it. It shows one schema at a time (the open
   table's, else the default) and reads only that schema's tables; a menu
-  switches where there are several, and keys to other schemas are counted
+  switches where there are several, and keys to other schemas are counted,
+  not drawn.
 - **Assistant** (⌘⇧A, beside Details): a chat about the connection's schema
   (it sees table and column names and types, never rows); **Fix with AI** on
   a failed statement, with Replace to put the fix in its place; **Explain with
