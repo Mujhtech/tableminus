@@ -120,6 +120,26 @@ struct Palette {
     key: Hsla,
 }
 
+impl Palette {
+    /// The colours a dimmed card is drawn in: each faded into the board.
+    /// Mixed in, not laid over as a veil: a layer draws its text after all
+    /// its quads, so a veil would fade the card but not its text.
+    fn faded(&self) -> Palette {
+        let fade = |c: Hsla| c.blend(self.board.opacity(0.65));
+        Palette {
+            board: self.board,
+            background: fade(self.background),
+            header: fade(self.header),
+            active_header: fade(self.active_header),
+            border: fade(self.border),
+            primary: fade(self.primary),
+            foreground: fade(self.foreground),
+            muted: fade(self.muted),
+            key: fade(self.key),
+        }
+    }
+}
+
 /// The view on its way where it was sent (Fit, a zoom button, a table
 /// shown): the diagram point at its middle, and the zoom, from and to.
 struct Glide {
@@ -1435,10 +1455,6 @@ fn paint_card(
             paint_bar(right - s(PAD + row.type_width), middle, s(row.type_width), bar, palette.muted.opacity(0.18), window);
         }
     }
-    // Dimmed, it fades into the board but still hides the links under it.
-    if card.dim {
-        window.paint_quad(quad(bounds, radius, palette.board.opacity(0.65), px(0.), transparent_black(), BorderStyle::Solid));
-    }
 }
 
 /// The dots of the drawing board, moving with it.
@@ -1519,6 +1535,7 @@ impl Render for DiagramTab {
                 muted: theme.muted_foreground,
                 key: theme.warning,
             };
+            let faded = palette.faded();
             let fonts = Fonts::new(self.texts_font.clone());
             // The focused table's links go over the dimmed cards and under
             // the cards they join.
@@ -1552,7 +1569,7 @@ impl Render for DiagramTab {
                             window.paint_layer(|window| paint_dots(bounds, pan, zoom, dots, window));
                             paint_edges(bounds, &edges, zoom, colors, window);
                             for card in &dimmed {
-                                window.paint_layer(|window| paint_card(card, bounds.origin, zoom, &palette, &fonts, window, cx));
+                                window.paint_layer(|window| paint_card(card, bounds.origin, zoom, &faded, &fonts, window, cx));
                             }
                             paint_edges(bounds, &lit_edges, zoom, colors, window);
                             for card in &cards {
