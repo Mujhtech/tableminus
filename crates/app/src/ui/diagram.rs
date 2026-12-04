@@ -102,6 +102,8 @@ struct CardPaint {
 
 #[derive(Clone, Copy)]
 struct Palette {
+    /// The board behind the cards.
+    board: Hsla,
     background: Hsla,
     header: Hsla,
     active_header: Hsla,
@@ -987,8 +989,6 @@ fn paint_card(
     cx: &mut App,
 ) {
     let s = |v: f32| px(v * zoom);
-    let alpha = if card.dim { 0.35 } else { 1. };
-    let c = |color: Hsla| color.opacity(alpha);
     let corner = origin + card.at;
     let (left, top, width) = (corner.x, corner.y, s(card.width));
     let right = left + width;
@@ -1007,16 +1007,16 @@ fn paint_card(
     // The body with its border, and inside it the title bar with its rule:
     // two quads.
     let border = if card.active { palette.primary } else { palette.border };
-    window.paint_quad(quad(bounds, radius, c(palette.background), px(1.), c(border), BorderStyle::Solid));
+    window.paint_quad(quad(bounds, radius, palette.background, px(1.), border, BorderStyle::Solid));
     let header = Bounds::new(corner + point(px(1.), px(1.)), size(width - px(2.), s(HEADER) - px(1.)));
     let inner = (radius - px(1.)).max(px(0.));
     let rounded_top = Corners { top_left: inner, top_right: inner, bottom_left: px(0.), bottom_right: px(0.) };
     let header_color = if card.active { palette.active_header } else { palette.header };
     let rule = Edges { top: px(0.), right: px(0.), bottom: px(1.), left: px(0.) };
-    window.paint_quad(quad(header, rounded_top, c(header_color), rule, c(palette.border), BorderStyle::Solid));
+    window.paint_quad(quad(header, rounded_top, header_color, rule, palette.border, BorderStyle::Solid));
     for &row in &card.linked {
         let band = Bounds::new(point(left + px(1.), top + s(HEADER + ROW * row as f32)), size(width - px(2.), s(ROW)));
-        window.paint_quad(fill(band, c(palette.primary.opacity(0.1))));
+        window.paint_quad(fill(band, palette.primary.opacity(0.1)));
     }
     let icon = |path: SharedString, at: Point<Pixels>, side: Pixels, color: Hsla, window: &mut Window, cx: &mut App| {
         window.paint_svg(Bounds::new(at, size(side, side)), path, None, TransformationMatrix::unit(), color, cx).ok();
@@ -1026,11 +1026,11 @@ fn paint_card(
     let name_x = left + s(PAD + NAME_SIZE + GAP);
     if zoom >= READABLE_NAMES {
         let side = s(NAME_SIZE);
-        icon(IconName::Table.path(), point(left + s(PAD), top + (s(HEADER) - side) / 2.), side, c(palette.primary), window, cx);
-        paint_text(&text.name, &fonts.semibold, s(NAME_SIZE), c(palette.foreground), (name_x, top, s(HEADER)), false, window, cx);
+        icon(IconName::Table.path(), point(left + s(PAD), top + (s(HEADER) - side) / 2.), side, palette.primary, window, cx);
+        paint_text(&text.name, &fonts.semibold, s(NAME_SIZE), palette.foreground, (name_x, top, s(HEADER)), false, window, cx);
     } else {
         let bar = s(text.name_width).min(right - s(PAD) - name_x);
-        paint_bar(left + s(PAD), top + s(HEADER / 2.), bar + s(NAME_SIZE + GAP), s(9.), c(palette.foreground.opacity(0.3)), window);
+        paint_bar(left + s(PAD), top + s(HEADER / 2.), bar + s(NAME_SIZE + GAP), s(9.), palette.foreground.opacity(0.3), window);
     }
     // The rows.
     let readable = zoom >= READABLE_ROWS;
@@ -1042,14 +1042,14 @@ fn paint_card(
             let side = s(11.);
             let at = point(left + s(PAD + 0.5), middle - side / 2.);
             if row.primary_key {
-                icon(IconName::KeyRound.path(), at, side, c(palette.key), window, cx);
+                icon(IconName::KeyRound.path(), at, side, palette.key, window, cx);
             } else if row.foreign_key {
-                icon(IconName::Link.path(), at, side, c(palette.primary), window, cx);
+                icon(IconName::Link.path(), at, side, palette.primary, window, cx);
             }
             let font = if row.primary_key { &fonts.medium } else { &fonts.regular };
             let band = |x: Pixels| (x, row_top, s(ROW));
-            paint_text(&row.name, font, s(COLUMN_SIZE), c(palette.foreground), band(name_x), false, window, cx);
-            let (muted, at) = (c(palette.muted), band(right - s(PAD)));
+            paint_text(&row.name, font, s(COLUMN_SIZE), palette.foreground, band(name_x), false, window, cx);
+            let (muted, at) = (palette.muted, band(right - s(PAD)));
             paint_text(&row.data_type, &fonts.regular, s(TYPE_SIZE), muted, at, true, window, cx);
         } else {
             let color = if row.primary_key {
@@ -1060,9 +1060,13 @@ fn paint_card(
                 palette.foreground.opacity(0.2)
             };
             let bar = s(7.);
-            paint_bar(left + s(PAD), middle, s(ICON + GAP) + s(row.name_width), bar, c(color), window);
-            paint_bar(right - s(PAD + row.type_width), middle, s(row.type_width), bar, c(palette.muted.opacity(0.18)), window);
+            paint_bar(left + s(PAD), middle, s(ICON + GAP) + s(row.name_width), bar, color, window);
+            paint_bar(right - s(PAD + row.type_width), middle, s(row.type_width), bar, palette.muted.opacity(0.18), window);
         }
+    }
+    // Dimmed, it fades into the board but still hides the links under it.
+    if card.dim {
+        window.paint_quad(quad(bounds, radius, palette.board.opacity(0.65), px(0.), transparent_black(), BorderStyle::Solid));
     }
 }
 
@@ -1146,6 +1150,7 @@ impl Render for DiagramTab {
             });
             let cards = self.cards(focus, related.as_ref(), &ends);
             let palette = Palette {
+                board: theme.sidebar,
                 background: theme.background,
                 header: theme.secondary,
                 active_header: theme.primary.opacity(0.12),
@@ -1156,7 +1161,10 @@ impl Render for DiagramTab {
                 key: theme.warning,
             };
             let fonts = Fonts::new(self.texts_font.clone());
-            let edges = self.edges(focus);
+            // The focused table's links go over the dimmed cards and under
+            // the cards they join.
+            let (lit_edges, edges): (Vec<Edge>, Vec<Edge>) = self.edges(focus).into_iter().partition(|e| e.lit);
+            let (dimmed, cards): (Vec<CardPaint>, Vec<CardPaint>) = cards.into_iter().partition(|c| c.dim);
             let viewport = self.viewport.clone();
             let (pan, zoom) = (self.pan, self.zoom);
             let colors = (
@@ -1184,6 +1192,10 @@ impl Render for DiagramTab {
                             // what overlaps it once, not shape by shape.
                             window.paint_layer(|window| paint_dots(bounds, pan, zoom, dots, window));
                             paint_edges(bounds, &edges, zoom, colors, window);
+                            for card in &dimmed {
+                                window.paint_layer(|window| paint_card(card, bounds.origin, zoom, &palette, &fonts, window, cx));
+                            }
+                            paint_edges(bounds, &lit_edges, zoom, colors, window);
                             for card in &cards {
                                 window.paint_layer(|window| paint_card(card, bounds.origin, zoom, &palette, &fonts, window, cx));
                             }
