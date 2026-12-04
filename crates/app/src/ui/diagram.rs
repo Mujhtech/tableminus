@@ -870,9 +870,11 @@ fn paint_edges(view: Bounds<Pixels>, edges: &[Edge], zoom: f32, colors: (Hsla, H
     let (normal, lit, dim) = colors;
     // The ends stay legible zoomed out, and not heavy zoomed in.
     let z = |v: f32| px(v * zoom.clamp(0.8, 1.25));
+    // One path for each look, the lit links last, on top: a few hundred
+    // paths are each tessellated and placed, one path of many lines once.
+    let mut paths = [PathBuilder::stroke(px(1.25)), PathBuilder::stroke(px(1.25)), PathBuilder::stroke(px(2.))];
+    let mut used = [false; 3];
     for edge in edges {
-        let color = if edge.lit { lit } else if edge.dim { dim } else { normal };
-        let width = if edge.lit { px(2.) } else { px(1.25) };
         let ((from, fs), (to, ts)) = ((origin + edge.from.0, edge.from.1), (origin + edge.to.0, edge.to.1));
         let stub = z(16.);
         let a = point(from.x + stub * fs, from.y);
@@ -885,27 +887,25 @@ fn paint_edges(view: Bounds<Pixels>, edges: &[Edge], zoom: f32, colors: (Hsla, H
         if right < view.left() || left > view.right() || high + z(8.) < view.top() || low - z(8.) > view.bottom() {
             continue;
         }
-        let mut line = PathBuilder::stroke(width);
-        line.move_to(from);
-        line.line_to(a);
-        line.cubic_bezier_to(b, point(a.x + reach * fs, a.y), point(b.x + reach * ts, b.y));
-        line.line_to(to);
-        if let Ok(path) = line.build() {
-            window.paint_path(path, color);
-        }
+        let look = if edge.lit { 2 } else if edge.dim { 0 } else { 1 };
+        used[look] = true;
+        let path = &mut paths[look];
+        path.move_to(from);
+        path.line_to(a);
+        path.cubic_bezier_to(b, point(a.x + reach * fs, a.y), point(b.x + reach * ts, b.y));
+        path.line_to(to);
         // Many: the fork's toes on the card's edge.
-        let mut marks = PathBuilder::stroke(width);
         let toe = z(6.);
         let heel = point(from.x + z(12.) * fs, from.y);
-        marks.move_to(point(from.x, from.y - toe));
-        marks.line_to(heel);
-        marks.line_to(point(from.x, from.y + toe));
+        path.move_to(point(from.x, from.y - toe));
+        path.line_to(heel);
+        path.line_to(point(from.x, from.y + toe));
         // One: a bar, then a second bar or, when optional, a ring.
-        let bar = |marks: &mut PathBuilder, at: Pixels| {
-            marks.move_to(point(to.x + at * ts, to.y - toe));
-            marks.line_to(point(to.x + at * ts, to.y + toe));
+        let bar = |path: &mut PathBuilder, at: Pixels| {
+            path.move_to(point(to.x + at * ts, to.y - toe));
+            path.line_to(point(to.x + at * ts, to.y + toe));
         };
-        bar(&mut marks, z(7.));
+        bar(path, z(7.));
         if edge.optional {
             let (cx, r) = (to.x + z(15.) * ts, z(3.5));
             let ring: Vec<Point<Pixels>> = (0..=12)
@@ -914,11 +914,13 @@ fn paint_edges(view: Bounds<Pixels>, edges: &[Edge], zoom: f32, colors: (Hsla, H
                     point(cx + r * t.cos(), to.y + r * t.sin())
                 })
                 .collect();
-            marks.add_polygon(&ring, true);
+            path.add_polygon(&ring, true);
         } else {
-            bar(&mut marks, z(11.));
+            bar(path, z(11.));
         }
-        if let Ok(path) = marks.build() {
+    }
+    for ((path, used), color) in paths.into_iter().zip(used).zip([dim, normal, lit]) {
+        if let (true, Ok(path)) = (used, path.build()) {
             window.paint_path(path, color);
         }
     }
@@ -1002,12 +1004,16 @@ fn paint_card(
         };
         window.paint_drop_shadows(bounds, Corners::all(radius), &[shadow]);
     }
-    window.paint_quad(quad(bounds, radius, c(palette.background), px(0.), transparent_black(), BorderStyle::Solid));
-    let header = Bounds::new(corner, size(width, s(HEADER)));
-    let rounded_top = Corners { top_left: radius, top_right: radius, bottom_left: px(0.), bottom_right: px(0.) };
+    // The body with its border, and inside it the title bar with its rule:
+    // two quads.
+    let border = if card.active { palette.primary } else { palette.border };
+    window.paint_quad(quad(bounds, radius, c(palette.background), px(1.), c(border), BorderStyle::Solid));
+    let header = Bounds::new(corner + point(px(1.), px(1.)), size(width - px(2.), s(HEADER) - px(1.)));
+    let inner = (radius - px(1.)).max(px(0.));
+    let rounded_top = Corners { top_left: inner, top_right: inner, bottom_left: px(0.), bottom_right: px(0.) };
     let header_color = if card.active { palette.active_header } else { palette.header };
-    window.paint_quad(quad(header, rounded_top, c(header_color), px(0.), transparent_black(), BorderStyle::Solid));
-    window.paint_quad(fill(Bounds::new(point(left, top + s(HEADER) - px(1.)), size(width, px(1.))), c(palette.border)));
+    let rule = Edges { top: px(0.), right: px(0.), bottom: px(1.), left: px(0.) };
+    window.paint_quad(quad(header, rounded_top, c(header_color), rule, c(palette.border), BorderStyle::Solid));
     for &row in &card.linked {
         let band = Bounds::new(point(left + px(1.), top + s(HEADER + ROW * row as f32)), size(width - px(2.), s(ROW)));
         window.paint_quad(fill(band, c(palette.primary.opacity(0.1))));
@@ -1058,8 +1064,6 @@ fn paint_card(
             paint_bar(right - s(PAD + row.type_width), middle, s(row.type_width), bar, c(palette.muted.opacity(0.18)), window);
         }
     }
-    let border = if card.active { palette.primary } else { palette.border };
-    window.paint_quad(quad(bounds, radius, transparent_black(), px(1.), c(border), BorderStyle::Solid));
 }
 
 /// The dots of the drawing board, moving with it.
@@ -1176,10 +1180,12 @@ impl Render for DiagramTab {
                     canvas(
                         move |bounds, _, _| viewport.set(bounds),
                         move |bounds, _, window, cx| {
-                            paint_dots(bounds, pan, zoom, dots, window);
+                            // Each card, and the dots, as a layer: placed among
+                            // what overlaps it once, not shape by shape.
+                            window.paint_layer(|window| paint_dots(bounds, pan, zoom, dots, window));
                             paint_edges(bounds, &edges, zoom, colors, window);
                             for card in &cards {
-                                paint_card(card, bounds.origin, zoom, &palette, &fonts, window, cx);
+                                window.paint_layer(|window| paint_card(card, bounds.origin, zoom, &palette, &fonts, window, cx));
                             }
                         },
                     )
