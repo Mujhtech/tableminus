@@ -4,9 +4,11 @@
 //!
 //! The layout is layered, as such diagrams are drawn by hand: a table sits
 //! to the right of the tables it references, so links read left to right
-//! from the referenced (one) side to the referencing (many) side. Tables
-//! that are linked together are kept together; tables with no links go in
-//! a grid of their own. Sizes are in points at 100% zoom.
+//! from the referenced (one) side to the referencing (many) side. A layer
+//! taller than the screen's proportions wraps into several columns, and
+//! each table moves level with the tables it links to. Tables that are
+//! linked together are kept together; tables with no links go in a grid of
+//! their own. Sizes are in points at 100% zoom.
 //!
 //! A diagram is of one schema: keys to other schemas' tables are counted,
 //! not drawn.
@@ -21,12 +23,18 @@ pub const HEADER: f32 = 32.;
 pub const ROW: f32 = 22.;
 /// Below the last row.
 pub const FOOTER: f32 = 6.;
-/// Between layers, where the links run.
-pub const GAP_X: f32 = 110.;
-/// Between cards of a layer.
-pub const GAP_Y: f32 = 36.;
+/// Between layers, where the links run: this, and more for each link that
+/// runs there, up to [`GAP_X_MAX`].
+pub const GAP_X: f32 = 150.;
+const GAP_X_MAX: f32 = 300.;
+/// Between the columns of a layer that wraps.
+const GAP_WRAP: f32 = 90.;
+/// Between cards of a column.
+pub const GAP_Y: f32 = 48.;
 /// Between groups of linked tables.
-const GAP_GROUP: f32 = 100.;
+const GAP_GROUP: f32 = 160.;
+/// How much wider than tall a group is laid out, about as a screen is.
+const ASPECT: f32 = 1.6;
 /// About one character of the card's text.
 const CHAR: f32 = 7.;
 
@@ -216,6 +224,7 @@ impl Diagram {
     /// A group of linked tables in layers, each table right of those it
     /// references.
     fn layered(&self, group: &[usize], parents: &[BTreeSet<usize>], neighbours: &[BTreeSet<usize>]) -> Block {
+        let height = |t: usize| self.tables[t].height();
         let rank = ranks(group, parents);
         let layers_count = group.iter().map(|t| rank[t]).max().unwrap_or(0) + 1;
         let mut layers: Vec<Vec<usize>> = vec![Vec::new(); layers_count];
@@ -251,23 +260,95 @@ impl Diagram {
                 renumber(&layers, &mut order);
             }
         }
-        let heights: Vec<f32> = layers
-            .iter()
-            .map(|layer| layer.iter().map(|&t| self.tables[t].height()).sum::<f32>() + GAP_Y * (layer.len() as f32 - 1.))
-            .collect();
-        let tallest = heights.iter().copied().fold(0., f32::max);
-        let mut cards = Vec::new();
-        let mut x = 0.;
-        for (layer, height) in layers.iter().zip(&heights) {
-            let width = layer.iter().map(|&t| self.tables[t].width).fold(0., f32::max);
-            let mut y = (tallest - height) / 2.;
-            for &t in layer {
-                cards.push((t, x, y));
-                y += self.tables[t].height() + GAP_Y;
+        // A layer taller than the group's share of a screen wraps into
+        // columns. Tables only referencing others go left, nearer what they
+        // reference; those referenced from further right go right, nearer
+        // what references them.
+        let area: f32 = group.iter().map(|&t| (self.tables[t].width + GAP_X) * (height(t) + GAP_Y)).sum();
+        let tallest_card = group.iter().map(|&t| height(t)).fold(0., f32::max);
+        let cap = (area / ASPECT).sqrt().max(tallest_card);
+        let referenced_later =
+            |t: usize, l: usize| neighbours[t].iter().any(|n| rank.get(n).is_some_and(|&r| r > l) && parents[*n].contains(&t));
+        let mut columns: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (l, layer) in layers.iter().enumerate() {
+            let total = stack_height(layer.iter().map(|&t| height(t)));
+            let wraps = ((total / cap).round() as usize).clamp(1, layer.len().max(1));
+            if wraps == 1 {
+                columns.push((l, layer.clone()));
+                continue;
             }
-            x += width + GAP_X;
+            let (left, right): (Vec<usize>, Vec<usize>) = layer.iter().partition(|&&t| !referenced_later(t, l));
+            let share = total / wraps as f32;
+            let mut column = Vec::new();
+            let mut filled = 0.;
+            let mut made = 0;
+            for t in left.into_iter().chain(right) {
+                if !column.is_empty() && filled + height(t) / 2. > share && made + 1 < wraps {
+                    columns.push((l, std::mem::take(&mut column)));
+                    made += 1;
+                    filled = 0.;
+                }
+                filled += height(t) + GAP_Y;
+                column.push(t);
+            }
+            columns.push((l, column));
         }
-        Block { cards, width: x - GAP_X, height: tallest }
+        // Across: each layer's columns, then a gutter as wide as the links
+        // through it need.
+        let mut xs = Vec::with_capacity(columns.len());
+        let (mut x, mut gap) = (0., 0.);
+        for (ix, (l, column)) in columns.iter().enumerate() {
+            xs.push(x);
+            x += column.iter().map(|&t| self.tables[t].width).fold(0., f32::max);
+            gap = match columns.get(ix + 1) {
+                Some((next, _)) if next == l => GAP_WRAP,
+                _ => {
+                    let through = self.links.iter().filter(|k| k.from != k.to).filter(|k| match (rank.get(&k.to), rank.get(&k.from)) {
+                        (Some(&to), Some(&from)) => to <= *l && *l < from,
+                        _ => false,
+                    });
+                    (GAP_X + 4. * through.count() as f32).min(GAP_X_MAX)
+                }
+            };
+            x += gap;
+        }
+        // Down: each column centred, then each table level with the middle
+        // of the tables it links to, as far as its column lets it.
+        let block_height = columns.iter().map(|(_, c)| stack_height(c.iter().map(|&t| height(t)))).fold(0., f32::max);
+        let mut ys: BTreeMap<usize, f32> = BTreeMap::new();
+        for (_, column) in &columns {
+            let mut y = (block_height - stack_height(column.iter().map(|&t| height(t)))) / 2.;
+            for &t in column {
+                ys.insert(t, y);
+                y += height(t) + GAP_Y;
+            }
+        }
+        for sweep in 0..8 {
+            let order: Vec<usize> = if sweep % 2 == 0 { (0..columns.len()).collect() } else { (0..columns.len()).rev().collect() };
+            for c in order {
+                let column = &mut columns[c].1;
+                let wanted = |t: usize, ys: &BTreeMap<usize, f32>| {
+                    let near: Vec<f32> =
+                        neighbours[t].iter().filter(|&&n| n != t).map(|&n| ys[&n] + height(n) / 2.).collect();
+                    if near.is_empty() { ys[&t] + height(t) / 2. } else { near.iter().sum::<f32>() / near.len() as f32 }
+                };
+                let mut keyed: Vec<(f32, usize)> = column.iter().map(|&t| (wanted(t, &ys), t)).collect();
+                keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                *column = keyed.iter().map(|&(_, t)| t).collect();
+                let heights: Vec<f32> = column.iter().map(|&t| height(t)).collect();
+                let tops: Vec<f32> = keyed.iter().zip(&heights).map(|(&(at, _), h)| at - h / 2.).collect();
+                for (&t, y) in column.iter().zip(place(&tops, &heights, block_height)) {
+                    ys.insert(t, y);
+                }
+            }
+        }
+        let cards = columns
+            .iter()
+            .zip(&xs)
+            .flat_map(|((_, column), &x)| column.iter().map(move |&t| (t, x)))
+            .map(|(t, x)| (t, x, ys[&t]))
+            .collect();
+        Block { cards, width: x - gap, height: block_height }
     }
 
     /// Tables with no links, in rows.
@@ -366,7 +447,55 @@ fn ranks(group: &[usize], parents: &[BTreeSet<usize>]) -> BTreeMap<usize, usize>
     for &t in group {
         visit(t, parents, &members, &mut rank, &mut on_path);
     }
+    // A table that references nothing, such as a list of currencies, sits
+    // just left of the nearest table referencing it, not at the far left.
+    for &t in group {
+        if parents[t].iter().any(|p| members.contains(p)) {
+            continue;
+        }
+        let nearest = group.iter().filter(|&&c| c != t && parents[c].contains(&t)).map(|c| rank[c]).min();
+        if let Some(nearest) = nearest {
+            rank.insert(t, nearest.saturating_sub(1));
+        }
+    }
     rank
+}
+
+/// A column of cards of these heights, with gaps between.
+fn stack_height(heights: impl Iterator<Item = f32>) -> f32 {
+    let (sum, count) = heights.fold((0., 0), |(sum, count), h| (sum + h, count + 1));
+    sum + GAP_Y * (count as f32 - 1.).max(0.)
+}
+
+/// Tops for a column of cards, in order and apart, each as near its wanted
+/// top as the others let it (least squares), all within `0..bottom`.
+fn place(wanted: &[f32], heights: &[f32], bottom: f32) -> Vec<f32> {
+    // Less what the cards above take, a top must not decrease down the
+    // column: pool neighbours that would, at their mean.
+    let mut offsets = Vec::with_capacity(heights.len());
+    let mut above = 0.;
+    for h in heights {
+        offsets.push(above);
+        above += h + GAP_Y;
+    }
+    let mut pools: Vec<(f32, usize)> = Vec::new();
+    for (w, o) in wanted.iter().zip(&offsets) {
+        pools.push((w - o, 1));
+        while let [.., (a, n), (b, m)] = pools[..] {
+            if a / n as f32 <= b / m as f32 {
+                break;
+            }
+            pools.truncate(pools.len() - 2);
+            pools.push((a + b, n + m));
+        }
+    }
+    let room = (bottom - stack_height(heights.iter().copied())).max(0.);
+    pools
+        .iter()
+        .flat_map(|&(sum, n)| std::iter::repeat_n((sum / n as f32).clamp(0., room), n))
+        .zip(&offsets)
+        .map(|(z, o)| z + o)
+        .collect()
 }
 
 /// Cards placed within a box of their own, from its top left.
@@ -499,6 +628,64 @@ mod tests {
                 assert!(!overlaps(&d, &p, a, b));
             }
         }
+    }
+
+    #[test]
+    fn a_tall_layer_wraps_into_columns() {
+        // One table that fifty reference, as `users` often is: one column
+        // would be fifty cards tall.
+        let mut tables = vec![(table("hub"), vec![column("id", true, false)], vec![])];
+        for ix in 0..50 {
+            let mut columns = vec![column("id", true, false), column("hub_id", false, false)];
+            columns.extend((0..8).map(|c| column(&format!("c{c}"), false, true)));
+            tables.push((table(&format!("t{ix:02}")), columns, vec![fk(&["hub_id"], "hub", &["id"])]));
+        }
+        let d = Diagram::new(tables);
+        let p = d.arrange();
+        let (x1, y1, x2, y2) = bounds(&d, &p).unwrap();
+        assert!(x2 - x1 > (y2 - y1), "wider than tall: {}×{}", x2 - x1, y2 - y1);
+        let columns: BTreeSet<i32> = (1..=50).map(|t| p[t].0 as i32).collect();
+        assert!(columns.len() >= 4, "{} columns", columns.len());
+        for t in 1..=50 {
+            assert!(p[0].0 + d.tables[0].width < p[t].0);
+        }
+        for a in 0..d.tables.len() {
+            for b in a + 1..d.tables.len() {
+                assert!(!overlaps(&d, &p, a, b), "{} and {}", d.tables[a].info.name, d.tables[b].info.name);
+            }
+        }
+        // The hub is level with the middle of what references it.
+        let middle = |t: usize| p[t].1 + d.tables[t].height() / 2.;
+        assert!((middle(0) - (y1 + y2) / 2.).abs() < (y2 - y1) / 4.);
+    }
+
+    #[test]
+    fn lookup_tables_sit_beside_their_users() {
+        // a ← b ← c, and currencies referenced only by c.
+        let d = Diagram::new(vec![
+            (table("a"), vec![column("id", true, false)], vec![]),
+            (table("b"), vec![column("id", true, false), column("a_id", false, false)], vec![fk(&["a_id"], "a", &["id"])]),
+            (
+                table("c"),
+                vec![column("id", true, false), column("b_id", false, false), column("currency_id", false, false)],
+                vec![fk(&["b_id"], "b", &["id"]), fk(&["currency_id"], "currencies", &["id"])],
+            ),
+            (table("currencies"), vec![column("id", true, false)], vec![]),
+        ]);
+        let p = d.arrange();
+        assert!(p[3].0 > p[0].0 + d.tables[0].width, "currencies right of a");
+        assert!(p[3].0 + d.tables[3].width < p[2].0, "and left of c");
+    }
+
+    #[test]
+    fn cards_go_near_where_wanted_in_order() {
+        let tops = place(&[100., 90., 500.], &[50., 50., 50.], 1000.);
+        // The first two would collide: they share the difference.
+        assert_eq!(tops, [46., 144., 500.]);
+        assert_eq!(place(&[-100.], &[50.], 1000.), [0.]);
+        assert_eq!(place(&[2000.], &[50.], 1000.), [950.]);
+        // A column with no room stays where it is.
+        assert_eq!(place(&[300., 300.], &[100., 100.], 248.), [0., 148.]);
     }
 
     #[test]
