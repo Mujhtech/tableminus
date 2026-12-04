@@ -169,6 +169,13 @@ pub struct DiagramTab {
     glide: Option<Glide>,
     drag: Option<Drag>,
     hovered: Option<usize>,
+    /// The link under the pointer, when no card is.
+    hovered_link: Option<usize>,
+    /// Where the pointer is over the board, in the window; `None` once it
+    /// leaves. Hover follows it as the view moves under a still pointer.
+    pointer: Option<Point<Pixels>>,
+    /// Where the hover label goes, from the view's top left.
+    label_at: Point<Pixels>,
     selected: Option<usize>,
     /// The view's bounds in the window, as last drawn.
     viewport: Rc<Cell<Bounds<Pixels>>>,
@@ -213,6 +220,9 @@ impl DiagramTab {
             glide: None,
             drag: None,
             hovered: None,
+            hovered_link: None,
+            pointer: None,
+            label_at: point(px(0.), px(0.)),
             selected: None,
             viewport: Rc::new(Cell::new(Bounds::default())),
             fit_pending: true,
@@ -353,6 +363,7 @@ impl DiagramTab {
         }
         self.order = (0..self.diagram.tables.len()).collect();
         self.hovered = None;
+        self.hovered_link = None;
         self.select(None, cx);
         self.fit_pending = true;
         if let Some(table) = self.reveal.take() {
@@ -573,15 +584,57 @@ impl DiagramTab {
         cx.notify();
     }
 
+    /// What is under the pointer: a card, else a link. Whether that
+    /// changed; the label then moves to the pointer.
+    fn update_hover(&mut self) -> bool {
+        let (card, link, local) = match self.pointer {
+            Some(pointer) if self.drag.is_none() => {
+                let (local, at) = self.local(pointer);
+                let card = self.card_at(at);
+                (card, if card.is_none() { self.link_at(local) } else { None }, local)
+            }
+            _ => (None, None, self.label_at),
+        };
+        if (card, link) == (self.hovered, self.hovered_link) {
+            return false;
+        }
+        (self.hovered, self.hovered_link, self.label_at) = (card, link, local);
+        true
+    }
+
+    /// The link whose line passes within a few points of `local`, the
+    /// nearest if several do.
+    fn link_at(&self, local: Point<Pixels>) -> Option<usize> {
+        const NEAR: f32 = 5.;
+        let (x, y) = (f32::from(local.x), f32::from(local.y));
+        let mut best: Option<(f32, usize)> = None;
+        for (ix, edge) in self.edges(&Focused::default()).iter().enumerate() {
+            let line = curve(edge.from, edge.to, self.zoom);
+            let points = line.points(16);
+            let (mut x1, mut y1, mut x2, mut y2) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for p in &points {
+                let (px_, py_) = (f32::from(p.x), f32::from(p.y));
+                (x1, y1, x2, y2) = (x1.min(px_), y1.min(py_), x2.max(px_), y2.max(py_));
+            }
+            if x < x1 - NEAR || x > x2 + NEAR || y < y1 - NEAR || y > y2 + NEAR {
+                continue;
+            }
+            let distance = points.windows(2).map(|w| to_segment((x, y), w[0], w[1])).fold(f32::MAX, f32::min);
+            if distance <= NEAR && best.is_none_or(|(d, _)| distance < d) {
+                best = Some((distance, ix));
+            }
+        }
+        best.map(|(_, ix)| ix)
+    }
+
     fn mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         let (_, at) = self.local(event.position);
+        self.pointer = Some(event.position);
         if event.pressed_button != Some(MouseButton::Left) {
             if self.drag.is_some() {
                 self.end_drag(cx);
             }
-            let hovered = self.card_at(at);
-            if hovered != self.hovered {
-                self.hovered = hovered;
+            if self.update_hover() {
                 cx.notify();
             }
             return;
@@ -621,12 +674,55 @@ impl DiagramTab {
         }
     }
 
-    /// Which table's links stand out: the one held, else the one hovered.
-    fn focus(&self) -> Option<usize> {
-        match &self.drag {
+    /// What stands out: the table held, else the one selected, else the
+    /// one hovered, with its links and the tables they join; else the
+    /// link hovered and its two tables.
+    fn focused(&self) -> Focused {
+        let table = match &self.drag {
             Some(Drag::Card { table, .. }) => Some(*table),
             _ => self.selected.or(self.hovered),
+        };
+        let links: BTreeSet<usize> = match (table, self.hovered_link) {
+            (Some(t), _) => self.diagram.links.iter().enumerate().filter(|(_, l)| l.from == t || l.to == t).map(|(ix, _)| ix).collect(),
+            (None, Some(link)) => BTreeSet::from([link]),
+            (None, None) => BTreeSet::new(),
+        };
+        let mut cards = BTreeSet::new();
+        let mut ends = Vec::new();
+        for link in links.iter().map(|&ix| &self.diagram.links[ix]) {
+            cards.extend([link.from, link.to]);
+            ends.extend(link.from_columns.iter().map(|&c| (link.from, c)));
+            ends.extend(link.to_columns.iter().map(|&c| (link.to, c)));
         }
+        Focused { active: table, cards: (!links.is_empty()).then_some(cards), ends, links }
+    }
+
+    /// What the hover label says: a link's columns, or a table's name when
+    /// it is too small to read.
+    fn hover_label(&self) -> Option<(String, Option<String>)> {
+        if self.drag.is_some() || self.pointer.is_none() {
+            return None;
+        }
+        let d = &self.diagram;
+        if let Some(ix) = self.hovered_link {
+            let link = &d.links[ix];
+            let columns = |t: usize, cs: &[usize]| {
+                let names: Vec<&str> = cs.iter().map(|&c| d.tables[t].columns[c].name.as_str()).collect();
+                if names.len() == 1 { names[0].to_string() } else { format!("({})", names.join(", ")) }
+            };
+            let text = format!(
+                "{}.{} → {}.{}",
+                d.tables[link.from].info.name,
+                columns(link.from, &link.from_columns),
+                d.tables[link.to].info.name,
+                columns(link.to, &link.to_columns),
+            );
+            return Some((text, link.optional.then(|| "optional".to_string())));
+        }
+        let ix = self.hovered.filter(|_| self.zoom < READABLE_NAMES)?;
+        let table = &d.tables[ix];
+        let count = table.columns.len();
+        Some((table.info.name.clone(), Some(format!("{count} column{}", super::plural(count)))))
     }
 
     /// The right panel: the selected table's columns and what it links to.
@@ -892,9 +988,9 @@ impl DiagramTab {
         self.texts_font = family;
     }
 
-    /// The cards in view, bottom first. `related`: the focused table and
-    /// those linked to it, when it has links; the others are dimmed.
-    fn cards(&self, focus: Option<usize>, related: Option<&BTreeSet<usize>>, ends: &[(usize, usize)]) -> Vec<CardPaint> {
+    /// The cards in view, bottom first; those not focused dimmed, when
+    /// something is.
+    fn cards(&self, focused: &Focused) -> Vec<CardPaint> {
         let z = self.zoom;
         let size = self.viewport.get().size;
         // Before the first frame the view's size is unknown: draw them all.
@@ -915,9 +1011,9 @@ impl DiagramTab {
                     at,
                     width,
                     height,
-                    active: focus == Some(ix),
-                    dim: related.is_some_and(|r| !r.contains(&ix)),
-                    linked: ends.iter().filter(|(t, _)| *t == ix).map(|(_, c)| *c).collect(),
+                    active: focused.active == Some(ix),
+                    dim: focused.cards.as_ref().is_some_and(|r| !r.contains(&ix)),
+                    linked: focused.ends.iter().filter(|(t, _)| *t == ix).map(|(_, c)| *c).collect(),
                 })
             })
             .collect()
@@ -925,25 +1021,91 @@ impl DiagramTab {
 
     /// The links, as the canvas draws them: in the view's points, each end
     /// with the side it leaves from.
-    fn edges(&self, focus: Option<usize>) -> Vec<Edge> {
+    fn edges(&self, focused: &Focused) -> Vec<Edge> {
         let z = self.zoom;
         let at = |(x, y, side): (f32, f32, f32)| (point(self.pan.x + px(x * z), self.pan.y + px(y * z)), side);
         self.diagram
             .links
             .iter()
-            .map(|link| {
+            .enumerate()
+            .map(|(ix, link)| {
                 let (from, to) = self.diagram.route(link, &self.positions);
-                let lit = focus.is_some_and(|f| link.from == f || link.to == f);
-                Edge {
-                    from: at(from),
-                    to: at(to),
-                    lit,
-                    dim: focus.is_some_and(|f| self.diagram.links.iter().any(|l| l.from == f || l.to == f)) && !lit,
-                    optional: link.optional,
-                }
+                let lit = focused.links.contains(&ix);
+                Edge { from: at(from), to: at(to), lit, dim: !focused.links.is_empty() && !lit, optional: link.optional }
             })
             .collect()
     }
+}
+
+/// What stands out, and what is dimmed.
+#[derive(Default)]
+struct Focused {
+    /// The table drawn as selected.
+    active: Option<usize>,
+    /// The links lit; the others are dimmed, when there are any.
+    links: BTreeSet<usize>,
+    /// The cards those links join; the others are dimmed. `None`: none is.
+    cards: Option<BTreeSet<usize>>,
+    /// Their columns at either end, tinted.
+    ends: Vec<(usize, usize)>,
+}
+
+/// A link's line in the view, as drawn: from its many end straight out,
+/// a curve, then straight into its one end.
+struct Curve {
+    from: Point<Pixels>,
+    out: Point<Pixels>,
+    pull_out: Point<Pixels>,
+    pull_in: Point<Pixels>,
+    into: Point<Pixels>,
+    to: Point<Pixels>,
+}
+
+impl Curve {
+    /// Along the line, the curve in `steps` straight pieces.
+    fn points(&self, steps: usize) -> Vec<Point<Pixels>> {
+        let mut points = vec![self.from, self.out];
+        for i in 1..steps {
+            let t = i as f32 / steps as f32;
+            let u = 1. - t;
+            let mix = |a: Pixels, b: Pixels, c: Pixels, d: Pixels| a * (u * u * u) + b * (3. * u * u * t) + c * (3. * u * t * t) + d * (t * t * t);
+            let (a, b, c, d) = (self.out, self.pull_out, self.pull_in, self.into);
+            points.push(point(mix(a.x, b.x, c.x, d.x), mix(a.y, b.y, c.y, d.y)));
+        }
+        points.extend([self.into, self.to]);
+        points
+    }
+}
+
+/// How much the ends' marks scale: legible zoomed out, not heavy zoomed in.
+fn mark_scale(zoom: f32) -> f32 {
+    zoom.clamp(0.8, 1.25)
+}
+
+/// The line between two ends, each with the side it leaves from.
+fn curve((from, fs): (Point<Pixels>, f32), (to, ts): (Point<Pixels>, f32), zoom: f32) -> Curve {
+    let z = |v: f32| px(v * mark_scale(zoom));
+    let stub = z(16.);
+    let out = point(from.x + stub * fs, from.y);
+    let into = point(to.x + stub * ts, to.y);
+    let reach = ((into.x - out.x).abs() / 2.).max(z(50.)) + if fs == ts { (into.y - out.y).abs() * 0.15 } else { px(0.) };
+    Curve {
+        from,
+        out,
+        pull_out: point(out.x + reach * fs, out.y),
+        pull_in: point(into.x + reach * ts, into.y),
+        into,
+        to,
+    }
+}
+
+/// How far a point is from the segment between `a` and `b`.
+fn to_segment((x, y): (f32, f32), a: Point<Pixels>, b: Point<Pixels>) -> f32 {
+    let (ax, ay, bx, by) = (f32::from(a.x), f32::from(a.y), f32::from(b.x), f32::from(b.y));
+    let (dx, dy) = (bx - ax, by - ay);
+    let length = dx * dx + dy * dy;
+    let t = if length > 0. { (((x - ax) * dx + (y - ay) * dy) / length).clamp(0., 1.) } else { 0. };
+    ((x - ax - t * dx).powi(2) + (y - ay - t * dy).powi(2)).sqrt()
 }
 
 struct Edge {
@@ -960,20 +1122,17 @@ struct Edge {
 fn paint_edges(view: Bounds<Pixels>, edges: &[Edge], zoom: f32, colors: (Hsla, Hsla, Hsla), window: &mut Window) {
     let origin = view.origin;
     let (normal, lit, dim) = colors;
-    // The ends stay legible zoomed out, and not heavy zoomed in.
-    let z = |v: f32| px(v * zoom.clamp(0.8, 1.25));
+    let z = |v: f32| px(v * mark_scale(zoom));
     // One path for each look, the lit links last, on top: a few hundred
     // paths are each tessellated and placed, one path of many lines once.
     let mut paths = [PathBuilder::stroke(px(1.25)), PathBuilder::stroke(px(1.25)), PathBuilder::stroke(px(2.))];
     let mut used = [false; 3];
     for edge in edges {
-        let ((from, fs), (to, ts)) = ((origin + edge.from.0, edge.from.1), (origin + edge.to.0, edge.to.1));
-        let stub = z(16.);
-        let a = point(from.x + stub * fs, from.y);
-        let b = point(to.x + stub * ts, to.y);
-        let reach = ((b.x - a.x).abs() / 2.).max(z(50.)) + if fs == ts { (b.y - a.y).abs() * 0.15 } else { px(0.) };
+        let (fs, ts) = (edge.from.1, edge.to.1);
+        let line = curve((origin + edge.from.0, fs), (origin + edge.to.0, ts), zoom);
+        let (from, to) = (line.from, line.to);
         // The curve stays within its ends and control points.
-        let xs = [from.x, to.x, a.x + reach * fs, b.x + reach * ts];
+        let xs = [from.x, to.x, line.pull_out.x, line.pull_in.x];
         let (low, high) = (from.y.min(to.y), from.y.max(to.y));
         let (left, right) = (xs.iter().copied().fold(from.x, Pixels::min), xs.iter().copied().fold(from.x, Pixels::max));
         if right < view.left() || left > view.right() || high + z(8.) < view.top() || low - z(8.) > view.bottom() {
@@ -983,8 +1142,8 @@ fn paint_edges(view: Bounds<Pixels>, edges: &[Edge], zoom: f32, colors: (Hsla, H
         used[look] = true;
         let path = &mut paths[look];
         path.move_to(from);
-        path.line_to(a);
-        path.cubic_bezier_to(b, point(a.x + reach * fs, a.y), point(b.x + reach * ts, b.y));
+        path.line_to(line.out);
+        path.cubic_bezier_to(line.into, line.pull_out, line.pull_in);
         path.line_to(to);
         // Many: the fork's toes on the card's edge.
         let toe = z(6.);
@@ -1199,6 +1358,10 @@ impl Render for DiagramTab {
                 window.request_animation_frame();
             }
         }
+        if self.loading.is_none() {
+            // The view may have moved under a still pointer.
+            self.update_hover();
+        }
         let theme = cx.theme();
         let body: AnyElement = if let Some((done, total)) = &self.loading {
             v_flex()
@@ -1221,25 +1384,8 @@ impl Render for DiagramTab {
                 .child(self.error.clone().unwrap_or_else(|| "No tables to draw.".into()))
                 .into_any_element()
         } else {
-            let focus = self.focus();
-            // The columns at either end of the focused table's links.
-            let ends: Vec<(usize, usize)> = focus
-                .map(|f| {
-                    self.diagram
-                        .links
-                        .iter()
-                        .filter(|l| l.from == f || l.to == f)
-                        .flat_map(|l| {
-                            l.from_columns.iter().map(|&c| (l.from, c)).chain(l.to_columns.iter().map(|&c| (l.to, c)))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let related = focus.map(|f| self.diagram.related(f)).filter(|r| !r.is_empty()).map(|mut r| {
-                r.extend(focus);
-                r
-            });
-            let cards = self.cards(focus, related.as_ref(), &ends);
+            let focused = self.focused();
+            let cards = self.cards(&focused);
             let palette = Palette {
                 board: theme.sidebar,
                 background: theme.background,
@@ -1254,7 +1400,7 @@ impl Render for DiagramTab {
             let fonts = Fonts::new(self.texts_font.clone());
             // The focused table's links go over the dimmed cards and under
             // the cards they join.
-            let (lit_edges, edges): (Vec<Edge>, Vec<Edge>) = self.edges(focus).into_iter().partition(|e| e.lit);
+            let (lit_edges, edges): (Vec<Edge>, Vec<Edge>) = self.edges(&focused).into_iter().partition(|e| e.lit);
             let (dimmed, cards): (Vec<CardPaint>, Vec<CardPaint>) = cards.into_iter().partition(|c| c.dim);
             let viewport = self.viewport.clone();
             let (pan, zoom) = (self.pan, self.zoom);
@@ -1295,6 +1441,39 @@ impl Render for DiagramTab {
                     .absolute()
                     .size_full(),
                 )
+                .when_some(self.hover_label(), |this, (text, note)| {
+                    // Beside the pointer, turned back from the view's far edges.
+                    let size = self.viewport.get().size;
+                    let at = self.label_at;
+                    let (flip_x, flip_y) = (at.x > size.width * 0.65, at.y > size.height - px(60.));
+                    this.child(
+                        h_flex()
+                            .absolute()
+                            .map(|this| if flip_x { this.right(size.width - at.x + px(12.)) } else { this.left(at.x + px(14.)) })
+                            .map(|this| if flip_y { this.bottom(size.height - at.y + px(10.)) } else { this.top(at.y + px(18.)) })
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.popover)
+                            .shadow_md()
+                            .text_xs()
+                            .text_color(theme.popover_foreground)
+                            .whitespace_nowrap()
+                            .child(text)
+                            .when_some(note, |this, note| this.child(div().text_color(theme.muted_foreground).child(note))),
+                    )
+                })
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if !*hovered {
+                        this.pointer = None;
+                        if this.update_hover() {
+                            cx.notify();
+                        }
+                    }
+                }))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, event, window, cx| this.mouse_down(event, window, cx)))
                 .on_mouse_move(cx.listener(|this, event, _, cx| this.mouse_move(event, cx)))
                 .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_drag(cx)))
@@ -1321,7 +1500,6 @@ impl Render for DiagramTab {
                 this.select(None, cx);
                 cx.notify();
             }))
-
             .size_full()
             .child(self.render_toolbar(cx))
             .child(body)
