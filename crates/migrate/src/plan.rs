@@ -1,0 +1,934 @@
+//! The plan: every table, column, enum, index and foreign key as
+//! PostgreSQL will have them, decided from the schema and, where the
+//! schema can't say, from the data, with what needs a human said up front.
+//! Nothing is written until the plan has no blockers.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use tm_core::{Database, Value};
+
+use crate::{
+    copy::Kind,
+    mysql::{Catalog, Table},
+    types::{self, Casts, MAX_NAME, pg_literal, qualified, quote_my, quote_pg},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Phase {
+    /// Tables, then rows, then indexes and foreign keys.
+    #[default]
+    All,
+    /// Tables, indexes and foreign keys, without rows.
+    SchemaOnly,
+    /// Rows into tables made before.
+    DataOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Options {
+    /// The PostgreSQL schema to make the tables in.
+    pub schema: String,
+    /// Rows read and written at a time.
+    pub batch_size: usize,
+    pub phase: Phase,
+    /// Only these tables; `None` for all.
+    pub tables: Option<BTreeSet<String>>,
+    /// Type overrides ([`Casts`]), one per line.
+    pub casts: String,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { schema: "public".into(), batch_size: 5000, phase: Phase::All, tables: None, casts: String::new() }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Issue {
+    /// Stops the migration until fixed; otherwise a warning.
+    pub blocker: bool,
+    pub table: Option<String>,
+    pub text: String,
+}
+
+/// SQL left for a person to review and run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Manual {
+    pub table: Option<String>,
+    pub reason: String,
+    pub sql: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColumnPlan {
+    pub name: String,
+    pub source_type: String,
+    pub target_type: String,
+    pub kind: Kind,
+    /// How it was decided, when not by the plain mapping.
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TablePlan {
+    pub name: String,
+    /// The source's estimate.
+    pub rows: u64,
+    pub columns: Vec<ColumnPlan>,
+    /// The primary key's columns, by position in `columns`; empty when the
+    /// table has none (it is copied in one pass and can't resume).
+    pub key: Vec<usize>,
+    /// Source types of the key columns, for reading on after a key.
+    pub key_types: Vec<String>,
+    pub create: String,
+    pub indexes: Vec<String>,
+    pub foreign_keys: Vec<ForeignKeyPlan>,
+    /// Tables its foreign keys point to.
+    pub parents: Vec<String>,
+    pub comments: Vec<String>,
+    /// Sets the identity's next value past the copied rows.
+    pub sequence: Option<String>,
+    /// The table is already in the target schema.
+    pub exists: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ForeignKeyPlan {
+    pub name: String,
+    pub sql: String,
+    /// Finds the rows the key would reject, should it fail.
+    pub orphans: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    pub database: String,
+    pub version: String,
+    pub options: Options,
+    pub tables: Vec<TablePlan>,
+    /// `(name, CREATE TYPE …)`.
+    pub enums: Vec<(String, String)>,
+    pub issues: Vec<Issue>,
+    pub manual: Vec<Manual>,
+    /// Tables left out by the choice of tables.
+    pub skipped: Vec<String>,
+}
+
+impl Plan {
+    pub fn blockers(&self) -> impl Iterator<Item = &Issue> {
+        self.issues.iter().filter(|i| i.blocker)
+    }
+
+    pub fn warnings(&self) -> impl Iterator<Item = &Issue> {
+        self.issues.iter().filter(|i| !i.blocker)
+    }
+
+    pub fn rows(&self) -> u64 {
+        self.tables.iter().map(|t| t.rows).sum()
+    }
+}
+
+/// What a scan of a table found in one column.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ColumnCheck {
+    pub zero_dates: u64,
+    pub nul_bytes: u64,
+    /// `TIME` values outside a day.
+    pub long_times: u64,
+    /// Enum values stored as MySQL's empty marker for an invalid value.
+    pub enum_markers: u64,
+    /// Values a UUID column can't take.
+    pub not_uuids: u64,
+    /// `tinyint(1)` values other than 0 and 1.
+    pub not_booleans: u64,
+    /// The largest `bigint unsigned` value.
+    pub max: Option<u128>,
+}
+
+/// Per `(table, column)`.
+pub type Checks = BTreeMap<(String, String), ColumnCheck>;
+
+/// What the target schema already has.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Target {
+    /// Table to whether it holds rows.
+    pub tables: BTreeMap<String, bool>,
+    pub enums: BTreeSet<String>,
+}
+
+const UUID_PATTERN: &str = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$";
+
+/// Columns whose type alone can't tell how they convert, as a scan of the
+/// data must: one `SELECT` of aggregates per table.
+pub fn check(
+    db: &dyn Database,
+    catalog: &Catalog,
+    chosen: &BTreeSet<String>,
+    casts: &Casts,
+    progress: &mut dyn FnMut(&str, usize, usize),
+) -> Result<Checks> {
+    let candidates = uuid_candidates(catalog, chosen);
+    let tables: Vec<&Table> = catalog.tables.iter().filter(|t| chosen.contains(&t.name)).collect();
+    let mut checks = Checks::new();
+    for (n, table) in tables.iter().enumerate() {
+        progress(&table.name, n, tables.len());
+        let mut parts: Vec<(String, &'static str, String)> = Vec::new();
+        for c in &table.columns {
+            let (q, t) = (quote_my(&c.name), c.column_type.as_str());
+            let cast = casts.lookup(&table.name, &c.name, t).is_some();
+            let sum = |condition: String| format!("COALESCE(SUM({condition}), 0)");
+            if types::is_temporal(t) {
+                parts.push((c.name.clone(), "zero", sum(format!("CAST({q} AS CHAR) LIKE '0000-00-00%'"))));
+            }
+            if types::is_textual(t) {
+                parts.push((c.name.clone(), "nul", sum(format!("INSTR({q}, CHAR(0)) > 0"))));
+            }
+            if types::is_time(t) && !cast {
+                parts.push((c.name.clone(), "time", sum(format!("{q} < '00:00:00' OR {q} > '23:59:59.999999'"))));
+            }
+            if t.starts_with("enum(") && !types::enum_values(t).iter().any(|v| v.is_empty()) {
+                parts.push((c.name.clone(), "enum", sum(format!("{q} = ''"))));
+            }
+            if candidates.contains(&(table.name.clone(), c.name.clone())) && !cast {
+                let bad = if types::is_binary_uuid_shape(t) {
+                    format!("{q} IS NOT NULL AND LENGTH({q}) <> 16")
+                } else {
+                    format!("{q} IS NOT NULL AND {q} NOT REGEXP '{UUID_PATTERN}'")
+                };
+                parts.push((c.name.clone(), "uuid", sum(bad)));
+            }
+            if types::is_boolean(t) && t.starts_with("tinyint") && !cast {
+                parts.push((c.name.clone(), "bool", sum(format!("{q} NOT IN (0, 1)"))));
+            }
+            if types::is_unsigned_bigint(t) && !cast {
+                parts.push((c.name.clone(), "max", format!("MAX({q})")));
+            }
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        let select: Vec<&str> = parts.iter().map(|(_, _, sql)| sql.as_str()).collect();
+        let result = db.execute(&format!("SELECT {} FROM {}", select.join(", "), quote_my(&table.name)))?;
+        let Some(row) = result.rows.first() else { continue };
+        for ((column, what, _), value) in parts.iter().zip(row) {
+            let count = || match value {
+                Value::Int(n) => *n as u64,
+                Value::Float(f) => *f as u64,
+                Value::Text(t) => t.parse().unwrap_or(0),
+                _ => 0,
+            };
+            let check = checks.entry((table.name.clone(), column.clone())).or_default();
+            match *what {
+                "zero" => check.zero_dates = count(),
+                "nul" => check.nul_bytes = count(),
+                "time" => check.long_times = count(),
+                "enum" => check.enum_markers = count(),
+                "uuid" => check.not_uuids = count(),
+                "bool" => check.not_booleans = count(),
+                _ => {
+                    check.max = match value {
+                        Value::Int(n) => Some(*n as u128),
+                        Value::Text(t) => t.parse().ok(),
+                        _ => None,
+                    }
+                }
+            }
+        }
+    }
+    progress("", tables.len(), tables.len());
+    Ok(checks)
+}
+
+/// What the target schema holds now.
+pub fn target(db: &dyn Database, schema: &str) -> Result<Target> {
+    let mut target = Target::default();
+    let tables = db.execute(&format!(
+        "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = {} AND c.relkind IN ('r', 'p')",
+        pg_literal(schema)
+    ))?;
+    for row in &tables.rows {
+        let name = row[0].to_string();
+        let rows = db.execute(&format!("SELECT EXISTS (SELECT 1 FROM {})", qualified(schema, &name)))?;
+        let full = matches!(rows.rows.first().and_then(|r| r.first()), Some(Value::Bool(true)))
+            || matches!(rows.rows.first().and_then(|r| r.first()), Some(Value::Text(t)) if t == "t" || t == "true");
+        target.tables.insert(name, full);
+    }
+    let enums = db.execute(&format!(
+        "SELECT t.typname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
+         WHERE n.nspname = {} AND t.typtype = 'e'",
+        pg_literal(schema)
+    ))?;
+    target.enums = enums.rows.iter().map(|r| r[0].to_string()).collect();
+    Ok(target)
+}
+
+/// `char(36)`-like columns that are a primary key or reference one: the
+/// columns that may become native UUIDs.
+fn uuid_candidates(catalog: &Catalog, chosen: &BTreeSet<String>) -> BTreeSet<(String, String)> {
+    let shape = |table: &str, column: &str| {
+        catalog
+            .tables
+            .iter()
+            .find(|t| t.name == table)
+            .and_then(|t| t.column(column))
+            .is_some_and(|c| types::is_uuid_shape(&c.column_type))
+    };
+    let mut candidates = BTreeSet::new();
+    for table in catalog.tables.iter().filter(|t| chosen.contains(&t.name)) {
+        for c in table.columns.iter().filter(|c| types::is_uuid_shape(&c.column_type)) {
+            let referenced = table.foreign_keys.iter().any(|fk| {
+                fk.columns.iter().zip(&fk.ref_columns).any(|(from, to)| from.eq_ignore_ascii_case(&c.name) && shape(&fk.ref_table, to))
+            });
+            if c.key == "PRI" || referenced {
+                candidates.insert((table.name.clone(), c.name.clone()));
+            }
+        }
+    }
+    candidates
+}
+
+/// Groups of columns joined by foreign keys, so both ends of a key are
+/// decided together.
+#[derive(Default)]
+struct Groups {
+    parent: HashMap<(String, String), (String, String)>,
+}
+
+impl Groups {
+    fn root(&mut self, node: &(String, String)) -> (String, String) {
+        let mut at = node.clone();
+        while let Some(up) = self.parent.get(&at).filter(|up| **up != at) {
+            at = up.clone();
+        }
+        at
+    }
+
+    fn join(&mut self, a: (String, String), b: (String, String)) {
+        let (ra, rb) = (self.root(&a), self.root(&b));
+        if ra != rb {
+            self.parent.insert(ra, rb);
+        }
+    }
+
+    fn members(&mut self, nodes: impl Iterator<Item = (String, String)>) -> Vec<Vec<(String, String)>> {
+        let mut groups: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
+        for node in nodes {
+            groups.entry(self.root(&node)).or_default().push(node);
+        }
+        groups.into_values().collect()
+    }
+}
+
+fn key(table: &str, column: &str) -> (String, String) {
+    (table.to_string(), column.to_lowercase())
+}
+
+/// The plan for `catalog`'s chosen tables, given what the data checks
+/// found and what the target already has.
+pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Target, resuming: bool) -> Plan {
+    let mut plan = Plan {
+        database: catalog.database.clone(),
+        version: catalog.version.clone(),
+        options: options.clone(),
+        ..Default::default()
+    };
+    let schema = options.schema.trim();
+    let warn = |plan: &mut Plan, table: Option<&str>, text: String| {
+        plan.issues.push(Issue { blocker: false, table: table.map(str::to_string), text })
+    };
+    let block = |plan: &mut Plan, table: Option<&str>, text: String| {
+        plan.issues.push(Issue { blocker: true, table: table.map(str::to_string), text })
+    };
+    if schema.is_empty() || schema.len() > MAX_NAME {
+        block(&mut plan, None, format!("The target schema needs a name of 1 to {MAX_NAME} bytes."));
+    }
+    let casts = Casts::parse(&options.casts).unwrap_or_else(|err| {
+        block(&mut plan, None, format!("Type override {err}"));
+        Casts::default()
+    });
+    let chosen: BTreeSet<String> = catalog
+        .tables
+        .iter()
+        .map(|t| t.name.clone())
+        .filter(|name| options.tables.as_ref().is_none_or(|only| only.contains(name)))
+        .collect();
+    plan.skipped = catalog.tables.iter().map(|t| t.name.clone()).filter(|n| !chosen.contains(n)).collect();
+    let tables: Vec<&Table> = catalog.tables.iter().filter(|t| chosen.contains(&t.name)).collect();
+    let check = |table: &str, column: &str| checks.get(&(table.to_string(), column.to_string())).cloned().unwrap_or_default();
+    let cast_of = |table: &Table, column: &str| {
+        table.column(column).and_then(|c| casts.lookup(&table.name, &c.name, &c.column_type)).map(str::to_string)
+    };
+
+    // Foreign keys between chosen tables join columns into groups.
+    let mut groups = Groups::default();
+    for table in &tables {
+        for fk in &table.foreign_keys {
+            if fk.ref_schema == catalog.database && chosen.contains(&fk.ref_table) {
+                for (from, to) in fk.columns.iter().zip(&fk.ref_columns) {
+                    groups.join(key(&table.name, from), key(&fk.ref_table, to));
+                }
+            }
+        }
+    }
+    let column_of = |node: &(String, String)| {
+        tables.iter().find(|t| t.name == node.0).and_then(|t| t.column(&node.1).map(|c| (*t, c)))
+    };
+    let all_nodes: Vec<(String, String)> =
+        tables.iter().flat_map(|t| t.columns.iter().map(|c| key(&t.name, &c.name))).collect();
+    let grouped = groups.members(all_nodes.into_iter());
+
+    // UUIDs: a group converts when every member is a candidate of one shape
+    // and no value in any of them fails to convert.
+    let candidates: BTreeSet<(String, String)> =
+        uuid_candidates(catalog, &chosen).into_iter().map(|(t, c)| key(&t, &c)).collect();
+    let mut uuid: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut uuid_kept: BTreeMap<(String, String), String> = BTreeMap::new();
+    // Unsigned bigints: BIGINT when the data fits.
+    let mut unsigned_fits: BTreeSet<(String, String)> = BTreeSet::new();
+    for group in &grouped {
+        let members: Vec<_> = group.iter().filter_map(|n| column_of(n).map(|(t, c)| (n, t, c))).collect();
+        let casted = |t: &Table, c: &str| cast_of(t, c).is_some();
+        if members.iter().any(|(n, t, c)| candidates.contains(*n) && !casted(t, &c.name)) {
+            let binary = members.iter().filter(|(_, _, c)| types::is_binary_uuid_shape(&c.column_type)).count();
+            let all_candidates = members.iter().all(|(n, t, c)| candidates.contains(*n) && !casted(t, &c.name));
+            let bad: u64 = members.iter().map(|(_, t, c)| check(&t.name, &c.name).not_uuids).sum();
+            let reason = if !all_candidates {
+                Some("a foreign key joins it to a column that isn't UUID-shaped".to_string())
+            } else if binary != 0 && binary != members.len() {
+                Some("its foreign keys mix text and binary UUIDs".to_string())
+            } else if bad > 0 {
+                Some(format!("{bad} value{} in its key group aren't UUIDs", if bad == 1 { "" } else { "s" }))
+            } else {
+                None
+            };
+            for (n, t, c) in &members {
+                if !candidates.contains(*n) || casted(t, &c.name) {
+                    continue;
+                }
+                match &reason {
+                    None => {
+                        uuid.insert((*n).clone());
+                    }
+                    Some(why) => {
+                        uuid_kept.insert((*n).clone(), why.clone());
+                    }
+                }
+            }
+        }
+        let unsigned: Vec<_> = members
+            .iter()
+            .filter(|(_, t, c)| types::is_unsigned_bigint(&c.column_type) && !casted(t, &c.name))
+            .collect();
+        if unsigned.is_empty() {
+            continue;
+        }
+        let fits = unsigned.iter().all(|(_, t, c)| check(&t.name, &c.name).max.is_none_or(|m| m <= i64::MAX as u128));
+        let anchored = members.iter().any(|(_, _, c)| types::is_integer_family(&c.column_type));
+        if fits {
+            unsigned_fits.extend(unsigned.iter().map(|(n, _, _)| (*n).clone()));
+        } else {
+            let (_, t, c) = unsigned[0];
+            let place = format!("{}.{}", t.name, c.name);
+            if anchored {
+                block(&mut plan, Some(&t.name), format!("{place} holds values past BIGINT, but a foreign key joins it to an integer column. Cast the group to numeric(20) (e.g. {place}=numeric(20)) on both ends."));
+            } else if unsigned.iter().any(|(_, _, c)| c.is_auto_increment()) {
+                block(&mut plan, Some(&t.name), format!("{place} is AUTO_INCREMENT with values past BIGINT; an identity can't be NUMERIC."));
+            } else {
+                warn(&mut plan, Some(&t.name), format!("{place} holds values past BIGINT; it becomes NUMERIC(20)."));
+            }
+        }
+    }
+
+    for table in &tables {
+        let name = &table.name;
+        if name.len() > MAX_NAME || name.contains('\0') {
+            block(&mut plan, Some(name), format!("The table name {name} is longer than PostgreSQL's {MAX_NAME} bytes."));
+        }
+        if !table.engine.eq_ignore_ascii_case("innodb") && !table.engine.is_empty() {
+            warn(&mut plan, Some(name), format!("{name} uses {}, which can't be read from one snapshot: stop writes to it while it copies.", table.engine));
+        }
+        let exists = target.tables.get(name);
+        match (options.phase, exists) {
+            (Phase::DataOnly, None) => block(&mut plan, Some(name), format!("{name} isn't in the schema {schema}; a data-only run copies into tables made before.")),
+            (Phase::DataOnly, Some(true)) if !resuming => block(&mut plan, Some(name), format!("{name} in {schema} already has rows.")),
+            (Phase::All | Phase::SchemaOnly, Some(_)) if !resuming => {
+                block(&mut plan, Some(name), format!("{name} is already in the schema {schema}: pick another schema, or drop it first."))
+            }
+            _ => {}
+        }
+        let mut columns = Vec::new();
+        let mut definitions = Vec::new();
+        let mut comments = Vec::new();
+        let mut sequence = None;
+        let q_table = qualified(schema, name);
+        for c in &table.columns {
+            let node = key(name, &c.name);
+            let checked = check(name, &c.name);
+            let place = format!("{name}.{}", c.name);
+            if c.name.len() > MAX_NAME || c.name.contains('\0') {
+                block(&mut plan, Some(name), format!("The column name {place} is longer than PostgreSQL's {MAX_NAME} bytes."));
+            }
+            let cast = cast_of(table, &c.name);
+            let mut note = None;
+            let target_type = match &cast {
+                Some(t) => {
+                    note = Some(format!("cast to {t}"));
+                    Ok(t.to_uppercase())
+                }
+                None => {
+                    let enum_type = if c.column_type.starts_with("enum(") {
+                        let type_name = types::enum_name(name, &c.name);
+                        let mut values = types::enum_values(&c.column_type);
+                        if checked.enum_markers > 0 && !values.iter().any(|v| v.is_empty()) {
+                            values.push(String::new());
+                            warn(&mut plan, Some(name), format!(
+                                "{place}: {} row{} hold MySQL's empty marker for an invalid value; '' joins the enum so they copy. Find them with SELECT * FROM {} WHERE {} = ''.",
+                                checked.enum_markers, if checked.enum_markers == 1 { "" } else { "s" }, quote_my(name), quote_my(&c.name)
+                            ));
+                        }
+                        if target.enums.contains(&type_name) && !resuming && options.phase != Phase::DataOnly {
+                            block(&mut plan, Some(name), format!("The type {type_name} is already in {schema}."));
+                        }
+                        let values: Vec<String> = values.iter().map(|v| pg_literal(v)).collect();
+                        plan.enums.push((
+                            type_name.clone(),
+                            format!("CREATE TYPE {} AS ENUM ({})", qualified(schema, &type_name), values.join(", ")),
+                        ));
+                        qualified(schema, &type_name)
+                    } else {
+                        String::new()
+                    };
+                    let is_uuid = uuid.contains(&node);
+                    if is_uuid {
+                        note = Some("UUID: every value is one".into());
+                    } else if let Some(why) = uuid_kept.get(&node) {
+                        note = Some("kept as text".into());
+                        warn(&mut plan, Some(name), format!("{place} looks like a UUID but stays {}: {why}.", c.column_type));
+                    }
+                    let fits = unsigned_fits.contains(&node);
+                    if fits {
+                        note = Some("BIGINT: every value fits".into());
+                    }
+                    types::pg_type(&c.column_type, &enum_type, is_uuid, fits)
+                }
+            };
+            let target_type = match target_type {
+                Ok(t) => t,
+                Err(err) => {
+                    block(&mut plan, Some(name), format!("{place}: {err} (e.g. {place}=text)."));
+                    continue;
+                }
+            };
+            let upper = target_type.to_uppercase();
+            let kind = if upper.starts_with("BOOL") {
+                Kind::Bool
+            } else if upper == "UUID" {
+                Kind::Uuid
+            } else if upper == "BYTEA" {
+                Kind::Bytea
+            } else if types::is_temporal(&c.column_type) {
+                Kind::Temporal
+            } else if types::is_textual(&c.column_type) {
+                Kind::Text
+            } else {
+                Kind::Plain
+            };
+            // What the data says about the copy.
+            if checked.zero_dates > 0 {
+                let rows = format!("{} row{}", checked.zero_dates, if checked.zero_dates == 1 { "" } else { "s" });
+                if c.nullable {
+                    warn(&mut plan, Some(name), format!("{place}: {rows} hold the zero date 0000-00-00, which becomes NULL."));
+                } else {
+                    block(&mut plan, Some(name), format!(
+                        "{place} is NOT NULL but {rows} hold the zero date 0000-00-00, which PostgreSQL can't store. Fix them in MySQL (SELECT * FROM {} WHERE CAST({} AS CHAR) LIKE '0000-00-00%'), or make the column nullable.",
+                        quote_my(name), quote_my(&c.name)
+                    ));
+                }
+            }
+            if checked.nul_bytes > 0 && kind == Kind::Text {
+                warn(&mut plan, Some(name), format!("{place}: {} value{} hold NUL bytes, which PostgreSQL text can't; they're dropped.", checked.nul_bytes, if checked.nul_bytes == 1 { "" } else { "s" }));
+            }
+            if checked.long_times > 0 {
+                block(&mut plan, Some(name), format!("{place}: {} TIME value{} lie outside a day (MySQL TIME is a duration). Cast it to interval: {place}=interval.", checked.long_times, if checked.long_times == 1 { "" } else { "s" }));
+            }
+            if checked.not_booleans > 0 && kind == Kind::Bool {
+                block(&mut plan, Some(name), format!("{place} is tinyint(1) but {} value{} aren't 0 or 1. Cast it: {place}=smallint.", checked.not_booleans, if checked.not_booleans == 1 { "" } else { "s" }));
+            }
+
+            let mut definition = format!("{} {target_type}", quote_pg(&c.name));
+            if !c.nullable {
+                definition.push_str(" NOT NULL");
+            }
+            if c.is_generated() {
+                warn(&mut plan, Some(name), format!("{place} is a generated column; it copies as a plain column holding MySQL's values."));
+                plan.manual.push(Manual {
+                    table: Some(name.clone()),
+                    reason: format!("{place} is generated in MySQL as {}; translate the expression to keep it computed.", c.generation),
+                    sql: format!(
+                        "ALTER TABLE {q_table} DROP COLUMN {col};\nALTER TABLE {q_table} ADD COLUMN {col} {target_type} GENERATED ALWAYS AS (/* translate: {} */) STORED;",
+                        c.generation.replace("*/", "* /"),
+                        col = quote_pg(&c.name)
+                    ),
+                });
+            } else if c.is_auto_increment() {
+                if ["SMALLINT", "INTEGER", "BIGINT"].contains(&upper.as_str()) {
+                    definition.push_str(" GENERATED BY DEFAULT AS IDENTITY");
+                    sequence = Some(format!(
+                        "SELECT setval(pg_get_serial_sequence({}, {}), GREATEST(n - 1, 1), n > 1) FROM (SELECT GREATEST(COALESCE(MAX({col}), 0) + 1, {}) AS n FROM {q_table}) AS next",
+                        pg_literal(&q_table),
+                        pg_literal(&c.name),
+                        table.auto_increment.unwrap_or(1),
+                        col = quote_pg(&c.name)
+                    ));
+                } else {
+                    block(&mut plan, Some(name), format!("{place} is AUTO_INCREMENT but becomes {target_type}, which can't hold an identity."));
+                }
+            } else if let Some(raw) = &c.default {
+                match types::pg_default(raw, &c.extra, &upper, catalog.mariadb) {
+                    Ok(Some(default)) => definition.push_str(&format!(" DEFAULT {default}")),
+                    Ok(None) => {}
+                    Err(why) => {
+                        warn(&mut plan, Some(name), format!("{place}: {why}; the column has no default for now."));
+                        plan.manual.push(Manual {
+                            table: Some(name.clone()),
+                            reason: format!("{place}: {why}."),
+                            sql: format!("ALTER TABLE {q_table} ALTER COLUMN {} SET DEFAULT /* translate: {} */;", quote_pg(&c.name), raw.replace("*/", "* /")),
+                        });
+                    }
+                }
+            }
+            if c.updates_on_change() {
+                if c.extra.contains("current_timestamp") {
+                    warn(&mut plan, Some(name), format!("{place} is ON UPDATE CURRENT_TIMESTAMP; PostgreSQL needs a trigger for that, written for you to review."));
+                    plan.manual.push(Manual {
+                        table: Some(name.clone()),
+                        reason: format!("{place} refreshes on every UPDATE in MySQL; this trigger does the same."),
+                        sql: update_trigger(schema, name, &c.name),
+                    });
+                } else {
+                    block(&mut plan, Some(name), format!("{place} has ON UPDATE {}, which has no PostgreSQL equal.", c.extra));
+                }
+            }
+            if !c.comment.is_empty() {
+                comments.push(format!("COMMENT ON COLUMN {q_table}.{} IS {}", quote_pg(&c.name), pg_literal(&c.comment)));
+            }
+            definitions.push(definition);
+            columns.push(ColumnPlan {
+                name: c.name.clone(),
+                source_type: c.column_type.clone(),
+                target_type,
+                kind,
+                note,
+            });
+        }
+        let key: Vec<usize> = table
+            .primary_key
+            .iter()
+            .filter_map(|k| columns.iter().position(|c| c.name.eq_ignore_ascii_case(k)))
+            .collect();
+        if table.primary_key.is_empty() {
+            warn(&mut plan, Some(name), format!("{name} has no primary key: it copies in one pass, and a stopped run copies it again from the start."));
+        } else {
+            let pkey = types::bounded_name(&format!("{name}_pkey"), &format!("{name}\0pkey"));
+            let key_columns: Vec<String> = table.primary_key.iter().map(|k| quote_pg(k)).collect();
+            definitions.push(format!("CONSTRAINT {} PRIMARY KEY ({})", quote_pg(&pkey), key_columns.join(", ")));
+        }
+        if !table.comment.is_empty() {
+            comments.insert(0, format!("COMMENT ON TABLE {q_table} IS {}", pg_literal(&table.comment)));
+        }
+
+        let mut indexes = Vec::new();
+        for index in &table.indexes {
+            let label = format!("{name}.{}", index.name);
+            if index.kind == "FULLTEXT" || index.kind == "SPATIAL" {
+                warn(&mut plan, Some(name), format!("The {} index {label} isn't carried over.", index.kind.to_lowercase()));
+                if index.kind == "FULLTEXT" {
+                    let text: Vec<String> = index
+                        .columns
+                        .iter()
+                        .filter_map(|c| c.name.as_ref())
+                        .map(|c| format!("coalesce({}, '')", quote_pg(c)))
+                        .collect();
+                    plan.manual.push(Manual {
+                        table: Some(name.clone()),
+                        reason: format!("{label} is a FULLTEXT index; PostgreSQL searches text with tsvector and a GIN index."),
+                        sql: format!(
+                            "CREATE INDEX {} ON {q_table} USING gin (to_tsvector('simple', {}));",
+                            quote_pg(&types::index_name(name, &index.name)),
+                            text.join(" || ' ' || ")
+                        ),
+                    });
+                }
+                continue;
+            }
+            if index.columns.iter().any(|c| c.name.is_none()) {
+                warn(&mut plan, Some(name), format!("The index {label} uses an expression and isn't carried over."));
+                continue;
+            }
+            let parts: Vec<String> = index
+                .columns
+                .iter()
+                .map(|c| {
+                    let column = quote_pg(c.name.as_deref().unwrap_or_default());
+                    let part = match c.prefix {
+                        Some(n) => format!("(substring({column} from 1 for {n}))"),
+                        None => column,
+                    };
+                    if c.descending { format!("{part} DESC") } else { part }
+                })
+                .collect();
+            indexes.push(format!(
+                "CREATE {}INDEX IF NOT EXISTS {} ON {q_table} ({})",
+                if index.unique { "UNIQUE " } else { "" },
+                quote_pg(&types::index_name(name, &index.name)),
+                parts.join(", ")
+            ));
+            if !index.comment.is_empty() {
+                comments.push(format!(
+                    "COMMENT ON INDEX {} IS {}",
+                    qualified(schema, &types::index_name(name, &index.name)),
+                    pg_literal(&index.comment)
+                ));
+            }
+        }
+
+        let mut foreign_keys = Vec::new();
+        for fk in &table.foreign_keys {
+            let constraint = types::bounded_name(&fk.name, &format!("{name}\0{}", fk.name));
+            let columns: Vec<String> = fk.columns.iter().map(|c| quote_pg(c)).collect();
+            let referenced: Vec<String> = fk.ref_columns.iter().map(|c| quote_pg(c)).collect();
+            let mut sql = format!(
+                "ALTER TABLE {q_table} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+                quote_pg(&constraint),
+                columns.join(", "),
+                qualified(schema, &fk.ref_table),
+                referenced.join(", ")
+            );
+            for (event, rule) in [("DELETE", &fk.on_delete), ("UPDATE", &fk.on_update)] {
+                if matches!(rule.as_str(), "CASCADE" | "SET NULL" | "SET DEFAULT" | "RESTRICT") {
+                    sql.push_str(&format!(" ON {event} {rule}"));
+                }
+            }
+            if fk.ref_schema != catalog.database {
+                warn(&mut plan, Some(name), format!("The foreign key {name}.{} points into the database {}; it isn't carried over.", fk.name, fk.ref_schema));
+            } else if !chosen.contains(&fk.ref_table) {
+                warn(&mut plan, Some(name), format!("The foreign key {name}.{} points to {}, which isn't being migrated; its SQL is saved for later.", fk.name, fk.ref_table));
+                plan.manual.push(Manual {
+                    table: Some(name.clone()),
+                    reason: format!("{} wasn't migrated; run this once it is.", fk.ref_table),
+                    sql: format!("{sql};"),
+                });
+            } else {
+                let joined: Vec<String> = fk
+                    .columns
+                    .iter()
+                    .zip(&fk.ref_columns)
+                    .map(|(from, to)| format!("p.{} = c.{}", quote_pg(to), quote_pg(from)))
+                    .collect();
+                let present: Vec<String> = fk.columns.iter().map(|c| format!("c.{} IS NOT NULL", quote_pg(c))).collect();
+                let orphans = format!(
+                    "SELECT c.* FROM {q_table} c WHERE {} AND NOT EXISTS (SELECT 1 FROM {} p WHERE {})",
+                    present.join(" AND "),
+                    qualified(schema, &fk.ref_table),
+                    joined.join(" AND ")
+                );
+                foreign_keys.push(ForeignKeyPlan { name: constraint, sql, orphans });
+            }
+        }
+
+        plan.tables.push(TablePlan {
+            name: name.clone(),
+            rows: table.rows,
+            key_types: key.iter().map(|&k| columns[k].source_type.clone()).collect(),
+            key,
+            columns,
+            create: format!("CREATE TABLE {q_table} (\n  {}\n)", definitions.join(",\n  ")),
+            indexes,
+            parents: table
+                .foreign_keys
+                .iter()
+                .filter(|fk| fk.ref_schema == catalog.database && chosen.contains(&fk.ref_table))
+                .map(|fk| fk.ref_table.clone())
+                .collect(),
+            foreign_keys,
+            comments,
+            sequence,
+            exists: exists.is_some(),
+        });
+    }
+
+    let list = |names: Vec<String>| names.join(", ");
+    if !catalog.views.is_empty() {
+        warn(&mut plan, None, format!("Views aren't converted (MySQL SQL can't be translated safely): {}.", list(catalog.views.clone())));
+    }
+    if !catalog.routines.is_empty() {
+        warn(&mut plan, None, format!("Functions and procedures aren't converted: {}.", list(catalog.routines.iter().map(|(_, n)| n.clone()).collect())));
+    }
+    let triggers: Vec<String> =
+        catalog.triggers.iter().filter(|(t, _)| chosen.contains(t)).map(|(t, n)| format!("{n} on {t}")).collect();
+    if !triggers.is_empty() {
+        warn(&mut plan, None, format!("Triggers aren't converted: {}.", list(triggers)));
+    }
+    plan
+}
+
+/// MySQL's ON UPDATE CURRENT_TIMESTAMP as a trigger: the column is
+/// refreshed when an UPDATE leaves it as it was.
+fn update_trigger(schema: &str, table: &str, column: &str) -> String {
+    let function = types::bounded_name(&format!("{table}_{column}_on_update"), &format!("{table}\0{column}\0fn"));
+    let col = quote_pg(column);
+    format!(
+        "CREATE OR REPLACE FUNCTION {f}() RETURNS trigger LANGUAGE plpgsql AS $$\nBEGIN\n  IF NEW.{col} IS NOT DISTINCT FROM OLD.{col} THEN\n    NEW.{col} := CURRENT_TIMESTAMP;\n  END IF;\n  RETURN NEW;\nEND\n$$;\nCREATE TRIGGER {t} BEFORE UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION {f}();",
+        f = qualified(schema, &function),
+        t = quote_pg(&function),
+        table = qualified(schema, table),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mysql::{Column, ForeignKey, Index, IndexColumn};
+
+    fn column(name: &str, column_type: &str) -> Column {
+        Column { name: name.into(), column_type: column_type.into(), nullable: false, ..Default::default() }
+    }
+
+    fn catalog() -> Catalog {
+        let users = Table {
+            name: "users".into(),
+            engine: "InnoDB".into(),
+            rows: 10,
+            auto_increment: None,
+            columns: vec![
+                Column { key: "PRI".into(), ..column("id", "char(36)") },
+                column("email", "varchar(255)"),
+                column("active", "tinyint(1)"),
+                Column { default: Some("CURRENT_TIMESTAMP".into()), extra: "default_generated on update current_timestamp".into(), ..column("updated_at", "timestamp") },
+                column("role", "enum('admin','user')"),
+            ],
+            primary_key: vec!["id".into()],
+            indexes: vec![Index {
+                name: "email".into(),
+                unique: true,
+                kind: "BTREE".into(),
+                columns: vec![IndexColumn { name: Some("email".into()), prefix: Some(20), descending: false }],
+                comment: String::new(),
+            }],
+            ..Default::default()
+        };
+        let orders = Table {
+            name: "orders".into(),
+            engine: "InnoDB".into(),
+            rows: 100,
+            auto_increment: Some(101),
+            columns: vec![
+                Column { key: "PRI".into(), extra: "auto_increment".into(), ..column("id", "bigint unsigned") },
+                column("user_id", "char(36)"),
+                Column { nullable: true, ..column("shipped", "datetime") },
+                column("total", "decimal(10,2)"),
+            ],
+            primary_key: vec!["id".into()],
+            foreign_keys: vec![ForeignKey {
+                name: "orders_user".into(),
+                columns: vec!["user_id".into()],
+                ref_schema: "shop".into(),
+                ref_table: "users".into(),
+                ref_columns: vec!["id".into()],
+                on_update: "NO ACTION".into(),
+                on_delete: "CASCADE".into(),
+            }],
+            ..Default::default()
+        };
+        let log = Table { name: "log".into(), engine: "MyISAM".into(), columns: vec![column("line", "text")], ..Default::default() };
+        Catalog {
+            database: "shop".into(),
+            version: "8.0.36".into(),
+            tables: vec![log, orders, users],
+            views: vec!["totals".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn plans_types_keys_and_objects() {
+        let plan = build(&catalog(), &Checks::new(), &Options::default(), &Target::default(), false);
+        assert_eq!(plan.blockers().count(), 0, "{:?}", plan.issues);
+        let users = plan.tables.iter().find(|t| t.name == "users").unwrap();
+        assert_eq!(
+            users.create,
+            "CREATE TABLE \"public\".\"users\" (\n  \"id\" UUID NOT NULL,\n  \"email\" VARCHAR(255) NOT NULL,\n  \"active\" BOOLEAN NOT NULL,\n  \
+             \"updated_at\" TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,\n  \"role\" \"public\".\"users_role_enum\" NOT NULL,\n  \
+             CONSTRAINT \"users_pkey\" PRIMARY KEY (\"id\")\n)"
+        );
+        assert_eq!(users.indexes, ["CREATE UNIQUE INDEX IF NOT EXISTS \"users_email\" ON \"public\".\"users\" ((substring(\"email\" from 1 for 20)))"]);
+        assert_eq!(plan.enums[0].1, "CREATE TYPE \"public\".\"users_role_enum\" AS ENUM ('admin', 'user')");
+        let orders = plan.tables.iter().find(|t| t.name == "orders").unwrap();
+        assert!(orders.create.contains("\"id\" BIGINT NOT NULL GENERATED BY DEFAULT AS IDENTITY"), "no data says it fits: {}", orders.create);
+        assert!(orders.create.contains("\"user_id\" UUID NOT NULL"), "follows the key it references");
+        assert_eq!(orders.columns[2].kind, Kind::Temporal);
+        assert!(orders.sequence.as_ref().unwrap().contains("101"));
+        assert_eq!(
+            orders.foreign_keys[0].sql,
+            "ALTER TABLE \"public\".\"orders\" ADD CONSTRAINT \"orders_user\" FOREIGN KEY (\"user_id\") REFERENCES \"public\".\"users\" (\"id\") ON DELETE CASCADE"
+        );
+        assert_eq!(
+            orders.foreign_keys[0].orphans,
+            "SELECT c.* FROM \"public\".\"orders\" c WHERE c.\"user_id\" IS NOT NULL AND NOT EXISTS \
+             (SELECT 1 FROM \"public\".\"users\" p WHERE p.\"id\" = c.\"user_id\")"
+        );
+        assert_eq!(orders.key, [0]);
+        let log = plan.tables.iter().find(|t| t.name == "log").unwrap();
+        assert!(log.key.is_empty());
+        let warnings: Vec<&str> = plan.warnings().map(|w| w.text.as_str()).collect();
+        assert!(warnings.iter().any(|w| w.contains("MyISAM")));
+        assert!(warnings.iter().any(|w| w.contains("no primary key")));
+        assert!(warnings.iter().any(|w| w.contains("Views")));
+        assert!(plan.manual.iter().any(|m| m.sql.contains("CREATE TRIGGER")));
+    }
+
+    #[test]
+    fn the_data_decides() {
+        let mut checks = Checks::new();
+        checks.insert(("users".into(), "id".into()), ColumnCheck { not_uuids: 2, ..Default::default() });
+        checks.insert(("orders".into(), "id".into()), ColumnCheck { max: Some(u64::MAX as u128), ..Default::default() });
+        checks.insert(("orders".into(), "shipped".into()), ColumnCheck { zero_dates: 3, ..Default::default() });
+        checks.insert(("users".into(), "active".into()), ColumnCheck { not_booleans: 1, ..Default::default() });
+        checks.insert(("users".into(), "role".into()), ColumnCheck { enum_markers: 4, ..Default::default() });
+        let plan = build(&catalog(), &checks, &Options::default(), &Target::default(), false);
+        let users = plan.tables.iter().find(|t| t.name == "users").unwrap();
+        let orders = plan.tables.iter().find(|t| t.name == "orders").unwrap();
+        assert!(users.create.contains("\"id\" CHAR(36)") && orders.create.contains("\"user_id\" CHAR(36)"), "both ends stay text");
+        assert!(plan.enums[0].1.ends_with("'user', '')"));
+        let blockers: Vec<&str> = plan.blockers().map(|b| b.text.as_str()).collect();
+        assert!(blockers.iter().any(|b| b.contains("AUTO_INCREMENT with values past BIGINT")), "{blockers:?}");
+        assert!(blockers.iter().any(|b| b.contains("aren't 0 or 1")));
+        assert!(plan.warnings().any(|w| w.text.contains("zero date") && w.text.contains("NULL")), "nullable: a warning");
+        // A cast settles both.
+        let options = Options { casts: "users.active=smallint\norders.id=numeric(20)".into(), ..Default::default() };
+        let plan = build(&catalog(), &checks, &options, &Target::default(), false);
+        let blockers: Vec<&str> = plan.blockers().map(|b| b.text.as_str()).collect();
+        assert!(blockers.iter().any(|b| b.contains("can't hold an identity")), "a numeric identity still can't be: {blockers:?}");
+        assert!(!blockers.iter().any(|b| b.contains("0 or 1")));
+    }
+
+    #[test]
+    fn the_target_and_the_choice() {
+        let target = Target { tables: [("users".to_string(), false)].into(), enums: BTreeSet::new() };
+        let plan = build(&catalog(), &Checks::new(), &Options::default(), &target, false);
+        assert!(plan.blockers().any(|b| b.text.contains("already in the schema")));
+        assert_eq!(build(&catalog(), &Checks::new(), &Options::default(), &target, true).blockers().count(), 0, "resuming");
+        let options = Options { tables: Some(["orders".to_string()].into()), ..Default::default() };
+        let plan = build(&catalog(), &Checks::new(), &options, &Target::default(), false);
+        assert_eq!(plan.skipped, ["log", "users"]);
+        assert!(plan.tables[0].foreign_keys.is_empty());
+        assert!(plan.manual.iter().any(|m| m.sql.contains("REFERENCES \"public\".\"users\"")));
+        assert!(plan.tables[0].create.contains("\"user_id\" UUID"), "matches users.id when users moves later");
+        let data_only = Options { phase: Phase::DataOnly, ..Default::default() };
+        assert!(build(&catalog(), &Checks::new(), &data_only, &Target::default(), false).blockers().any(|b| b.text.contains("data-only")));
+    }
+}

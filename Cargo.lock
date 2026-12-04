@@ -9662,6 +9662,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tm-migrate"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "tm-core",
+]
+
+[[package]]
 name = "tm-schema"
 version = "0.1.0"
 dependencies = [
