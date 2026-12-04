@@ -51,6 +51,23 @@ actions!(
 );
 
 actions!(
+    diagram,
+    [
+        /// Zoom the ER diagram in.
+        ZoomIn,
+        ZoomOut,
+        /// Show every table.
+        ZoomToFit,
+        /// Zoom to 100%.
+        ActualSize,
+        /// Zoom to the selected table.
+        ZoomToSelection,
+        /// Clear the selection.
+        Deselect,
+    ]
+);
+
+actions!(
     table,
     [
         /// Commit pending changes.
@@ -148,6 +165,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-d", ToggleInspector, Some("Workspace")),
         KeyBinding::new("cmd-shift-a", ToggleAssistant, Some("Workspace")),
         KeyBinding::new("cmd-shift-r", ShowDiagram, Some("Workspace")),
+        // As in drawing apps: ⇧1 fits, ⇧2 zooms to the selection, ⇧0 is
+        // 100% (⌘0 is the sidebar's).
+        KeyBinding::new("cmd-=", ZoomIn, Some("Diagram")),
+        KeyBinding::new("cmd--", ZoomOut, Some("Diagram")),
+        KeyBinding::new("shift-1", ZoomToFit, Some("Diagram")),
+        KeyBinding::new("shift-2", ZoomToSelection, Some("Diagram")),
+        KeyBinding::new("shift-0", ActualSize, Some("Diagram")),
+        KeyBinding::new("escape", Deselect, Some("Diagram")),
         // The editor runs it itself (as its own ⌘↩); this one serves the
         // rest of the tab, and names the key in tooltips.
         KeyBinding::new("cmd-enter", RunCurrent, Some("QueryTab")),

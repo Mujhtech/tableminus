@@ -20,6 +20,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use gpui_kit::{
@@ -39,6 +40,7 @@ use tm_core::{ColumnInfo, Database, ForeignKey, TableInfo, TableKind};
 use tm_diagram::{Diagram, HEADER, ROW};
 use tm_store::UiState;
 
+use super::actions::{ActualSize, Deselect, ZoomIn, ZoomOut, ZoomToFit, ZoomToSelection};
 use crate::state::AppState;
 
 /// More than this many tables are left out: a diagram of thousands helps
@@ -46,6 +48,8 @@ use crate::state::AppState;
 const MAX_TABLES: usize = 400;
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 2.;
+/// How long the view takes to glide where it is sent.
+const GLIDE: Duration = Duration::from_millis(220);
 /// Below this zoom the rows' text is too small to read, and drawn as bars.
 const READABLE_ROWS: f32 = 0.5;
 /// And below this, the tables' names.
@@ -114,6 +118,14 @@ struct Palette {
     key: Hsla,
 }
 
+/// The view on its way where it was sent (Fit, a zoom button, a table
+/// shown): the diagram point at its middle, and the zoom, from and to.
+struct Glide {
+    from: ((f32, f32), f32),
+    to: ((f32, f32), f32),
+    start: Instant,
+}
+
 enum Drag {
     /// The background: the view moves.
     Pan { from: Point<Pixels>, pan: Point<Pixels> },
@@ -154,6 +166,7 @@ pub struct DiagramTab {
     zoom: f32,
     /// Where the diagram's origin is, from the view's top left.
     pan: Point<Pixels>,
+    glide: Option<Glide>,
     drag: Option<Drag>,
     hovered: Option<usize>,
     selected: Option<usize>,
@@ -197,6 +210,7 @@ impl DiagramTab {
             error: None,
             zoom: 1.,
             pan: point(px(40.), px(40.)),
+            glide: None,
             drag: None,
             hovered: None,
             selected: None,
@@ -363,17 +377,77 @@ impl DiagramTab {
             return;
         };
         self.select(Some(ix), cx);
-        self.fit_pending = false;
-        let size = self.viewport.get().size;
-        let size = if size.width > px(0.) { size } else { gpui_kit::size(px(900.), px(600.)) };
-        self.zoom = self.zoom.max(0.8);
+        let zoom = self.target().1.max(0.8);
+        self.glide_to(self.middle_of(ix), zoom, cx);
+    }
+
+    /// The middle of a table's card, in the diagram.
+    fn middle_of(&self, ix: usize) -> (f32, f32) {
         let (x, y) = self.positions[ix];
         let t = &self.diagram.tables[ix];
-        self.pan = point(
-            size.width / 2. - px((x + t.width / 2.) * self.zoom),
-            size.height / 2. - px((y + t.height() / 2.) * self.zoom),
-        );
+        (x + t.width / 2., y + t.height() / 2.)
+    }
+
+    /// The view's size, or a likely one before it is first drawn.
+    fn view_size(&self) -> Size<Pixels> {
+        let size = self.viewport.get().size;
+        if size.width > px(0.) { size } else { gpui_kit::size(px(900.), px(600.)) }
+    }
+
+    /// Where the view is going (or is): the diagram point at its middle,
+    /// and the zoom.
+    fn target(&self) -> ((f32, f32), f32) {
+        match &self.glide {
+            Some(glide) => glide.to,
+            None => (self.middle_now(), self.zoom),
+        }
+    }
+
+    /// The diagram point at the view's middle now, mid-glide or not.
+    fn middle_now(&self) -> (f32, f32) {
+        let size = self.view_size();
+        (f32::from(size.width / 2. - self.pan.x) / self.zoom, f32::from(size.height / 2. - self.pan.y) / self.zoom)
+    }
+
+    /// Put the diagram point `middle` at the view's middle, at `zoom`.
+    fn place_view(&mut self, (x, y): (f32, f32), zoom: f32) {
+        let size = self.view_size();
+        self.zoom = zoom;
+        self.pan = point(size.width / 2. - px(x * zoom), size.height / 2. - px(y * zoom));
+    }
+
+    /// Send the view there: eased, once the diagram is on screen; at once
+    /// while it is first laid out.
+    fn glide_to(&mut self, middle: (f32, f32), zoom: f32, cx: &mut Context<Self>) {
+        let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        if self.fit_pending || self.viewport.get().size.width <= px(0.) {
+            self.glide = None;
+            self.place_view(middle, zoom);
+        } else {
+            self.glide = Some(Glide { from: (self.middle_now(), self.zoom), to: (middle, zoom), start: Instant::now() });
+        }
+        self.fit_pending = false;
         cx.notify();
+    }
+
+    /// Move the view along its glide; each frame until it arrives. The
+    /// zoom changes by the same ratio each moment, the middle at an even
+    /// pace, both easing out.
+    fn advance_glide(&mut self, window: &mut Window) {
+        let Some(glide) = &self.glide else {
+            return;
+        };
+        let t = (glide.start.elapsed().as_secs_f32() / GLIDE.as_secs_f32()).min(1.);
+        let e = 1. - (1. - t).powi(3);
+        let (((x0, y0), z0), ((x1, y1), z1)) = (glide.from, glide.to);
+        let zoom = (z0.ln() + (z1.ln() - z0.ln()) * e).exp();
+        let middle = (x0 + (x1 - x0) * e, y0 + (y1 - y0) * e);
+        if t >= 1. {
+            self.glide = None;
+        } else {
+            window.request_animation_frame();
+        }
+        self.place_view(middle, zoom);
     }
 
     fn select(&mut self, table: Option<usize>, cx: &mut Context<Self>) {
@@ -427,15 +501,25 @@ impl DiagramTab {
         }
         let (w, h) = (f32::from(size.width), f32::from(size.height));
         let zoom = ((w - 80.) / (x2 - x1)).min((h - 80.) / (y2 - y1)).clamp(MIN_ZOOM, 1.);
-        self.zoom = zoom;
-        self.pan = point(px((w - (x2 - x1) * zoom) / 2. - x1 * zoom), px((h - (y2 - y1) * zoom) / 2. - y1 * zoom));
-        self.fit_pending = false;
-        cx.notify();
+        self.glide_to(((x1 + x2) / 2., (y1 + y2) / 2.), zoom, cx);
+    }
+
+    /// The selected table filling the view, at 100% at most.
+    fn zoom_to_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(ix) = self.selected else {
+            return;
+        };
+        let size = self.view_size();
+        let t = &self.diagram.tables[ix];
+        let (w, h) = (f32::from(size.width), f32::from(size.height));
+        let zoom = ((w - 120.) / t.width).min((h - 120.) / t.height()).min(1.);
+        self.glide_to(self.middle_of(ix), zoom, cx);
     }
 
     /// Zoom to `zoom`, keeping the point `at` (from the view's top left)
     /// where it is.
     fn zoom_at(&mut self, zoom: f32, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.glide = None;
         let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         let scale = zoom / self.zoom;
         self.pan = point(at.x - (at.x - self.pan.x) * scale, at.y - (at.y - self.pan.y) * scale);
@@ -444,10 +528,11 @@ impl DiagramTab {
         cx.notify();
     }
 
+    /// Zoom about the view's middle, eased; pressed again on the way, from
+    /// where it was going.
     fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
-        let size = self.viewport.get().size;
-        let middle = point(size.width / 2., size.height / 2.);
-        self.zoom_at(self.zoom * factor, middle, cx);
+        let (middle, zoom) = self.target();
+        self.glide_to(middle, zoom * factor, cx);
     }
 
     /// A point of the window, in the view and in the diagram.
@@ -468,6 +553,7 @@ impl DiagramTab {
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        self.glide = None;
         let (_, at) = self.local(event.position);
         match self.card_at(at) {
             Some(ix) if event.click_count >= 2 => {
@@ -528,6 +614,7 @@ impl DiagramTab {
             let factor = (1. - f32::from(delta.y) / 300.).clamp(0.5, 1.5);
             self.zoom_at(self.zoom * factor, local, cx);
         } else {
+            self.glide = None;
             self.pan = self.pan + delta;
             self.fit_pending = false;
             cx.notify();
@@ -719,7 +806,7 @@ impl DiagramTab {
                     .ghost()
                     .small()
                     .icon(IconName::Minus)
-                    .tooltip("Zoom out")
+                    .tooltip_with_action("Zoom out", &ZoomOut, Some("Diagram"))
                     .on_click(cx.listener(|this, _, _, cx| this.zoom_by(1. / 1.25, cx))),
             )
             .child(
@@ -727,15 +814,18 @@ impl DiagramTab {
                     .ghost()
                     .small()
                     .label(format!("{:.0}%", self.zoom * 100.))
-                    .tooltip("Actual size")
-                    .on_click(cx.listener(|this, _, _, cx| this.zoom_by(1. / this.zoom, cx))),
+                    .tooltip_with_action("Actual size", &ActualSize, Some("Diagram"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let (middle, _) = this.target();
+                        this.glide_to(middle, 1., cx);
+                    })),
             )
             .child(
                 Button::new("diagram-zoom-in")
                     .ghost()
                     .small()
                     .icon(IconName::Plus)
-                    .tooltip("Zoom in")
+                    .tooltip_with_action("Zoom in", &ZoomIn, Some("Diagram"))
                     .on_click(cx.listener(|this, _, _, cx| this.zoom_by(1.25, cx))),
             )
             .child(
@@ -743,7 +833,7 @@ impl DiagramTab {
                     .ghost()
                     .small()
                     .icon(IconName::Maximize)
-                    .tooltip("Fit to the window")
+                    .tooltip_with_action("Fit to the window", &ZoomToFit, Some("Diagram"))
                     .on_click(cx.listener(|this, _, _, cx| this.fit(cx))),
             )
     }
@@ -1101,6 +1191,7 @@ impl Focusable for DiagramTab {
 impl Render for DiagramTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.measure_texts(cx);
+        self.advance_glide(window);
         if self.fit_pending && self.loading.is_none() && !self.diagram.tables.is_empty() {
             if self.viewport.get().size.width > px(0.) {
                 self.fit(cx);
@@ -1218,6 +1309,19 @@ impl Render for DiagramTab {
         v_flex()
             .key_context("Diagram")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom_by(1.25, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom_by(1. / 1.25, cx)))
+            .on_action(cx.listener(|this, _: &ZoomToFit, _, cx| this.fit(cx)))
+            .on_action(cx.listener(|this, _: &ActualSize, _, cx| {
+                let (middle, _) = this.target();
+                this.glide_to(middle, 1., cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomToSelection, _, cx| this.zoom_to_selection(cx)))
+            .on_action(cx.listener(|this, _: &Deselect, _, cx| {
+                this.select(None, cx);
+                cx.notify();
+            }))
+
             .size_full()
             .child(self.render_toolbar(cx))
             .child(body)
