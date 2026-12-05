@@ -3,15 +3,17 @@
 //! key, address and model) and Agents (the local MCP server). Changes apply
 //! at once and are saved; API keys go to the keychain.
 
+use std::{cell::Cell, rc::Rc};
+
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, FocusableExt as _, Icon, Sizable as _, StyledExt as _,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
         button::Button,
-        checkbox::Checkbox,
         menu::{DropdownMenu as _, PopupMenuItem},
         h_flex,
-        input::{Input, InputEvent, InputState},
+        input::{Input, InputEvent, InputState, NumberInput, NumberInputEvent, StepAction},
+        switch::Switch,
         tab::{Tab, TabBar},
         v_flex,
     },
@@ -61,15 +63,6 @@ impl Page {
             Page::Agents => "Agents",
         }
     }
-
-    /// The window's height for the pane.
-    fn height(self) -> f32 {
-        match self {
-            Page::General => START_HEIGHT,
-            Page::Ai => 450.,
-            Page::Agents => 380.,
-        }
-    }
 }
 
 pub struct SettingsView {
@@ -86,21 +79,31 @@ pub struct SettingsView {
     ai_status: Option<(bool, SharedString)>,
     ai_checking: bool,
     drag: super::chrome::WindowDrag,
+    /// The window height last asked for, to fit the page.
+    fitted: Rc<Cell<Option<Pixels>>>,
     _subscriptions: Vec<Subscription>,
 }
 
 /// The window's width, whichever pane shows.
-pub const WIDTH: f32 = 560.;
-/// Its height as it opens, on General.
-pub const START_HEIGHT: f32 = 400.;
+pub const WIDTH: f32 = 620.;
+/// Its height as it opens, on General (each page then fits its own).
+pub const START_HEIGHT: f32 = 561.;
 
 const APPEARANCES: [Appearance; 3] = [Appearance::System, Appearance::Light, Appearance::Dark];
 
 impl SettingsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = AppState::settings(cx);
-        let page_size = cx.new(|cx| InputState::new(window, cx).default_value(settings.page_size.to_string()));
-        let font_size = cx.new(|cx| InputState::new(window, cx).default_value(settings.font_size.to_string()));
+        // Their − and + step here, so a click is saved at once.
+        let number = |value: String, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut input = InputState::new(window, cx).default_value(value);
+                input.set_step(None, window, cx);
+                input
+            })
+        };
+        let page_size = number(settings.page_size.to_string(), window, cx);
+        let font_size = number(settings.font_size.to_string(), window, cx);
         let agents_port = cx.new(|cx| InputState::new(window, cx).default_value(settings.agents.port.to_string()));
         let commit = |field: fn(&mut Settings, &str)| {
             move |this: &mut Self, input: Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>| {
@@ -132,6 +135,21 @@ impl SettingsView {
                 let f = commit(|s, v| s.font_size = v.parse().unwrap_or(s.font_size));
                 move |this, input, event, window, cx| f(this, input.clone(), event, window, cx)
             }),
+            cx.subscribe_in(&font_size, window, |this, _, event: &NumberInputEvent, window, cx| {
+                let NumberInputEvent::Step(action) = event;
+                let up = *action == StepAction::Increment;
+                this.change(|s| s.font_size = if up { s.font_size + 1 } else { s.font_size.saturating_sub(1) }, window, cx);
+            }),
+            cx.subscribe_in(&page_size, window, |this, _, event: &NumberInputEvent, window, cx| {
+                let NumberInputEvent::Step(action) = event;
+                let up = *action == StepAction::Increment;
+                // In hundreds, from a round number.
+                this.change(
+                    |s| s.page_size = if up { (s.page_size / 100 + 1) * 100 } else { s.page_size.saturating_sub(1) / 100 * 100 },
+                    window,
+                    cx,
+                );
+            }),
             cx.subscribe_in(&agents_port, window, {
                 let f = commit(|s, v| s.agents.port = v.parse().unwrap_or(s.agents.port));
                 move |this, input, event, window, cx| f(this, input.clone(), event, window, cx)
@@ -151,6 +169,7 @@ impl SettingsView {
             ai_status: None,
             ai_checking: false,
             drag: Default::default(),
+            fitted: Rc::default(),
             _subscriptions: subscriptions,
         };
         this.load_ai_fields(window, cx);
@@ -159,8 +178,9 @@ impl SettingsView {
 
     fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != page {
+            // The window fits the new page as it draws.
             self.page = page;
-            window.resize(size(px(WIDTH), px(page.height())));
+            window.blur(cx);
             cx.notify();
         }
     }
@@ -286,6 +306,13 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Change one setting and save.
+    fn change(&mut self, f: impl FnOnce(&mut Settings), window: &mut Window, cx: &mut Context<Self>) {
+        let mut settings = AppState::settings(cx);
+        f(&mut settings);
+        self.save(settings, window, cx);
+    }
+
     fn save(&mut self, settings: Settings, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(err) = AppState::set_settings(settings, cx) {
             window.push_toast(Toast::error(format!("Could not save preferences: {}", super::error_text(&err))), cx);
@@ -302,166 +329,307 @@ impl SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = AppState::settings(cx);
-        // The window's title bar: the title centred, the bar moves the window.
-        let title_bar = self.drag.area(
-            h_flex()
-                .id("preferences-bar")
-                .h(px(super::chrome::BAR_HEIGHT))
-                .flex_shrink_0()
-                .justify_center()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().title_bar)
-                .text_sm()
-                .font_semibold()
-                .child("Preferences"),
-        );
+        let sections = match self.page {
+            Page::General => self.general(&settings, cx),
+            Page::Ai => self.ai(&settings, cx),
+            Page::Agents => self.agents(&settings, cx),
+        };
+        // The window takes the height of what the page shows.
+        let fitted = self.fitted.clone();
+        let content = v_flex()
+            .px_5()
+            .pt_4()
+            .pb(px(PAD_BOTTOM))
+            .gap_5()
+            .children(sections)
+            .on_children_prepainted(move |bounds, window, cx| {
+                let Some(last) = bounds.last() else {
+                    return;
+                };
+                let height = (last.bottom() + px(PAD_BOTTOM)).ceil();
+                if fitted.get() == Some(height) || (window.viewport_size().height - height).abs() < px(1.) {
+                    return;
+                }
+                fitted.set(Some(height));
+                window.defer(cx, move |window, _| window.resize(size(px(WIDTH), height)));
+            });
         v_flex()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .relative()
-            .child(title_bar)
-            .child(self.render_panes(cx))
-            .map(|this| match self.page {
-                Page::General => this.child(self.render_fields(&settings, cx)),
-                Page::Ai => this.child(self.render_ai(&settings, cx)),
-                Page::Agents => this.child(self.render_agents(&settings, cx)),
-            })
+            .child(self.render_chrome(cx))
+            .child(content)
             .children(super::toast::layer(window, cx))
     }
 }
 
+/// Space under the last group.
+const PAD_BOTTOM: f32 = 20.;
+
+/// A setting: its name and what it does on the left, its control on the
+/// right, as the Mac's own settings show them.
+struct Row {
+    title: SharedString,
+    description: Option<(SharedString, Option<Hsla>)>,
+    /// Shown in place of a description.
+    detail: Option<AnyElement>,
+    control: Option<AnyElement>,
+}
+
+impl Row {
+    fn new(title: impl Into<SharedString>) -> Self {
+        Self { title: title.into(), description: None, detail: None, control: None }
+    }
+
+    fn description(mut self, text: impl Into<SharedString>) -> Self {
+        self.description = Some((text.into(), None));
+        self
+    }
+
+    /// A description in a colour of its own: an error, a success.
+    fn status(mut self, text: impl Into<SharedString>, color: Hsla) -> Self {
+        self.description = Some((text.into(), Some(color)));
+        self
+    }
+
+    /// Something other than words under the title.
+    fn detail(mut self, detail: impl IntoElement) -> Self {
+        self.detail = Some(detail.into_any_element());
+        self
+    }
+
+    fn control(mut self, control: impl IntoElement) -> Self {
+        self.control = Some(control.into_any_element());
+        self
+    }
+}
+
+/// Rows in a rounded group, a hairline apart, under an optional heading.
+fn section(heading: Option<&'static str>, rows: Vec<Row>, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let (muted, border) = (theme.muted_foreground, theme.border);
+    v_flex()
+        .flex_shrink_0()
+        .gap_1p5()
+        .when_some(heading, |this, heading| {
+            this.child(div().px_1().text_xs().font_semibold().text_color(muted).child(heading))
+        })
+        .child(
+            v_flex()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(border)
+                .bg(theme.foreground.opacity(0.025))
+                .children(rows.into_iter().enumerate().map(|(ix, row)| {
+                    h_flex()
+                        .min_h(px(46.))
+                        .px_3()
+                        .py_2()
+                        .gap_4()
+                        .when(ix > 0, |this| this.border_t_1().border_color(border))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(div().text_sm().child(row.title))
+                                .when_some(row.description, |this, (text, color)| {
+                                    this.child(div().text_xs().text_color(color.unwrap_or(muted)).child(text))
+                                })
+                                .when_some(row.detail, |this, detail| {
+                                    this.child(div().text_xs().text_color(muted).child(detail))
+                                }),
+                        )
+                        .children(row.control.map(|control| h_flex().flex_shrink_0().gap_2().child(control)))
+                })),
+        )
+        .into_any_element()
+}
+
 impl SettingsView {
-    /// The panes, as a Mac app's settings show them: an icon over a name.
-    fn render_panes(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The title bar and the panes under it, in one bar as on the Mac: the
+    /// title names the pane shown.
+    fn render_chrome(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pane = |page: Page, icon: IconName, cx: &mut Context<Self>| {
             let selected = self.page == page;
             v_flex()
                 .id(page.title())
-                .w(px(68.))
-                .py_1()
+                .w(px(72.))
+                .pt_1()
+                .pb_1()
                 .gap_0p5()
                 .items_center()
-                .rounded(px(6.))
+                .rounded(px(7.))
                 .text_xs()
                 .when(selected, |this| this.bg(cx.theme().secondary_active).text_color(cx.theme().foreground))
                 .when(!selected, |this| {
-                    this.text_color(cx.theme().muted_foreground).hover(|this| this.bg(cx.theme().secondary_hover))
+                    this.text_color(cx.theme().muted_foreground)
+                        .hover(|this| this.bg(cx.theme().secondary_hover).text_color(cx.theme().foreground))
                 })
                 .child(Icon::new(icon).size_5())
                 .child(page.title())
+                // A pane, not a bare area: a press here doesn't move the window.
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(move |this, _, window, cx| this.show_page(page, window, cx)))
         };
-        h_flex()
-            .flex_shrink_0()
-            .justify_center()
-            .gap_1()
-            .py_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(pane(Page::General, IconName::Settings, cx))
-            .child(pane(Page::Ai, IconName::Sparkles, cx))
-            .child(pane(Page::Agents, IconName::Bot, cx))
+        self.drag.area(
+            v_flex()
+                .id("preferences-bar")
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().title_bar)
+                .child(
+                    h_flex()
+                        // Level with the traffic lights, which centre in the bar.
+                        .h(px(super::chrome::BAR_HEIGHT))
+                        .justify_center()
+                        .text_sm()
+                        .font_semibold()
+                        .child(self.page.title()),
+                )
+                .child(
+                    h_flex()
+                        .justify_center()
+                        .gap_1()
+                        .pb_2()
+                        .child(pane(Page::General, IconName::Settings, cx))
+                        .child(pane(Page::Ai, IconName::Sparkles, cx))
+                        .child(pane(Page::Agents, IconName::Bot, cx)),
+                ),
+        )
+    }
+
+    /// A number with − and + beside it.
+    fn number(input: &Entity<InputState>, width: f32) -> impl IntoElement {
+        div().w(px(width)).child(NumberInput::new(input).small())
+    }
+
+    fn general(&self, settings: &Settings, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let appearance_ix = APPEARANCES.iter().position(|a| *a == settings.appearance).unwrap_or(0);
+        let appearance = TabBar::new("appearance")
+            .segmented()
+            .small()
+            .child(Tab::new().label("System"))
+            .child(Tab::new().label("Light"))
+            .child(Tab::new().label("Dark"))
+            .selected_index(appearance_ix)
+            .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                this.change(|s| s.appearance = APPEARANCES[*ix], window, cx)
+            }));
+        let switch = |id: &'static str, on: bool, set: fn(&mut Settings, bool), cx: &mut Context<Self>| {
+            Switch::new(id)
+                .checked(on)
+                .on_click(cx.listener(move |this, on: &bool, window, cx| this.change(|s| set(s, *on), window, cx)))
+        };
+        vec![
+            section(
+                Some("Display"),
+                vec![
+                    Row::new("Appearance").control(appearance),
+                    Row::new("Theme").control(self.theme_menu(settings, cx)),
+                    Row::new("Font size")
+                        .description("Points, for the grid and the SQL editor")
+                        .control(Self::number(&self.font_size, 104.)),
+                ],
+                cx,
+            ),
+            section(
+                Some("Data"),
+                vec![
+                    Row::new("Rows per page")
+                        .description("For tables opened from now on")
+                        .control(Self::number(&self.page_size, 120.)),
+                    Row::new("Query history")
+                        .description("Keep the queries you run, to find them again in History")
+                        .control(switch("record-history", settings.record_history, |s, on| s.record_history = on, cx)),
+                ],
+                cx,
+            ),
+            section(
+                Some("Safety"),
+                vec![
+                    Row::new("Safe mode")
+                        .description("Ask before every change, on every connection. Connections tagged Production always ask.")
+                        .control(switch("always-confirm", settings.always_confirm, |s, on| s.always_confirm = on, cx)),
+                ],
+                cx,
+            ),
+        ]
     }
 
     /// The local MCP server: on or off, its port, and what agents may change.
-    fn render_agents(&self, settings: &Settings, cx: &mut Context<Self>) -> impl IntoElement {
+    fn agents(&self, settings: &Settings, cx: &mut Context<Self>) -> Vec<AnyElement> {
         const CHANGES: [AgentChanges; 3] = [AgentChanges::Never, AgentChanges::Ask, AgentChanges::Allow];
-        let label = |text: &'static str| {
-            div().w(px(150.)).flex_shrink_0().text_right().text_sm().text_color(cx.theme().muted_foreground).child(text)
-        };
-        let hint = |text: SharedString, color: Hsla| div().pl(px(162.)).text_xs().text_color(color).child(text);
-        let activity = crate::agents::activity(cx);
         let (url, error) = {
+            let activity = crate::agents::activity(cx);
             let activity = activity.read(cx);
             (activity.url.clone(), activity.error.clone())
         };
-        let muted = cx.theme().muted_foreground;
-        let status: SharedString = match (&url, &error) {
-            (Some(url), _) => format!("Agents connect to {url}").into(),
-            (None, Some(error)) => format!("Not running: {error}").into(),
-            (None, None) => "Agents such as Claude Code and Cursor connect over MCP. Passwords stay here.".into(),
+        let server = Row::new("Let agents use your connections").control(
+            Switch::new("agents-enabled")
+                .checked(settings.agents.enabled)
+                .on_click(cx.listener(|this, on: &bool, window, cx| this.change(|s| s.agents.enabled = *on, window, cx))),
+        );
+        let server = match (url, error) {
+            (Some(url), _) => server.detail(
+                h_flex()
+                    .gap_1p5()
+                    .child(div().size(px(6.)).rounded_full().bg(cx.theme().success))
+                    .child("Listening on")
+                    .child(div().font_family(cx.theme().mono_font_family.clone()).child(url)),
+            ),
+            (None, Some(error)) => server.status(format!("Not running: {error}"), cx.theme().danger),
+            (None, None) => server.description("Claude Code, Cursor and other agents on this Mac connect over MCP. Passwords stay here."),
         };
         let changes_ix = CHANGES.iter().position(|c| *c == settings.agents.changes).unwrap_or(1);
-        let changes_hint: SharedString = match settings.agents.changes {
-            AgentChanges::Never => "Agents only read; statements that change data are refused.",
-            AgentChanges::Ask => "You allow or decline each change in Agent Activity.",
-            AgentChanges::Allow => "Changes run without asking, except on connections tagged Production.",
-        }
-        .into();
-        v_flex()
-            .flex_1()
-            .px_6()
-            .py_5()
-            .gap_3()
-            .child(
-                h_flex().gap_3().child(label("MCP server")).child(
-                    Checkbox::new("agents-enabled")
-                        .focus_ring(false)
-                        .label("Let agents on this Mac use my connections")
-                        .checked(settings.agents.enabled)
-                        .on_click(cx.listener(|this, on: &bool, window, cx| {
-                            let mut settings = AppState::settings(cx);
-                            settings.agents.enabled = *on;
-                            this.save(settings, window, cx);
-                        })),
-                ),
-            )
-            .child(hint(status, if error.is_some() { cx.theme().danger } else { muted }))
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(label("Port"))
-                    .child(div().w(px(90.)).child(Input::new(&self.agents_port).small()))
-                    .child(div().text_xs().text_color(muted).child("on 127.0.0.1 only")),
-            )
-            .child(
-                h_flex().gap_3().child(label("Changes to data")).child(
-                    TabBar::new("agents-changes")
-                        .segmented()
-                        .small()
-                        .child(Tab::new().label("Read only"))
-                        .child(Tab::new().label("Ask"))
-                        .child(Tab::new().label("Allow"))
-                        .selected_index(changes_ix)
-                        .on_click(cx.listener(|this, ix: &usize, window, cx| {
-                            let mut settings = AppState::settings(cx);
-                            settings.agents.changes = CHANGES[*ix];
-                            this.save(settings, window, cx);
-                        })),
-                ),
-            )
-            .child(hint(changes_hint, muted))
-            .child(
-                h_flex().gap_3().child(label("")).child(
+        let changes = TabBar::new("agents-changes")
+            .segmented()
+            .small()
+            .child(Tab::new().label("Read only"))
+            .child(Tab::new().label("Ask"))
+            .child(Tab::new().label("Allow"))
+            .selected_index(changes_ix)
+            .on_click(cx.listener(|this, ix: &usize, window, cx| this.change(|s| s.agents.changes = CHANGES[*ix], window, cx)));
+        let changes_hint = match settings.agents.changes {
+            AgentChanges::Never => "Agents only read: statements that change data are refused",
+            AgentChanges::Ask => "You allow or decline each one in Agent Activity",
+            AgentChanges::Allow => "They run without asking, except on connections tagged Production",
+        };
+        vec![
+            section(
+                Some("MCP server"),
+                vec![
+                    server,
+                    Row::new("Port")
+                        .description("On 127.0.0.1, so only this Mac can connect")
+                        .control(div().w(px(96.)).child(Input::new(&self.agents_port).small())),
+                ],
+                cx,
+            ),
+            section(
+                Some("Permissions"),
+                vec![Row::new("Changes to data").description(changes_hint).control(changes)],
+                cx,
+            ),
+            section(
+                None,
+                vec![Row::new("Agent Activity").description("Who is connected, and every call as it happens").control(
                     Button::new("open-agents")
                         .small()
-                        .label("Open Agent Activity")
+                        .label("Open")
+                        .tooltip_with_action("Open Agent Activity", &super::actions::ShowAgents, None)
                         .on_click(|_, window, cx| window.dispatch_action(Box::new(super::actions::ShowAgents), cx)),
-                ),
-            )
+                )],
+                cx,
+            ),
+        ]
     }
 
     /// Who answers the assistant, with what key, at what address, and which
     /// model.
-    fn render_ai(&self, settings: &Settings, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = |text: &'static str| {
-            div()
-                .w(px(150.))
-                .flex_shrink_0()
-                .text_right()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(text)
-        };
-        let hint = |text: SharedString| {
-            div()
-                .pl(px(162.))
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(text)
-        };
+    fn ai(&self, settings: &Settings, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let provider = settings.ai.provider;
         let view = cx.entity().downgrade();
         let provider_menu = Button::new("ai-provider")
@@ -490,55 +658,49 @@ impl SettingsView {
                     .separator()
                     .item(item("OpenAI-compatible server", Some(Provider::Compatible)))
             });
-        let mut page = v_flex().flex_1().px_6().py_5().gap_3().child(
-            h_flex().gap_3().child(label("Provider")).child(provider_menu),
-        );
-        let Some(provider) = provider else {
-            return page
-                .child(hint("Pick a provider to ask about your schema, fix a failed query or explain a plan.".into()));
+        let about = match provider {
+            None => "Ask about your schema, fix a failed query or explain a plan",
+            Some(Provider::Anthropic) => "Claude Opus 5.5 unless you pick another model",
+            Some(Provider::OpenAi) => "OpenAI's models, with your OpenAI key",
+            Some(Provider::Gemini) => "Google's Gemini models, with a key from AI Studio",
+            Some(Provider::OpenRouter) => "One key for many providers' models",
+            Some(Provider::Ollama) => "Start Ollama and pull a model first; nothing leaves this Mac",
+            Some(Provider::LmStudio) => "Start LM Studio's server and load a model first; nothing leaves this Mac",
+            Some(Provider::Compatible) => "vLLM, llama.cpp, LocalAI or a company gateway: any server that speaks OpenAI's API",
         };
-        page = page.child(hint(
-            match provider {
-                Provider::Anthropic => "Claude Opus 5.5 unless you pick another model.",
-                Provider::OpenRouter => "One key for many providers' models.",
-                Provider::Ollama => "Start Ollama and pull a model first; nothing leaves this Mac.",
-                Provider::LmStudio => "Start LM Studio's server and load a model first; nothing leaves this Mac.",
-                Provider::Compatible => "vLLM, llama.cpp, LocalAI, a company gateway: any server with /v1/chat/completions.",
-                Provider::OpenAi | Provider::Gemini => "",
-            }
-            .into(),
-        ));
+        let mut sections =
+            vec![section(Some("Assistant"), vec![Row::new("Provider").description(about).control(provider_menu)], cx)];
+        let Some(provider) = provider else {
+            return sections;
+        };
+        let mut rows = Vec::new();
         if provider.takes_key() {
-            page = page
-                .child(
-                    h_flex()
-                        .gap_3()
-                        .child(label("API key"))
-                        .child(div().w(px(320.)).child(Input::new(&self.ai_key).small().mask_toggle())),
-                )
-                .child(hint("Kept in the macOS Keychain.".into()));
+            rows.push(
+                Row::new("API key")
+                    .description("Kept in the macOS Keychain")
+                    .control(div().w(px(260.)).child(Input::new(&self.ai_key).small().mask_toggle())),
+            );
         }
         if provider.takes_base_url() {
-            page = page.child(
-                h_flex()
-                    .gap_3()
-                    .child(label("Address"))
-                    .child(div().w(px(320.)).child(Input::new(&self.ai_url).small())),
+            rows.push(
+                Row::new("Address")
+                    .description("Where its API answers")
+                    .control(div().w(px(260.)).child(Input::new(&self.ai_url).small())),
             );
         }
         let models = self.ai_models.clone();
         let current = settings.ai.model(provider);
         let view = cx.entity().downgrade();
-        let model_row = h_flex()
-            .gap_3()
-            .child(label("Model"))
-            .child(div().w(px(220.)).child(Input::new(&self.ai_model).small()))
+        let model = h_flex()
+            .gap_1p5()
+            .child(div().w(px(176.)).child(Input::new(&self.ai_model).small()))
             .when(!models.is_empty(), |this| {
                 this.child(
                     Button::new("ai-models")
                         .outline()
                         .small()
                         .icon(IconName::ChevronDown)
+                        .tooltip("The models it offers")
                         .dropdown_menu(move |menu, _, _| {
                             models.iter().fold(menu.max_h(px(320.)).scrollable(true), |menu, model| {
                                 let view = view.clone();
@@ -563,44 +725,34 @@ impl SettingsView {
                     .tooltip("Connect, and list the models it offers")
                     .on_click(cx.listener(|this, _, window, cx| this.check_ai(window, cx))),
             );
-        page = page.child(model_row);
-        if let Some((ok, message)) = &self.ai_status {
-            let color = if *ok { cx.theme().success } else { cx.theme().danger };
-            page = page.child(
-                h_flex()
-                    .pl(px(162.))
-                    .gap_1p5()
-                    .items_start()
-                    .text_xs()
-                    .text_color(color)
-                    .child(
-                        Icon::new(if *ok { IconName::CircleCheck } else { IconName::CircleX })
-                            .size_3p5()
-                            .mt(px(1.)),
-                    )
-                    .child(div().flex_1().min_w_0().child(message.clone())),
-            );
-        }
+        let model = Row::new("Model").control(model);
+        rows.push(match &self.ai_status {
+            Some((true, message)) => model.status(message.clone(), cx.theme().success),
+            Some((false, message)) => model.status(message.clone(), cx.theme().danger),
+            None => model.description("Check connects and lists the models it offers"),
+        });
+        sections.push(section(Some("Connection"), rows, cx));
         let destination = if tm_ai::is_local_url(&settings.ai.base_url(provider)) {
             "It stays on this Mac".to_string()
         } else {
             format!("It goes to {}", provider.label())
         };
-        page.child(div().flex_1()).child(
+        sections.push(
             h_flex()
+                .flex_shrink_0()
                 .gap_2()
                 .items_start()
-                .p_3()
-                .rounded(cx.theme().radius)
-                .bg(cx.theme().secondary)
+                .px_1()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(Icon::new(IconName::Info).size_3p5().mt(px(1.)))
                 .child(div().flex_1().min_w_0().child(format!(
                     "The assistant sends the connection's schema (table and column names and types) and \
                      what you write to it, never the rows. {destination}. Its queries run only when you run them."
-                ))),
-        )
+                )))
+                .into_any_element(),
+        );
+        sections
     }
 
     /// The theme in use, and a menu of them all, each with its colours in
@@ -611,6 +763,7 @@ impl SettingsView {
         let view = cx.entity().downgrade();
         h_flex()
             .gap_2()
+            .child(swatches(&themes::find(current).palette(dark), cx))
             .child(
                 Button::new("theme")
                     .outline()
@@ -643,89 +796,6 @@ impl SettingsView {
                         })
                     }),
             )
-            .child(swatches(&themes::find(current).palette(dark), cx))
             .into_any_element()
-    }
-
-    fn render_fields(&self, settings: &Settings, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme_menu = self.theme_menu(settings, cx);
-        let label = |text: &'static str| {
-            div()
-                .w(px(150.))
-                .flex_shrink_0()
-                .text_right()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(text)
-        };
-        let hint = |text: &'static str| {
-            div()
-                .pl(px(162.))
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(text)
-        };
-        let appearance_ix = APPEARANCES.iter().position(|a| *a == settings.appearance).unwrap_or(0);
-        v_flex()
-            .flex_1()
-            .px_6()
-            .py_5()
-            .gap_3()
-            .child(
-                h_flex().gap_3().child(label("Appearance")).child(
-                    TabBar::new("appearance")
-                        .segmented()
-                        .small()
-                        .child(Tab::new().label("System"))
-                        .child(Tab::new().label("Light"))
-                        .child(Tab::new().label("Dark"))
-                        .selected_index(appearance_ix)
-                        .on_click(cx.listener(|this, ix: &usize, window, cx| {
-                            let mut settings = AppState::settings(cx);
-                            settings.appearance = APPEARANCES[*ix];
-                            this.save(settings, window, cx);
-                        })),
-                ),
-            )
-            .child(h_flex().gap_3().child(label("Theme")).child(theme_menu))
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(label("Font size"))
-                    .child(div().w(px(80.)).child(Input::new(&self.font_size).small()))
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("points, for the grid and the SQL editor (9–24)")),
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(label("Rows per page"))
-                    .child(div().w(px(100.)).child(Input::new(&self.page_size).small())),
-            )
-            .child(hint("Applies to tables opened from now on."))
-            .child(
-                h_flex().gap_3().child(label("Safe mode")).child(
-                    Checkbox::new("always-confirm").focus_ring(false)
-                        .label("Ask before every change, on every connection")
-                        .checked(settings.always_confirm)
-                        .on_click(cx.listener(|this, on: &bool, window, cx| {
-                            let mut settings = AppState::settings(cx);
-                            settings.always_confirm = *on;
-                            this.save(settings, window, cx);
-                        })),
-                ),
-            )
-            .child(hint("Connections tagged Production always ask."))
-            .child(
-                h_flex().gap_3().child(label("History")).child(
-                    Checkbox::new("record-history").focus_ring(false)
-                        .label("Keep the queries I run")
-                        .checked(settings.record_history)
-                        .on_click(cx.listener(|this, on: &bool, window, cx| {
-                            let mut settings = AppState::settings(cx);
-                            settings.record_history = *on;
-                            this.save(settings, window, cx);
-                        })),
-                ),
-            )
     }
 }
