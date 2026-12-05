@@ -28,6 +28,7 @@ Each concern is its own crate, so it can be tested and reused without the UI.
 | `tm-diagram` | The ER diagram: tables and foreign keys as cards and links, and a layered layout |
 | `tm-migrate` | MySQL / MariaDB to PostgreSQL: the plan, the checks the data decides, and a resumable copy with `COPY` |
 | `tm-ai` | The assistant's providers (Anthropic, OpenAI-compatible, Gemini): streamed chat, model lists, and its prompts |
+| `tm-mcp` | A local MCP server (Streamable HTTP on 127.0.0.1) through which agents list connections, read structure and run SQL; reports each call to the app |
 | `tm-driver-sqlite` | SQLite driver (rusqlite, bundled) |
 | `tm-driver-postgres` | PostgreSQL and CockroachDB driver (TLS via `sslmode`) |
 | `tm-driver-mysql` | MySQL / MariaDB driver |
@@ -163,3 +164,15 @@ a local OpenAI-compatible mock; not yet against the real services.
 - [x] Explain with AI (⌥⌘E), with the plan after Explain
 - [ ] Ask from a table tab (its columns and filter as context)
 - [ ] Keep conversations between launches
+
+### M10: Agents
+Agents on the Mac (Claude Code, Cursor, VS Code…) use the connections over
+MCP; TableMinus keeps the passwords and shows what they do. Tested with a
+scripted client against SQLite, on screen; not yet with each agent.
+
+- [x] MCP server on 127.0.0.1, off by default (Preferences → Agents: on, port, changes): Streamable HTTP with sessions, Host and Origin checked so web pages can't reach it
+- [x] Tools: list_connections, list_tables, describe_table, run_query (rows capped, cells cut short)
+- [x] Changes to data: Read only, Ask (Allow or Decline in the window, which opens itself) or Allow; Production always asks
+- [x] Agent Activity (⌘⇧M): agents connected, every call live with its SQL, time and the rows returned; how to connect each agent; a toolbar light while agents are connected or at work
+- [ ] Resources and prompts (tables as resources, a schema prompt)
+- [ ] Remember allowed statements for the session

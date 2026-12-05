@@ -55,7 +55,9 @@ Steps are separated by `;` and run a moment apart:
 
 - anywhere: `wait` (draws a frame, so an opening dialog's animation runs
   before the next step), `toast:MESSAGE` (or `toast:error …`,
-  `toast:success …`), `prefs` (opens Preferences), `action:NAMESPACE::NAME`
+  `toast:success …`), `prefs` (opens Preferences), `agents` (Agent Activity),
+  `sleep:MS` (waits, drawing, such as while an agent sends requests),
+  `action:NAMESPACE::NAME`
   (any action, sent from the open tab, e.g. `action:table::AddFilter`),
   `type:TEXT` (types into what has focus), `key:KEYS` (`key:enter`,
   `key:cmd-enter`, `key:down down`), `click:X,Y` (clicks at a point of the
@@ -64,7 +66,8 @@ Steps are separated by `;` and run a moment apart:
   `hover:X,Y` only moves the window's pointer there, to show a tooltip;
   `drag:X,Y,X2,Y2` presses at one point and lets go at the other, and
   `timed-drag:X,Y,X2,Y2` does so drawing a frame per move and prints the
-  frames' mean and worst times (with the `shots` feature);
+  frames' mean and worst times (with the `shots` feature), as do
+  `timed-move:X,Y,X2,Y2` for the pointer and `timed-scroll:X,Y,DY`;
   `scroll:X,Y,DX,DY` scrolls there, and `zoom:X,Y,DY` does so holding ⌘),
   and `shot:NAME`, which writes the
   window as `NAME.png` into `TM_SHOTS` (default: the current directory);
@@ -172,10 +175,22 @@ is sometimes skipped, so start with `wait`.
   you run them. Set a provider in Preferences → AI: Anthropic (Claude Opus
   5.5 by default), OpenAI, Gemini, OpenRouter, or Ollama, LM Studio and any
   OpenAI-compatible server; keys go to the Keychain
+- **Agents over MCP** (Preferences → Agents, off until you turn it on): a
+  local MCP server on 127.0.0.1 (port 7420) through which agents such as
+  Claude Code, Cursor and VS Code list the connections, read tables and their
+  structure and run SQL, without seeing a password. They see the saved
+  connections and the files open in windows, and share a window's connection
+  while it is open. **Agent Activity** (⌘⇧M, or the robot in the toolbar,
+  whose dot shows agents connected, at work or waiting for you) shows which
+  agents are connected and every call as it happens, with its SQL, timing
+  and the rows the agent got back, and how to connect each agent. A
+  statement that changes data waits for you to Allow or Decline it there
+  (the window opens itself to ask); Read only refuses them, and Allow runs
+  them, except on connections tagged Production, which always ask
 - **Console** of everything sent to the server (⌘⇧L); **Preferences** (⌘,):
   General (appearance, theme (TableMinus, One, GitHub, Solarized, Gruvbox,
   Catppuccin, Tokyo Night; each light and dark), font size, rows per page,
-  safe mode, history) and AI
+  safe mode, history), AI and Agents
 - ⌘P open anything, ⌘K switch database, ⌘T new query, ⌘W close tab, ⌘R
   reload, ⌘0 sidebar
 
@@ -199,6 +214,7 @@ crates/
   http/             HTTPS + JSON client (and mock server) for HTTP drivers and AI
   ai/               the assistant's providers and prompts
   diagram/          the ER diagram's model and layout
+  mcp/              the local MCP server agents use the connections through
   driver-sqlite/    driver-postgres/    driver-mysql/    driver-duckdb/
   driver-clickhouse/  driver-cassandra/  driver-redis/   driver-mongo/
   driver-d1/        driver-bigquery/    driver-snowflake/
