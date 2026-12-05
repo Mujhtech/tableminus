@@ -360,7 +360,8 @@ impl Workspace {
                         .iter()
                         .map(|name| PickItem {
                             label: name.clone(),
-                            detail: (name == &current).then(|| "current".to_string()),
+                            detail: None,
+                            hint: (name == &current).then(|| "Current".to_string()),
                             icon: IconName::Database,
                         })
                         .collect();
@@ -1061,12 +1062,14 @@ impl Workspace {
             .map(|t| PickItem {
                 label: t.display_name(),
                 detail: None,
+                hint: Some(if t.kind == TableKind::View { "View" } else { "Table" }.to_string()),
                 icon: if t.kind == TableKind::View { IconName::Eye } else { IconName::Table },
             })
             .collect();
         items.extend(objects.iter().map(|o| PickItem {
             label: o.display_name(),
-            detail: Some(format!("{} {}", o.kind.label(), o.signature)),
+            detail: (!o.signature.is_empty()).then(|| o.signature.clone()),
+            hint: Some(o.kind.label().to_string()),
             icon: object_icon(o.kind),
         }));
         let weak = cx.entity().downgrade();

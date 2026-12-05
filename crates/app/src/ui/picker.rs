@@ -26,8 +26,10 @@ pub fn bind_keys(cx: &mut App) {
 #[derive(Clone)]
 pub struct PickItem {
     pub label: String,
-    /// Shown dimmed after the label (a kind, a signature).
+    /// Shown dimmed after the label (a signature).
     pub detail: Option<String>,
+    /// Shown dimmed at the right (what kind of thing it is).
+    pub hint: Option<String>,
     pub icon: IconName,
 }
 
@@ -38,6 +40,8 @@ pub struct Picker {
     items: Vec<PickItem>,
     selected: usize,
     on_pick: OnPick,
+    /// Keeps the selected item in view as ↑ ↓ move it.
+    scroll: ScrollHandle,
     _subscription: Subscription,
 }
 
@@ -79,6 +83,7 @@ impl Picker {
             InputEvent::PressEnter { .. } => this.pick(this.selected, window, cx),
             InputEvent::Change => {
                 this.selected = 0;
+                this.scroll.scroll_to_item(0);
                 cx.notify();
             }
             _ => {}
@@ -88,6 +93,7 @@ impl Picker {
             items,
             selected: 0,
             on_pick,
+            scroll: ScrollHandle::new(),
             _subscription: subscription,
         }
     }
@@ -113,6 +119,33 @@ impl Picker {
     }
 }
 
+/// Where `query` (lower case) matches `name`, as byte ranges of `name`: the
+/// substring when there is one, else each letter of the subsequence.
+fn match_ranges(name: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let lower: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
+    let chars: Vec<(usize, char)> = name.char_indices().collect();
+    // Letters whose lower case is longer than one char would misalign.
+    if query.is_empty() || lower.len() != chars.len() {
+        return Vec::new();
+    }
+    let query: Vec<char> = query.chars().collect();
+    let range = |at: usize| chars[at].0..chars[at].0 + chars[at].1.len_utf8();
+    if let Some(start) = lower.windows(query.len()).position(|w| w == query.as_slice()) {
+        let end = chars.get(start + query.len()).map_or(name.len(), |(ix, _)| *ix);
+        return vec![chars[start].0..end];
+    }
+    let mut ranges = Vec::new();
+    let mut at = 0;
+    for q in query {
+        let Some(found) = (at..lower.len()).find(|&ix| lower[ix] == q) else {
+            return Vec::new();
+        };
+        ranges.push(range(found));
+        at = found + 1;
+    }
+    ranges
+}
+
 /// Lower is better; `None` when `query` isn't a subsequence of `name`.
 pub fn fuzzy_score(name: &str, query: &str) -> Option<usize> {
     if query.is_empty() {
@@ -135,16 +168,19 @@ pub fn fuzzy_score(name: &str, query: &str) -> Option<usize> {
 impl Render for Picker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let matches = self.matches(cx);
+        let query = self.input.read(cx).value().to_lowercase();
         let count = matches.len();
         let selected = self.selected.min(count.saturating_sub(1));
         v_flex()
             .key_context("Picker")
             .on_action(cx.listener(move |this, _: &SelectNext, _, cx| {
                 this.selected = (selected + 1).min(count.saturating_sub(1));
+                this.scroll.scroll_to_item(this.selected);
                 cx.notify();
             }))
             .on_action(cx.listener(move |this, _: &SelectPrev, _, cx| {
                 this.selected = selected.saturating_sub(1);
+                this.scroll.scroll_to_item(this.selected);
                 cx.notify();
             }))
             .child(
@@ -163,11 +199,20 @@ impl Render for Picker {
                     .max_h(px(360.))
                     .p_1()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .when(matches.is_empty(), |d| {
                         d.child(div().p_2().text_sm().text_color(cx.theme().muted_foreground).child("No matches"))
                     })
                     .children(matches.into_iter().enumerate().map(|(position, ix)| {
                         let item = &self.items[ix];
+                        // The letters typed, in the accent colour, as in Zed.
+                        let matched = HighlightStyle {
+                            color: Some(cx.theme().primary),
+                            font_weight: Some(FontWeight::SEMIBOLD),
+                            ..Default::default()
+                        };
+                        let label = StyledText::new(item.label.clone())
+                            .with_highlights(match_ranges(&item.label, &query).into_iter().map(|r| (r, matched)));
                         h_flex()
                             .id(("pick", position))
                             .px_2()
@@ -179,17 +224,25 @@ impl Render for Picker {
                             .when(position == selected, |d| d.bg(cx.theme().accent))
                             .hover(|d| d.bg(cx.theme().list_hover))
                             .child(Icon::new(item.icon).small().text_color(cx.theme().muted_foreground))
-                            .child(div().whitespace_nowrap().child(item.label.clone()))
-                            .when_some(item.detail.clone(), |d, detail| {
+                            .child(div().flex_shrink_0().whitespace_nowrap().child(label))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .children(item.detail.clone()),
+                            )
+                            .when_some(item.hint.clone(), |d, hint| {
                                 d.child(
                                     div()
-                                        .flex_1()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
+                                        .flex_shrink_0()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(detail),
+                                        .child(hint),
                                 )
                             })
                             .on_click(cx.listener(move |this, _, window, cx| this.pick(position, window, cx)))
@@ -200,7 +253,17 @@ impl Render for Picker {
 
 #[cfg(test)]
 mod tests {
-    use super::fuzzy_score;
+    use super::{fuzzy_score, match_ranges};
+
+    #[test]
+    fn matches_are_marked_where_they_are() {
+        assert_eq!(match_ranges("Order_Items", "items"), vec![6..11]);
+        // The first letters that fit, as the score counts them.
+        assert_eq!(match_ranges("customer_orders", "cor"), vec![0..1, 4..5, 7..8]);
+        assert_eq!(match_ranges("café_menu", "é_m"), vec![3..7]);
+        assert!(match_ranges("orders", "").is_empty());
+        assert!(match_ranges("orders", "xyz").is_empty());
+    }
 
     #[test]
     fn fuzzy_prefers_substrings_then_tight_matches() {
