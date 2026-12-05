@@ -1,7 +1,7 @@
-//! Preferences (⌘,), in two panes: General (appearance and theme, font
-//! size, rows per page, safe mode, history) and AI (the assistant's
-//! provider, key, address and model). Changes apply at once and are saved;
-//! API keys go to the keychain.
+//! Preferences (⌘,), in three panes: General (appearance and theme, font
+//! size, rows per page, safe mode, history), AI (the assistant's provider,
+//! key, address and model) and Agents (the local MCP server). Changes apply
+//! at once and are saved; API keys go to the keychain.
 
 use gpui_kit::{
     assets::IconName,
@@ -20,7 +20,7 @@ use gpui_kit::{
 };
 use super::toast::{Toast, ToastExt as _};
 use tm_ai::{Client, Provider};
-use tm_store::{Appearance, Settings};
+use tm_store::{AgentChanges, Appearance, Settings};
 
 use crate::{
     state::AppState,
@@ -50,6 +50,7 @@ fn swatches(p: &Palette, cx: &App) -> impl IntoElement {
 enum Page {
     General,
     Ai,
+    Agents,
 }
 
 impl Page {
@@ -57,6 +58,7 @@ impl Page {
         match self {
             Page::General => "General",
             Page::Ai => "AI",
+            Page::Agents => "Agents",
         }
     }
 
@@ -65,6 +67,7 @@ impl Page {
         match self {
             Page::General => START_HEIGHT,
             Page::Ai => 450.,
+            Page::Agents => 380.,
         }
     }
 }
@@ -73,6 +76,7 @@ pub struct SettingsView {
     page: Page,
     page_size: Entity<InputState>,
     font_size: Entity<InputState>,
+    agents_port: Entity<InputState>,
     ai_key: Entity<InputState>,
     ai_url: Entity<InputState>,
     ai_model: Entity<InputState>,
@@ -97,6 +101,7 @@ impl SettingsView {
         let settings = AppState::settings(cx);
         let page_size = cx.new(|cx| InputState::new(window, cx).default_value(settings.page_size.to_string()));
         let font_size = cx.new(|cx| InputState::new(window, cx).default_value(settings.font_size.to_string()));
+        let agents_port = cx.new(|cx| InputState::new(window, cx).default_value(settings.agents.port.to_string()));
         let commit = |field: fn(&mut Settings, &str)| {
             move |this: &mut Self, input: Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>| {
                 if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
@@ -127,11 +132,18 @@ impl SettingsView {
                 let f = commit(|s, v| s.font_size = v.parse().unwrap_or(s.font_size));
                 move |this, input, event, window, cx| f(this, input.clone(), event, window, cx)
             }),
+            cx.subscribe_in(&agents_port, window, {
+                let f = commit(|s, v| s.agents.port = v.parse().unwrap_or(s.agents.port));
+                move |this, input, event, window, cx| f(this, input.clone(), event, window, cx)
+            }),
+            // Whether the server started.
+            cx.observe(&crate::agents::activity(cx), |_, _, cx| cx.notify()),
         ];
         let mut this = Self {
             page: Page::General,
             page_size,
             font_size,
+            agents_port,
             ai_key,
             ai_url,
             ai_model,
@@ -282,6 +294,7 @@ impl SettingsView {
         let saved = AppState::settings(cx);
         self.page_size.update(cx, |input, cx| input.set_value(saved.page_size.to_string(), window, cx));
         self.font_size.update(cx, |input, cx| input.set_value(saved.font_size.to_string(), window, cx));
+        self.agents_port.update(cx, |input, cx| input.set_value(saved.agents.port.to_string(), window, cx));
         cx.notify();
     }
 }
@@ -313,6 +326,7 @@ impl Render for SettingsView {
             .map(|this| match self.page {
                 Page::General => this.child(self.render_fields(&settings, cx)),
                 Page::Ai => this.child(self.render_ai(&settings, cx)),
+                Page::Agents => this.child(self.render_agents(&settings, cx)),
             })
             .children(super::toast::layer(window, cx))
     }
@@ -348,6 +362,85 @@ impl SettingsView {
             .border_color(cx.theme().border)
             .child(pane(Page::General, IconName::Settings, cx))
             .child(pane(Page::Ai, IconName::Sparkles, cx))
+            .child(pane(Page::Agents, IconName::Bot, cx))
+    }
+
+    /// The local MCP server: on or off, its port, and what agents may change.
+    fn render_agents(&self, settings: &Settings, cx: &mut Context<Self>) -> impl IntoElement {
+        const CHANGES: [AgentChanges; 3] = [AgentChanges::Never, AgentChanges::Ask, AgentChanges::Allow];
+        let label = |text: &'static str| {
+            div().w(px(150.)).flex_shrink_0().text_right().text_sm().text_color(cx.theme().muted_foreground).child(text)
+        };
+        let hint = |text: SharedString, color: Hsla| div().pl(px(162.)).text_xs().text_color(color).child(text);
+        let activity = crate::agents::activity(cx);
+        let (url, error) = {
+            let activity = activity.read(cx);
+            (activity.url.clone(), activity.error.clone())
+        };
+        let muted = cx.theme().muted_foreground;
+        let status: SharedString = match (&url, &error) {
+            (Some(url), _) => format!("Agents connect to {url}").into(),
+            (None, Some(error)) => format!("Not running: {error}").into(),
+            (None, None) => "Agents such as Claude Code and Cursor connect over MCP. Passwords stay here.".into(),
+        };
+        let changes_ix = CHANGES.iter().position(|c| *c == settings.agents.changes).unwrap_or(1);
+        let changes_hint: SharedString = match settings.agents.changes {
+            AgentChanges::Never => "Agents only read; statements that change data are refused.",
+            AgentChanges::Ask => "You allow or decline each change in Agent Activity.",
+            AgentChanges::Allow => "Changes run without asking, except on connections tagged Production.",
+        }
+        .into();
+        v_flex()
+            .flex_1()
+            .px_6()
+            .py_5()
+            .gap_3()
+            .child(
+                h_flex().gap_3().child(label("MCP server")).child(
+                    Checkbox::new("agents-enabled")
+                        .focus_ring(false)
+                        .label("Let agents on this Mac use my connections")
+                        .checked(settings.agents.enabled)
+                        .on_click(cx.listener(|this, on: &bool, window, cx| {
+                            let mut settings = AppState::settings(cx);
+                            settings.agents.enabled = *on;
+                            this.save(settings, window, cx);
+                        })),
+                ),
+            )
+            .child(hint(status, if error.is_some() { cx.theme().danger } else { muted }))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(label("Port"))
+                    .child(div().w(px(90.)).child(Input::new(&self.agents_port).small()))
+                    .child(div().text_xs().text_color(muted).child("on 127.0.0.1 only")),
+            )
+            .child(
+                h_flex().gap_3().child(label("Changes to data")).child(
+                    TabBar::new("agents-changes")
+                        .segmented()
+                        .small()
+                        .child(Tab::new().label("Read only"))
+                        .child(Tab::new().label("Ask"))
+                        .child(Tab::new().label("Allow"))
+                        .selected_index(changes_ix)
+                        .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                            let mut settings = AppState::settings(cx);
+                            settings.agents.changes = CHANGES[*ix];
+                            this.save(settings, window, cx);
+                        })),
+                ),
+            )
+            .child(hint(changes_hint, muted))
+            .child(
+                h_flex().gap_3().child(label("")).child(
+                    Button::new("open-agents")
+                        .small()
+                        .label("Open Agent Activity")
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(super::actions::ShowAgents), cx)),
+                ),
+            )
     }
 
     /// Who answers the assistant, with what key, at what address, and which
