@@ -212,7 +212,10 @@ fn segments(sql: &str, dialect: Dialect) -> Vec<Segment> {
     let mut start = 0;
     let mut has_code = false;
     // Block tracking for `CREATE TRIGGER … BEGIN … END;` and routines.
-    let mut first_words: Vec<String> = Vec::new();
+    let mut first_words: Vec<&str> = Vec::new();
+    let any_of = |word: &str, keywords: &[&str]| keywords.iter().any(|k| word.eq_ignore_ascii_case(k));
+    // The statement creates a trigger or routine (from its first words).
+    let mut routine = false;
     let mut depth: i32 = 0;
     let mut pending_end = false;
     // Oracle PL/SQL blocks hold `;`s and end at a `/` line instead.
@@ -221,35 +224,33 @@ fn segments(sql: &str, dialect: Dialect) -> Vec<Segment> {
     lex(sql, dialect, |event| match event {
         Event::Word(word) => {
             has_code = true;
-            let upper = word.to_ascii_uppercase();
+            // Nothing is copied: this runs over the whole script at each key
+            // typed.
+            let is = |keyword: &str| word.eq_ignore_ascii_case(keyword);
             if pending_end {
                 pending_end = false;
-                if !matches!(upper.as_str(), "IF" | "LOOP" | "WHILE" | "REPEAT") {
+                if !(is("IF") || is("LOOP") || is("WHILE") || is("REPEAT")) {
                     depth -= 1;
                 }
             }
-            let is_routine = first_words.first().is_some_and(|w| w == "CREATE")
-                && first_words.iter().take(8).any(|w| {
-                    matches!(
-                        w.as_str(),
-                        "TRIGGER" | "PROCEDURE" | "FUNCTION" | "EVENT"
-                    )
-                });
             if first_words.len() < 8 {
-                first_words.push(upper.clone());
+                first_words.push(word);
+                let create = first_words[0].eq_ignore_ascii_case("CREATE");
+                routine = create
+                    && first_words.iter().any(|w| any_of(w, &["TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"]));
+                if dialect == Dialect::Oracle && !plsql {
+                    plsql = any_of(first_words[0], &["BEGIN", "DECLARE"])
+                        || (create
+                            && first_words
+                                .iter()
+                                .any(|w| any_of(w, &["PROCEDURE", "FUNCTION", "TRIGGER", "PACKAGE", "TYPE"])));
+                }
             }
-            if dialect == Dialect::Oracle && !plsql {
-                plsql = matches!(first_words[0].as_str(), "BEGIN" | "DECLARE")
-                    || (first_words[0] == "CREATE"
-                        && first_words.iter().any(|w| {
-                            matches!(w.as_str(), "PROCEDURE" | "FUNCTION" | "TRIGGER" | "PACKAGE" | "TYPE")
-                        }));
-            }
-            if is_routine {
-                match upper.as_str() {
-                    "BEGIN" | "CASE" => depth += 1,
-                    "END" => pending_end = true,
-                    _ => {}
+            if routine {
+                if is("BEGIN") || is("CASE") {
+                    depth += 1;
+                } else if is("END") {
+                    pending_end = true;
                 }
             }
         }
@@ -274,6 +275,7 @@ fn segments(sql: &str, dialect: Dialect) -> Vec<Segment> {
             start = at + len;
             has_code = false;
             first_words.clear();
+            routine = false;
             depth = 0;
             plsql = false;
         }
@@ -473,6 +475,9 @@ mod tests {
     fn mysql_procedure_with_end_if() {
         let sql = "CREATE PROCEDURE p() BEGIN IF 1 THEN SELECT 1; END IF; SELECT 2; END; SELECT 3;";
         assert_eq!(texts(sql, Dialect::Mysql).len(), 2);
+        // Keywords in any case.
+        let sql = "create trigger t after insert on a begin\n  update b set n = case when 1 then 2 end;\nend;\nselect 1;";
+        assert_eq!(texts(sql, Dialect::Sqlite).len(), 2);
     }
 
     #[test]
