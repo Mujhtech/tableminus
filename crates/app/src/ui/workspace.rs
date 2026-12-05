@@ -201,6 +201,8 @@ impl Workspace {
             AssistantPanel::new(connection, window, cx)
         });
         let mut subscriptions = subscriptions;
+        // The toolbar shows whether agents are connected and busy.
+        subscriptions.push(cx.observe(&crate::agents::activity(cx), |_, _, cx| cx.notify()));
         subscriptions.push(cx.subscribe_in(&assistant, window, |this, _, event, window, cx| match event {
             AssistantEvent::UseQuery { sql, origin } => this.use_query(sql, origin.clone(), window, cx),
         }));
@@ -1368,6 +1370,7 @@ impl Workspace {
                                 .on_click(cx.listener(|this, _, window, cx| this.restore(window, cx))),
                         )
                     })
+                    .children(self.render_agents_button(cx))
                     // The three panels, as in TablePlus and Zed.
                     .child(div().w(px(1.)).h(px(16.)).mx_1().bg(cx.theme().border))
                     .child(
@@ -1409,6 +1412,46 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_assistant(window, cx))),
                     ),
             )
+    }
+
+    /// While the MCP server runs: agents' activity, with a dot when one is
+    /// connected (accent while it works, orange while it waits for you).
+    fn render_agents_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let activity = crate::agents::activity(cx);
+        let activity = activity.read(cx);
+        activity.url.as_ref()?;
+        let ((connected, busy), asking) = (activity.connected(), activity.asking());
+        let theme = cx.theme();
+        let (dot, tooltip) = match () {
+            _ if asking > 0 => (Some(theme.warning), "An agent is waiting for you"),
+            _ if busy => (Some(theme.primary), "Agents are working"),
+            _ if connected > 0 => (Some(theme.green), "Agents are connected"),
+            _ => (None, "Agent activity"),
+        };
+        Some(
+            div()
+                .relative()
+                .child(
+                    Button::new("agents")
+                        .ghost()
+                        .icon(IconName::Bot)
+                        .tooltip_with_action(tooltip, &ShowAgents, None)
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowAgents), cx)),
+                )
+                .when_some(dot, |this, color| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .top(px(4.))
+                            .right(px(4.))
+                            .size(px(7.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.title_bar)
+                            .bg(color),
+                    )
+                }),
+        )
     }
 
     /// Whether a fold of the sidebar's tree is open: `open` unless the user
