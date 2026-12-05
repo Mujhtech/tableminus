@@ -130,8 +130,8 @@ pub(crate) fn call(state: &State, session: &str, params: &Value) -> Result<Value
         changes,
     };
     host.event(Event::Started(call.clone()));
-    let start = Instant::now();
-    let result = run(host, &call, &connections, config, args);
+    let mut start = Instant::now();
+    let result = run(host, &call, &connections, config, args, &mut start);
     let elapsed = start.elapsed();
     let (outcome, reply) = match result {
         Ok(Answer { payload, summary, preview }) => (
@@ -153,6 +153,7 @@ fn run(
     connections: &[ConnectionConfig],
     config: Option<&ConnectionConfig>,
     args: &Value,
+    start: &mut Instant,
 ) -> Result<Answer, String> {
     if call.tool == "list_connections" {
         let list: Vec<Value> = connections.iter().map(describe_connection).collect();
@@ -169,8 +170,10 @@ fn run(
         return Err("Give the SQL to run.".into());
     }
     // Asked before connecting: a declined change needs no connection.
+    // The time taken is the statement's, not the user's to answer.
     if call.changes {
         host.allow_change(call, config)?;
+        *start = Instant::now();
     }
     let db = host.open(config).map_err(|err| format!("Couldn't connect to {}: {err:#}", config.name))?;
     match call.tool.as_str() {
