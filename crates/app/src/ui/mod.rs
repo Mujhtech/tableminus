@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod agents;
 mod assistant;
 mod backup;
 mod changes;
@@ -280,6 +281,10 @@ impl AppView {
             window.dispatch_action(Box::new(actions::OpenSettings), cx);
             return;
         }
+        if step == "agents" {
+            window.dispatch_action(Box::new(actions::ShowAgents), cx);
+            return;
+        }
         // Any action by name: `action:table::AddFilter`. In a workspace it
         // starts from the open tab, as if it had focus; elsewhere from the
         // focused view.
@@ -356,7 +361,10 @@ impl AppView {
     }
 
     fn add_session(&mut self, config: tm_core::ConnectionConfig, db: std::sync::Arc<dyn tm_core::Database>, window: &mut Window, cx: &mut Context<Self>) {
+        // Agents use this connection while it is open, not one of their own.
+        let token = crate::agents::opened(&config, db.clone(), cx);
         let workspace = cx.new(|cx| Workspace::new(config, db, window, cx));
+        workspace.update(cx, |_, cx| cx.on_release(move |_, cx| crate::agents::closed(token, cx)).detach());
         workspace.update(cx, |workspace, _| workspace.set_sessions(self.tabs.clone()));
         let events = cx.subscribe_in(&workspace, window, |this, workspace, event: &WorkspaceEvent, window, cx| {
             let Some(ix) = this.sessions.iter().position(|s| &s.workspace == workspace) else {

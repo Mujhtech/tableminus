@@ -1,3 +1,4 @@
+mod agents;
 mod assets;
 mod state;
 mod themes;
@@ -14,6 +15,7 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             state::AppState::init(cx);
+            agents::init(cx);
             state::apply_appearance(None, cx);
             ui::actions::bind_keys(cx);
             ui::picker::bind_keys(cx);
@@ -21,6 +23,7 @@ fn main() {
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.on_action(|_: &NewWindow, cx| open_main_window(false, cx));
             cx.on_action(|_: &OpenSettings, cx| open_settings(cx));
+            cx.on_action(|_: &ShowAgents, cx| open_agents(cx));
             cx.set_menus(menus());
             open_main_window(true, cx);
             // Debug builds: `TM_DEV` scripts a run for screenshots without a
@@ -78,6 +81,30 @@ fn open_settings(cx: &mut App) {
     match gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| ui::settings::SettingsView::new(window, cx))) {
         Ok((handle, _)) => SETTINGS_WINDOW.with(|w| *w.borrow_mut() = Some(handle)),
         Err(err) => eprintln!("could not open preferences: {err:#}"),
+    }
+}
+
+thread_local! {
+    static AGENTS_WINDOW: std::cell::RefCell<Option<AnyWindowHandle>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The agent activity window; brought forward when already open (an agent
+/// asking to change data opens it, to be answered).
+pub fn open_agents(cx: &mut App) {
+    if let Some(handle) = AGENTS_WINDOW.with(|w| *w.borrow()) {
+        if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
+            return;
+        }
+    }
+    let bounds = Bounds::centered(None, size(px(ui::agents::WIDTH), px(ui::agents::HEIGHT)), cx);
+    let options = WindowOptions {
+        window_min_size: Some(size(px(620.), px(420.))),
+        show: !shots_only(),
+        ..ui::chrome::window_options("Agent Activity", bounds, ui::chrome::BAR_HEIGHT)
+    };
+    match gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| ui::agents::AgentsView::new(window, cx))) {
+        Ok((handle, _)) => AGENTS_WINDOW.with(|w| *w.borrow_mut() = Some(handle)),
+        Err(err) => eprintln!("could not open agent activity: {err:#}"),
     }
 }
 
@@ -170,6 +197,7 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Toggle Assistant", ToggleAssistant),
                 MenuItem::action("ER Diagram", ShowDiagram),
                 MenuItem::action("Toggle Console", ToggleConsole),
+                MenuItem::action("Agent Activity", ShowAgents),
                 MenuItem::separator(),
                 MenuItem::action("Next Tab", NextTab),
                 MenuItem::action("Previous Tab", PrevTab),

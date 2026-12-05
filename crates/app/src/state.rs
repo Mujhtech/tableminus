@@ -38,6 +38,7 @@ impl AppState {
         let settings = settings.clamped();
         let saved = Self::store(cx).save_settings(&settings);
         cx.global_mut::<AppState>().settings = settings;
+        crate::agents::apply_settings(cx);
         apply_appearance(None, cx);
         cx.refresh_windows();
         saved

@@ -47,6 +47,8 @@ actions!(
         PrevConnection,
         /// Preferences.
         OpenSettings,
+        /// What agents connected over MCP are doing.
+        ShowAgents,
     ]
 );
 
@@ -136,6 +138,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-n", NewTable, Some("Workspace")),
         KeyBinding::new("cmd-n", NewWindow, None),
         KeyBinding::new("cmd-shift-o", OpenConnection, None),
+        KeyBinding::new("cmd-shift-m", ShowAgents, None),
         KeyBinding::new("cmd-ctrl-]", NextConnection, None),
         KeyBinding::new("cmd-ctrl-[", PrevConnection, None),
         KeyBinding::new("cmd-,", OpenSettings, None),

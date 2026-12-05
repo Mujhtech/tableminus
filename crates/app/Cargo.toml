@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-channel = "2.5.0"
 gpui-kit.workspace = true
 jiff.workspace = true
 lsp-types.workspace = true
@@ -20,6 +21,7 @@ tm-dump.workspace = true
 tm-edit.workspace = true
 tm-export.workspace = true
 tm-import.workspace = true
+tm-mcp.workspace = true
 tm-schema.workspace = true
 tm-sql.workspace = true
 tm-store.workspace = true

@@ -9095,6 +9095,7 @@ name = "tableminus"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "gpui-kit",
  "jiff",
  "lsp-types",
@@ -9107,6 +9108,7 @@ dependencies = [
  "tm-edit",
  "tm-export",
  "tm-import",
+ "tm-mcp",
  "tm-migrate",
  "tm-schema",
  "tm-sql",
