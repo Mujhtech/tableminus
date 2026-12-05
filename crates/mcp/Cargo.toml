@@ -1,0 +1,17 @@
+[package]
+name = "tm-mcp"
+description = "A local MCP server through which agents use TableMinus's connections"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+getrandom = "0.3.4"
+serde_json.workspace = true
+tiny_http = "0.12.0"
+tm-core.workspace = true
+tm-sql.workspace = true
+
+[dev-dependencies]
+tm-driver-sqlite.workspace = true

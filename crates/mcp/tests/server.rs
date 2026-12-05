@@ -1,0 +1,254 @@
+//! The server over real HTTP, with a SQLite database behind it.
+
+use std::{
+    io::{Read as _, Write as _},
+    net::TcpStream,
+    sync::{Arc, Mutex},
+};
+
+use anyhow::Result;
+use serde_json::{Value, json};
+use tm_core::{ConnectionConfig, Database, Driver};
+use tm_mcp::{Call, Event, Host, Server};
+
+struct TestHost {
+    db: Arc<dyn Database>,
+    allow: bool,
+    asked: Mutex<Vec<Call>>,
+    events: Mutex<Vec<Event>>,
+}
+
+impl Host for TestHost {
+    fn connections(&self) -> Vec<ConnectionConfig> {
+        vec![ConnectionConfig { id: 7, name: "Shop".into(), path: "shop.sqlite".into(), ..ConnectionConfig::new(Driver::Sqlite) }]
+    }
+
+    fn open(&self, _: &ConnectionConfig) -> Result<Arc<dyn Database>> {
+        Ok(self.db.clone())
+    }
+
+    fn allow_change(&self, call: &Call, _: &ConnectionConfig) -> Result<(), String> {
+        self.asked.lock().unwrap().push(call.clone());
+        if self.allow { Ok(()) } else { Err("The user declined.".into()) }
+    }
+
+    fn event(&self, event: Event) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+fn start(allow: bool) -> (Server, Arc<TestHost>) {
+    let db = tm_driver_sqlite::Sqlite::in_memory().unwrap();
+    db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, total REAL NOT NULL, note TEXT)").unwrap();
+    db.execute("INSERT INTO orders (total, note) VALUES (9.5, 'gift'), (20, NULL), (3, 'express')").unwrap();
+    let host = Arc::new(TestHost { db: Arc::new(db), allow, asked: Mutex::default(), events: Mutex::default() });
+    (Server::start(0, host.clone()).unwrap(), host)
+}
+
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Response {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|_| panic!("not JSON: {}", self.body))
+    }
+}
+
+fn request(port: u16, method: &str, headers: &[(&str, &str)], body: &str) -> Response {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut text = format!("{method} /mcp HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+    if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("host")) {
+        text.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
+    }
+    for (name, value) in headers {
+        text.push_str(&format!("{name}: {value}\r\n"));
+    }
+    text.push_str("\r\n");
+    text.push_str(body);
+    stream.write_all(text.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let mut lines = head.lines();
+    let status = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+    let headers = lines.filter_map(|l| l.split_once(": ")).map(|(n, v)| (n.to_string(), v.to_string())).collect();
+    Response { status, headers, body: body.to_string() }
+}
+
+/// POST a JSON-RPC message, in a session when given one.
+fn post(port: u16, session: Option<&str>, message: Value) -> Response {
+    let mut headers = vec![("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")];
+    if let Some(session) = session {
+        headers.push(("Mcp-Session-Id", session));
+        headers.push(("MCP-Protocol-Version", "2025-06-18"));
+    }
+    request(port, "POST", &headers, &message.to_string())
+}
+
+fn initialize(port: u16) -> String {
+    let response = post(
+        port,
+        None,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "claude-code", "title": "Claude Code", "version": "2.1.0" },
+            },
+        }),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    let result = &response.json()["result"];
+    assert_eq!(result["protocolVersion"], "2025-06-18");
+    assert_eq!(result["serverInfo"]["name"], "tableminus");
+    assert!(result["capabilities"]["tools"].is_object());
+    let session = response.header("Mcp-Session-Id").expect("a session id").to_string();
+    let initialized = post(port, Some(&session), json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    assert_eq!(initialized.status, 202);
+    session
+}
+
+/// Call a tool; the text it sent back, and whether it is an error.
+fn call(port: u16, session: &str, tool: &str, arguments: Value) -> (String, bool) {
+    let response = post(
+        port,
+        Some(session),
+        json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": { "name": tool, "arguments": arguments } }),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    let result = response.json()["result"].clone();
+    (result["content"][0]["text"].as_str().unwrap().to_string(), result["isError"] == json!(true))
+}
+
+#[test]
+fn an_agent_reads_a_database() {
+    let (server, host) = start(false);
+    let port = server.port();
+    let session = initialize(port);
+    // Cloned: holding the lock would stall the server's next event.
+    let first = host.events.lock().unwrap()[0].clone();
+    let Event::Connected(agent) = first else { panic!("no Connected event") };
+    assert_eq!((agent.label(), agent.version.as_str()), ("Claude Code", "2.1.0"));
+
+    let tools = post(port, Some(&session), json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).json();
+    let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["list_connections", "list_tables", "describe_table", "run_query"]);
+
+    let (text, _) = call(port, &session, "list_connections", json!({}));
+    let connections: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(connections[0]["name"], "Shop");
+    assert_eq!(connections[0]["engine"], "SQLite");
+
+    let (text, _) = call(port, &session, "list_tables", json!({ "connection": "shop" }));
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!([{ "name": "orders", "kind": "table" }]));
+
+    let (text, _) = call(port, &session, "describe_table", json!({ "connection": "Shop", "table": "orders" }));
+    let table: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(table["columns"][0], json!({ "name": "id", "type": "INTEGER", "nullable": true, "primary_key": true }));
+    assert!(table["ddl"].as_str().unwrap().starts_with("CREATE TABLE orders"));
+
+    let (text, error) = call(port, &session, "run_query", json!({ "connection": "Shop", "sql": "SELECT id, note FROM orders ORDER BY id", "max_rows": 2 }));
+    assert!(!error);
+    let rows: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(rows["rows"], json!([[1, "gift"], [2, null]]));
+    assert_eq!((rows["row_count"].clone(), rows["truncated"].clone()), (json!(3), json!(true)));
+
+    let (text, error) = call(port, &session, "run_query", json!({ "connection": "Nope", "sql": "SELECT 1" }));
+    assert!(error && text.contains("\"Shop\""), "{text}");
+
+    // Each call is reported as it starts and as it ends.
+    let events = host.events.lock().unwrap();
+    let finished: Vec<(String, bool)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Finished { outcome, .. } => Some((outcome.summary.clone(), outcome.ok)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished[..4], [
+        ("1 connection".to_string(), true),
+        ("1 table".to_string(), true),
+        ("3 columns".to_string(), true),
+        ("3 rows".to_string(), true),
+    ]);
+    let Some(Event::Finished { outcome, .. }) = events.iter().rev().find(|e| matches!(e, Event::Finished { .. })) else { unreachable!() };
+    assert!(!outcome.ok);
+    let preview = events.iter().find_map(|e| match e {
+        Event::Finished { outcome, .. } => outcome.preview.clone(),
+        _ => None,
+    });
+    assert_eq!(preview.unwrap().rows[1], ["2", "NULL"]);
+}
+
+#[test]
+fn changes_wait_for_the_user() {
+    let (server, host) = start(false);
+    let session = initialize(server.port());
+    let (text, error) = call(server.port(), &session, "run_query", json!({ "connection": "Shop", "sql": "DELETE FROM orders" }));
+    assert!(error && text.contains("declined"), "{text}");
+    let asked = host.asked.lock().unwrap().clone();
+    assert_eq!((asked.len(), asked[0].changes), (1, true));
+    // Nothing was deleted, and reads don't ask.
+    let (text, _) = call(server.port(), &session, "run_query", json!({ "connection": "Shop", "sql": "SELECT count(*) AS n FROM orders" }));
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["rows"], json!([[3]]));
+    assert_eq!(host.asked.lock().unwrap().len(), 1);
+
+    let (server, host) = start(true);
+    let session = initialize(server.port());
+    let (text, error) = call(server.port(), &session, "run_query", json!({ "connection": "Shop", "sql": "UPDATE orders SET note = 'x'" }));
+    assert!(!error, "{text}");
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["affected_rows"], json!(3));
+    assert_eq!(host.asked.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn the_transport_turns_away_what_it_should() {
+    let (server, host) = start(false);
+    let port = server.port();
+    let json = ("Content-Type", "application/json");
+    let ping = json!({ "jsonrpc": "2.0", "id": 3, "method": "ping" }).to_string();
+    // No session yet, or one that doesn't exist.
+    assert_eq!(request(port, "POST", &[json], &ping).status, 400);
+    assert_eq!(request(port, "POST", &[json, ("Mcp-Session-Id", "nope")], &ping).status, 404);
+    // Web pages, and names that only point here.
+    let session = initialize(port);
+    let with = |extra: (&'static str, &'static str)| request(port, "POST", &[json, ("Mcp-Session-Id", session.as_str()), extra], &ping).status;
+    assert_eq!(with(("Origin", "https://evil.example")), 403);
+    assert_eq!(with(("Host", "evil.example")), 403);
+    assert_eq!(with(("Origin", "http://localhost:3000")), 200);
+    assert_eq!(with(("MCP-Protocol-Version", "1999-01-01")), 400);
+    // No server-sent stream, and JSON only.
+    assert_eq!(request(port, "GET", &[("Mcp-Session-Id", session.as_str())], "").status, 405);
+    assert_eq!(request(port, "POST", &[("Content-Type", "text/plain"), ("Mcp-Session-Id", session.as_str())], &ping).status, 415);
+    let parse = request(port, "POST", &[json, ("Mcp-Session-Id", session.as_str())], "{nope");
+    assert_eq!((parse.status, parse.json()["error"]["code"].clone()), (400, json!(-32700)));
+    let unknown = post(port, Some(&session), json!({ "jsonrpc": "2.0", "id": 4, "method": "resources/list" }));
+    assert_eq!(unknown.json()["error"]["code"], -32601);
+    // Ending the session.
+    assert_eq!(request(port, "DELETE", &[("Mcp-Session-Id", session.as_str())], "").status, 200);
+    assert_eq!(request(port, "POST", &[json, ("Mcp-Session-Id", session.as_str())], &ping).status, 404);
+    assert!(host.events.lock().unwrap().iter().any(|e| matches!(e, Event::Disconnected { .. })));
+}
+
+#[test]
+fn stopping_frees_the_port() {
+    let (server, _) = start(false);
+    let port = server.port();
+    drop(server);
+    let host = Arc::new(TestHost {
+        db: Arc::new(tm_driver_sqlite::Sqlite::in_memory().unwrap()),
+        allow: false,
+        asked: Mutex::default(),
+        events: Mutex::default(),
+    });
+    let again = Server::start(port, host).expect("the port is free again");
+    assert_eq!(again.port(), port);
+}
