@@ -9,10 +9,11 @@ use gpui_kit::{
     component::tooltip::Tooltip,
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
+        ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Editor, EditorState, Input, InputEvent, InputState},
+        kbd::Kbd,
         resizable_panel,
         spinner::Spinner,
         tab::{Tab, TabBar},
@@ -47,7 +48,17 @@ impl EventEmitter<QueryTabEvent> for QueryTab {}
 
 struct ResultView {
     title: SharedString,
+    rows: usize,
     grid: Entity<TableState<ResultGrid>>,
+}
+
+/// The statement that failed in the last run, shown where results go.
+#[derive(Clone)]
+struct Failure {
+    /// "Query failed", or "Statement 2 of 3 failed".
+    title: SharedString,
+    statement: String,
+    message: String,
 }
 
 pub struct QueryTab {
@@ -63,7 +74,7 @@ pub struct QueryTab {
     running: bool,
     status: Option<(bool, SharedString)>,
     /// The statement that failed in the last run, and what the server said.
-    failure: Option<(String, String)>,
+    failure: Option<Failure>,
     /// The last plan shown: its statement, and the plan as text.
     plan: Option<(String, String)>,
     _subscriptions: Vec<Subscription>,
@@ -135,7 +146,7 @@ impl QueryTab {
 
     /// Fix with AI: the statement that failed, and the error.
     fn ask_fix(&mut self, cx: &mut Context<Self>) {
-        if let Some((query, error)) = self.failure.clone() {
+        if let Some(Failure { statement: query, message: error, .. }) = self.failure.clone() {
             cx.emit(QueryTabEvent::Ask(super::assistant::Ask::Fix { query, error }));
         }
     }
@@ -300,7 +311,6 @@ impl QueryTab {
     ) {
         let statements = outcomes.len();
         let mut affected = 0;
-        let mut error = None;
         self.failure = None;
         let mut results = Vec::new();
         for (ix, (statement, outcome)) in outcomes.into_iter().enumerate() {
@@ -315,48 +325,44 @@ impl QueryTab {
                     });
                     let rows = result.rows.len();
                     results.push(ResultView {
-                        title: format!(
-                            "{} · {rows} row{}",
-                            first_words(&statement),
-                            if rows == 1 { "" } else { "s" }
-                        )
-                        .into(),
+                        title: format!("{} · {}", first_words(&statement), count(rows, "row")).into(),
+                        rows,
                         grid,
                     });
                 }
                 Ok(result) => affected += result.affected.unwrap_or(0),
                 Err(message) => {
-                    self.failure = Some((statement.trim().to_string(), message.clone()));
-                    error = Some(if statements > 1 {
-                        format!("Statement {}: {message}", ix + 1)
-                    } else {
-                        message
-                    })
+                    let title = match statements {
+                        1 => "Query failed".to_string(),
+                        n => format!("Statement {} of {n} failed", ix + 1),
+                    };
+                    self.failure = Some(Failure { title: title.into(), statement: statement.trim().to_string(), message });
                 }
             }
         }
         let ms = elapsed.as_millis();
-        self.status = Some(match error {
-            Some(message) => (false, message.into()),
+        self.status = Some(match &self.failure {
+            Some(failure) => (false, format!("{} · {ms} ms", failure.title).into()),
             None => {
                 let mut parts = vec![];
                 if statements > 1 {
                     parts.push(format!("{statements} statements"));
                 }
-                if results.len() == 1 {
-                    // Rows are in the result tab title.
-                } else if !results.is_empty() {
-                    parts.push(format!("{} result sets", results.len()));
+                match results.as_slice() {
+                    [] => {}
+                    [result] => parts.push(count(result.rows, "row")),
+                    _ => parts.push(format!("{} result sets", results.len())),
                 }
                 if results.is_empty() || affected > 0 {
-                    parts.push(format!("{affected} row(s) affected"));
+                    parts.push(format!("{} affected", count(affected as usize, "row")));
                 }
                 parts.push(format!("{ms} ms"));
                 (true, parts.join(" · ").into())
             }
         });
-        // Keep the previous results visible when the new run returned none.
-        if !results.is_empty() {
+        // Keep the previous results visible when the new run returned none,
+        // unless it failed: the error takes their place.
+        if !results.is_empty() || self.failure.is_some() {
             self.results = results;
             self.active_result = 0;
         }
@@ -534,9 +540,126 @@ impl QueryTab {
         }
     }
 
+    /// Where the results would be: the error in full, or, above results of
+    /// the statements before it, in a line.
+    fn render_failure(&self, failure: &Failure, ai: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (danger, muted, mono) = (theme.danger, theme.muted_foreground, theme.mono_font_family.clone());
+        let fix = ai.then(|| {
+            Button::new("fix-ai")
+                .small()
+                .icon(IconName::Sparkles)
+                .label("Fix with AI")
+                .tooltip("Ask the assistant why it failed, and for a query that works")
+                .on_click(cx.listener(|this, _, _, cx| this.ask_fix(cx)))
+        });
+        if self.active_grid().is_some() {
+            let message: SharedString = failure.message.split_whitespace().collect::<Vec<_>>().join(" ").into();
+            return h_flex()
+                .id("failure")
+                .flex_shrink_0()
+                .px_3()
+                .py_1()
+                .gap_2()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(danger.opacity(0.06))
+                .text_xs()
+                .child(Icon::new(IconName::CircleX).xsmall().text_color(danger))
+                .child(div().flex_shrink_0().font_semibold().text_color(danger).child(failure.title.clone()))
+                .child(div().flex_1().min_w_0().truncate().child(message.clone()))
+                .tooltip(move |window, cx| Tooltip::new(message.clone()).build(window, cx))
+                .children(fix.map(|button| button.ghost().xsmall()))
+                .into_any_element();
+        }
+        let message = failure.message.clone();
+        v_flex()
+            .id("failure")
+            .size_full()
+            .overflow_y_scroll()
+            .px_4()
+            .py_3()
+            .gap_2p5()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Icon::new(IconName::CircleX).small().text_color(danger))
+                    .child(div().text_sm().font_semibold().child(failure.title.clone())),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(danger.opacity(0.3))
+                    .bg(danger.opacity(0.06))
+                    .font_family(mono.clone())
+                    .text_sm()
+                    .child(failure.message.clone()),
+            )
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(div().flex_shrink_0().child("In"))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono)
+                            .child(failure.statement.split_whitespace().collect::<Vec<_>>().join(" ")),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .pt_1()
+                    .gap_2()
+                    .children(fix)
+                    .child(
+                        Button::new("copy-error")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Copy)
+                            .label("Copy Error")
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(message.clone()));
+                                window.push_toast(Toast::success("Copied the error"), cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Before anything has run: how to run it.
+    fn render_hint(&self, cx: &App) -> impl IntoElement {
+        // Keys in a column of their own, so the words line up.
+        let line = |keys: &'static str, text: &'static str| {
+            h_flex()
+                .gap_2()
+                .child(h_flex().w(px(48.)).justify_end().child(Kbd::new(Keystroke::parse(keys).expect("a keystroke"))))
+                .child(text)
+        };
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(line("cmd-enter", "runs the statement under the cursor"))
+                    .child(line("cmd-shift-enter", "runs every statement")),
+            )
+    }
+
     fn render_results(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // The assistant's buttons show once a provider is set.
         let ai = AppState::settings(cx).ai.provider.is_some();
+        let failure = self.failure.as_ref().map(|failure| self.render_failure(failure, ai, cx));
+        let hint = (self.failure.is_none() && self.results.is_empty() && !self.running).then(|| self.render_hint(cx));
         let tabs = self
             .results
             .iter()
@@ -557,11 +680,13 @@ impl QueryTab {
                 )
             })
             .child(
-                div()
+                v_flex()
                     .flex_1()
                     .overflow_hidden()
+                    .children(failure)
+                    .children(hint)
                     .when_some(self.active_grid(), |d, grid| {
-                        d.child(super::grid::data_table(grid, cx))
+                        d.child(div().flex_1().overflow_hidden().child(super::grid::data_table(grid, cx)))
                     }),
             )
             .child(
@@ -688,19 +813,13 @@ impl QueryTab {
                                 .child(message.split_whitespace().collect::<Vec<_>>().join(" ")),
                         )
                     })
-                    .when(ai && !self.running && self.failure.is_some() && self.status.as_ref().is_some_and(|(ok, _)| !ok), |d| {
-                        d.child(
-                            Button::new("fix-ai")
-                                .small()
-                                .ghost()
-                                .icon(IconName::Sparkles)
-                                .label("Fix with AI")
-                                .tooltip("Ask the assistant why it failed, and for a query that works")
-                                .on_click(cx.listener(|this, _, _, cx| this.ask_fix(cx))),
-                        )
-                    }),
             )
     }
+}
+
+/// "1 row", "3 rows".
+fn count(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
 /// A plan as text for the assistant: one line per row, cells apart.
