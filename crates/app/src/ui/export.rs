@@ -5,11 +5,12 @@ use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
 
 use anyhow::Result;
 use gpui_kit::{
+    assets::IconName,
     component::{
-        ActiveTheme as _, FocusableExt as _, Sizable as _, WindowExt as _,
+        ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
-        checkbox::Checkbox,
         h_flex,
+        tab::{Tab, TabBar},
         v_flex,
     },
     prelude::FluentBuilder as _,
@@ -199,25 +200,53 @@ pub fn dirs_downloads() -> PathBuf {
 }
 
 /// A dialog listing every format, each with Copy and Save buttons.
+/// What each format is for, under its name.
+fn format_about(format: Format) -> (IconName, &'static str) {
+    match format {
+        Format::Csv => (IconName::FileSpreadsheet, "Comma-separated, for spreadsheets and imports"),
+        Format::Tsv => (IconName::Sheet, "Tab-separated: pastes into a spreadsheet as cells"),
+        Format::Json => (IconName::Braces, "An array of objects, one per row"),
+        Format::SqlInsert => (IconName::FileCode, "INSERT statements, to load the rows elsewhere"),
+        Format::Markdown => (IconName::Hash, "A table for docs, issues and pull requests"),
+    }
+}
+
 pub fn open_dialog(source: ExportSource, window: &mut Window, cx: &mut App) {
     let source = Rc::new(source);
     let all = Rc::new(Cell::new(false));
+    // Focus starts on the dialog, not ringed on its first Copy button; Tab
+    // still reaches every button.
+    let body = cx.focus_handle();
+    let focus = body.clone();
     window.open_dialog(cx, move |dialog, _, cx| {
         let rows = source.rows.len();
         let whole_total = source.whole.as_ref().map(|w| w.total);
         let everything = all.get();
-        let list = Format::ALL.into_iter().map(|format| {
+        let theme = cx.theme();
+        let (muted, border) = (theme.muted_foreground, theme.border);
+        let list = Format::ALL.into_iter().enumerate().map(|(ix, format)| {
             let copy_source = source.clone();
             let save_source = source.clone();
+            let (icon, about) = format_about(format);
             h_flex()
-                .py_1()
-                .gap_2()
-                .child(div().flex_1().child(format.label()))
+                .px_3()
+                .py_2()
+                .gap_3()
+                .when(ix > 0, |this| this.border_t_1().border_color(border))
+                .child(Icon::new(icon).text_color(muted))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().child(format.label()))
+                        .child(div().text_xs().text_color(muted).child(about)),
+                )
                 .child(
                     Button::new(SharedString::from(format!("copy-{}", format.extension())))
                         .small()
                         .ghost()
-                        .label("Copy")
+                        .icon(IconName::Copy)
+                        .tooltip(format!("Copy as {}", format.label()))
                         .on_click(move |_, window, cx| {
                             window.close_dialog(cx);
                             if everything {
@@ -230,6 +259,7 @@ pub fn open_dialog(source: ExportSource, window: &mut Window, cx: &mut App) {
                 .child(
                     Button::new(SharedString::from(format!("save-{}", format.extension())))
                         .small()
+                        .outline()
                         .label("Save…")
                         .on_click(move |_, window, cx| {
                             window.close_dialog(cx);
@@ -245,31 +275,42 @@ pub fn open_dialog(source: ExportSource, window: &mut Window, cx: &mut App) {
         } else {
             format!("Export {rows} row{}", plural(rows))
         };
-        dialog.title(title).w(px(400.)).child(
+        // Which rows: this page, or the whole table read page by page.
+        let scope = match whole_total {
+            Some(total) => {
+                let all = all.clone();
+                let whole = match total {
+                    Some(total) => format!("Whole table ({total})"),
+                    None => "Whole table".to_string(),
+                };
+                TabBar::new("export-scope")
+                    .segmented()
+                    .small()
+                    .child(Tab::new().label(format!("This page ({rows})")))
+                    .child(Tab::new().label(whole))
+                    .selected_index(usize::from(everything))
+                    .on_click(move |ix: &usize, window, _| {
+                        all.set(*ix == 1);
+                        window.refresh();
+                    })
+                    .into_any_element()
+            }
+            None => div().text_xs().text_color(muted).child("The rows loaded in the grid.").into_any_element(),
+        };
+        dialog.title(title).w(px(460.)).child(
             v_flex()
-                .gap_1()
-                .map(|d| match whole_total {
-                    Some(total) => {
-                        let all = all.clone();
-                        let label = match total {
-                            Some(total) => format!("Every row of the table ({total}), not just this page"),
-                            None => "Every row of the table, not just this page".to_string(),
-                        };
-                        d.child(Checkbox::new("export-all").focus_ring(false).label(label).checked(everything).on_click(
-                            move |on: &bool, window, _| {
-                                all.set(*on);
-                                window.refresh();
-                            },
-                        ))
-                    }
-                    None => d.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Exports the rows loaded in the grid."),
-                    ),
-                })
-                .children(list),
+                .track_focus(&body)
+                .gap_3()
+                .child(scope)
+                .child(
+                    v_flex()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(theme.foreground.opacity(0.025))
+                        .children(list),
+                ),
         )
     });
+    focus.focus(window, cx);
 }
