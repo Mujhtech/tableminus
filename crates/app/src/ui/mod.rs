@@ -188,6 +188,12 @@ impl AppView {
                         dev::type_text(text, window, cx);
                     })
                     .is_ok()
+                } else if let Some(ms) = step.strip_prefix("sleep:") {
+                    // Time for something outside the app, such as an agent's
+                    // requests, while the window keeps drawing.
+                    let ms = ms.parse().unwrap_or(1000);
+                    cx.background_executor().timer(std::time::Duration::from_millis(ms)).await;
+                    cx.update(|window, cx| dev::draw(window, cx)).is_ok()
                 } else if step == "wait" {
                     // A hidden window draws only when asked: this lets an
                     // opening dialog's animation run its course before the
