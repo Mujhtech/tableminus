@@ -205,6 +205,18 @@ impl AppView {
                         dev::timed_drag(at, window, cx);
                     })
                     .is_ok()
+                } else if let Some(at) = step.strip_prefix("timed-move:") {
+                    cx.update(|window, cx| {
+                        dev::draw(window, cx);
+                        dev::timed_move(at, window, cx);
+                    })
+                    .is_ok()
+                } else if let Some(at) = step.strip_prefix("timed-scroll:") {
+                    cx.update(|window, cx| {
+                        dev::draw(window, cx);
+                        dev::timed_scroll(at, window, cx);
+                    })
+                    .is_ok()
                 } else if let Some(at) = step.strip_prefix("drag:") {
                     cx.update(|window, cx| {
                         dev::draw(window, cx);

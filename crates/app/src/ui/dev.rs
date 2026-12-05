@@ -173,23 +173,63 @@ pub fn timed_drag(at: &str, window: &mut Window, cx: &mut App) {
     let down = MouseDownEvent { button, position: from, modifiers, click_count: 1, first_mouse: false };
     window.dispatch_event(PlatformInput::MouseDown(down), cx);
     draw(window, cx);
-    let mut frames = Vec::new();
-    for step in 1..=60 {
-        let t = step as f32 / 60.;
+    timed("timed-drag", window, cx, |t, window, cx| {
         let position = point(px(x1 + (x2 - x1) * t), px(y1 + (y2 - y1) * t));
-        let start = std::time::Instant::now();
         window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: Some(button), modifiers }), cx);
-        // As the platform would: only what the move invalidated, cached
-        // views reused (`draw` refreshes everything, for animations).
+    });
+    let to = point(px(x2), px(y2));
+    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position: to, modifiers, click_count: 1 }), cx);
+}
+
+/// Move the pointer from `X,Y` to `X2,Y2`, no button held, drawing a
+/// frame each move; prints how long the frames took.
+pub fn timed_move(at: &str, window: &mut Window, cx: &mut App) {
+    let parts: Vec<f32> = at.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    let [x1, y1, x2, y2] = parts[..] else {
+        eprintln!("{at}: want X,Y,X2,Y2");
+        return;
+    };
+    let modifiers = Modifiers::default();
+    timed("timed-move", window, cx, |t, window, cx| {
+        let position = point(px(x1 + (x2 - x1) * t), px(y1 + (y2 - y1) * t));
+        window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
+    });
+}
+
+/// Scroll at `X,Y` by `DY` points sixty times, drawing a frame each time;
+/// prints how long the frames took.
+pub fn timed_scroll(at: &str, window: &mut Window, cx: &mut App) {
+    let parts: Vec<f32> = at.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    let [x, y, dy] = parts[..] else {
+        eprintln!("{at}: want X,Y,DY");
+        return;
+    };
+    let position = point(px(x), px(y));
+    let modifiers = Modifiers::default();
+    window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
+    draw(window, cx);
+    timed("timed-scroll", window, cx, |_, window, cx| {
+        let delta = ScrollDelta::Pixels(point(px(0.), px(dy)));
+        window.dispatch_event(PlatformInput::Scroll(ScrollEvent { position, delta, modifiers, ..Default::default() }), cx);
+    });
+}
+
+/// Sixty frames, each after `step` (given how far along, 0 to 1), drawn
+/// as the platform would: only what the step invalidated, cached views
+/// reused (`draw` refreshes everything, for animations). Prints the
+/// frames' mean and worst times.
+fn timed(name: &str, window: &mut Window, cx: &mut App, mut step: impl FnMut(f32, &mut Window, &mut App)) {
+    let mut frames = Vec::new();
+    for i in 1..=60 {
+        let start = std::time::Instant::now();
+        step(i as f32 / 60., window, cx);
         #[cfg(feature = "shots")]
         window.draw(cx).clear(cx);
         frames.push(start.elapsed().as_secs_f64() * 1000.);
     }
-    let to = point(px(x2), px(y2));
-    window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position: to, modifiers, click_count: 1 }), cx);
     let mean = frames.iter().sum::<f64>() / frames.len() as f64;
     let worst = frames.iter().copied().fold(0., f64::max);
-    eprintln!("timed-drag: {} frames, mean {mean:.1} ms, worst {worst:.1} ms", frames.len());
+    eprintln!("{name}: {} frames, mean {mean:.1} ms, worst {worst:.1} ms", frames.len());
 }
 
 /// Scroll by `DX,DY` points at `X,Y`; with `platform`, as with ⌘ held.
