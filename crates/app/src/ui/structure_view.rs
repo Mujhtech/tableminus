@@ -7,7 +7,7 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, FocusableExt as _, Disableable as _, Sizable as _, WindowExt as _,
+        ActiveTheme as _, FocusableExt as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         h_flex,
@@ -191,7 +191,7 @@ impl StructureView {
         let text = |s: &str| Value::from(s);
         let list = |items: &[String]| Value::from(items.join(", "));
         let (columns, rows): (&[&str], Vec<Vec<Value>>) = match self.section {
-            Section::Columns | Section::Ddl | Section::Triggers => (&[], vec![]),
+            Section::Columns | Section::Ddl | Section::Triggers | Section::Info => (&[], vec![]),
             Section::Indexes => (
                 &["name", "columns", "unique", "primary"],
                 self.structure
@@ -223,7 +223,6 @@ impl StructureView {
                     })
                     .collect(),
             ),
-            Section::Info => (&["property", "value"], self.info_rows()),
         };
         let result = QueryResult {
             columns: columns.iter().map(|c| c.to_string()).collect(),
@@ -235,33 +234,6 @@ impl StructureView {
             state.refresh(cx);
         });
         cx.notify();
-    }
-
-    fn info_rows(&self) -> Vec<Vec<Value>> {
-        let row = |k: &str, v: String| vec![Value::from(k), Value::from(v)];
-        let mut rows = vec![
-            row("Name", self.table.display_name()),
-            row("Kind", if self.table.kind == TableKind::View { "View".into() } else { "Table".into() }),
-            row("Columns", self.structure.columns.len().to_string()),
-            row("Indexes", self.structure.indexes.len().to_string()),
-        ];
-        match &self.stats {
-            None => rows.push(row("Rows", "Loading…".into())),
-            Some(Err(err)) => rows.push(row("Rows", format!("Unavailable: {err}"))),
-            Some(Ok(stats)) => {
-                if let Some(n) = stats.rows {
-                    rows.push(row("Rows", if stats.estimated { format!("≈ {n} (estimate)") } else { n.to_string() }));
-                }
-                if let Some(bytes) = stats.size_bytes {
-                    rows.push(row("Size", human_bytes(bytes)));
-                }
-                if let Some(comment) = &stats.comment {
-                    rows.push(row("Comment", comment.clone()));
-                }
-                rows.extend(stats.extra.iter().map(|(k, v)| row(k, v.clone())));
-            }
-        }
-        rows
     }
 
     /// ⌘S, Discard, ⌘I and ⌘⌫ in the Columns section, as on table data;
@@ -603,6 +575,115 @@ impl StructureView {
     }
 }
 
+impl StructureView {
+    /// Info: the table's figures as tiles, then what the engine says of it.
+    fn render_info(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, border, fill) = (theme.muted_foreground, theme.border, theme.foreground.opacity(0.025));
+        let stats = self.stats.as_ref().and_then(|stats| stats.as_ref().ok());
+        // "…" while it loads, "—" where the engine doesn't say.
+        let unknown = if self.stats.is_none() { "…" } else { "—" };
+        let rows = stats.and_then(|s| s.rows).map_or(unknown.to_string(), grouped);
+        let estimated = stats.is_some_and(|s| s.estimated && s.rows.is_some());
+        let size = stats.and_then(|s| s.size_bytes).map_or(unknown.to_string(), human_bytes);
+        let tiles = [
+            ("Rows", if estimated { format!("≈ {rows}") } else { rows }, estimated.then_some("An estimate")),
+            ("Size", size, stats.and_then(|s| s.size_bytes).map(|_| "Indexes included")),
+            ("Columns", self.structure.columns.len().to_string(), None),
+            ("Indexes", self.structure.indexes.len().to_string(), None),
+        ];
+        let tile = |(label, value, note): (&'static str, String, Option<&'static str>)| {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .px_3()
+                .py_2p5()
+                .gap_0p5()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(border)
+                .bg(fill)
+                .child(div().text_xs().text_color(muted).child(label))
+                .child(div().text_xl().font_semibold().truncate().child(value))
+                .child(div().text_xs().text_color(muted).child(note.unwrap_or(" ")))
+        };
+        let mut details: Vec<(String, String)> = Vec::new();
+        if let Some(comment) = stats.and_then(|s| s.comment.clone()) {
+            details.push(("Comment".into(), comment));
+        }
+        details.extend(stats.map(|s| s.extra.clone()).unwrap_or_default());
+        let view = self.table.kind == TableKind::View;
+        v_flex()
+            .id("info")
+            .size_full()
+            .overflow_y_scroll()
+            .px_5()
+            .py_4()
+            .gap_4()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Icon::new(if view { IconName::Eye } else { IconName::Table }).text_color(muted))
+                    .child(div().text_base().font_semibold().child(self.table.display_name()))
+                    .child(
+                        div()
+                            .px_1p5()
+                            .rounded(px(4.))
+                            .bg(theme.secondary)
+                            .text_xs()
+                            .text_color(muted)
+                            .child(if view { "View" } else { "Table" }),
+                    ),
+            )
+            .child(h_flex().max_w(px(820.)).gap_3().children(tiles.map(tile)))
+            .when_some(self.stats.as_ref().and_then(|s| s.as_ref().err()), |this, err| {
+                this.child(
+                    div().text_xs().text_color(theme.danger).child(format!("Couldn't read its size and row count: {err}")),
+                )
+            })
+            .when(!details.is_empty(), |this| {
+                this.child(
+                    v_flex()
+                        .max_w(px(820.))
+                        .gap_1p5()
+                        .child(div().px_1().text_xs().font_semibold().text_color(muted).child("Details"))
+                        .child(
+                            v_flex()
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(border)
+                                .bg(fill)
+                                .children(details.into_iter().enumerate().map(|(ix, (key, value))| {
+                                    h_flex()
+                                        .px_3()
+                                        .py_2()
+                                        .gap_4()
+                                        .items_start()
+                                        .text_sm()
+                                        .when(ix > 0, |this| this.border_t_1().border_color(border))
+                                        .child(div().w(px(160.)).flex_shrink_0().text_color(muted).child(key))
+                                        .child(div().flex_1().min_w_0().child(value))
+                                })),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+/// `5000` → `5,000`.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (ix, c) in digits.chars().enumerate() {
+        if ix > 0 && (digits.len() - ix) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// `1536` → `1.5 KB`.
 pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -654,6 +735,7 @@ impl Render for StructureView {
                 Section::Columns => self.columns.clone().into_any_element(),
                 Section::Ddl => Editor::new(&self.ddl).bordered(false).h_full().into_any_element(),
                 Section::Triggers => Editor::new(&self.triggers).bordered(false).h_full().into_any_element(),
+                Section::Info => self.render_info(cx),
                 _ => super::grid::data_table(&self.grid, cx).into_any_element(),
             }))
     }
@@ -661,7 +743,15 @@ impl Render for StructureView {
 
 #[cfg(test)]
 mod tests {
-    use super::human_bytes;
+    use super::{grouped, human_bytes};
+
+    #[test]
+    fn counts_read_in_thousands() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(5000), "5,000");
+        assert_eq!(grouped(1_234_567), "1,234,567");
+    }
 
     #[test]
     fn sizes_read_like_finder() {
