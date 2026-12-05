@@ -850,7 +850,11 @@ impl TableDelegate for ResultGrid {
                 },
             )
             .when_some(self.choice_menu(row_ix, col_ix, cx), |d, menu| {
-                d.pr_0p5().gap_1().child(div().flex_shrink_0().child(menu))
+                // Like the arrow: on the row under the pointer only. Its
+                // menu, once open, draws apart and stays.
+                d.pr_0p5().gap_1().child(
+                    div().flex_shrink_0().opacity(0.).group_hover(ROW_GROUP, |s| s.opacity(1.)).child(menu),
+                )
             })
             .into_any_element()
     }
