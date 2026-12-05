@@ -79,6 +79,38 @@ pub struct Settings {
     pub record_history: bool,
     /// The assistant's provider and model; its key is in the keychain.
     pub ai: AiSettings,
+    /// The local MCP server that lets agents use the connections.
+    pub agents: AgentSettings,
+}
+
+/// What agents on this machine may do through the local MCP server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentSettings {
+    /// Whether the server runs.
+    pub enabled: bool,
+    /// The port it listens on, on 127.0.0.1.
+    pub port: u16,
+    pub changes: AgentChanges,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        Self { enabled: false, port: 7420, changes: AgentChanges::Ask }
+    }
+}
+
+/// Whether an agent's statements that change data run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentChanges {
+    /// Agents only read.
+    Never,
+    /// The user allows or declines each one.
+    #[default]
+    Ask,
+    /// They run, except on connections tagged Production, which ask.
+    Allow,
 }
 
 impl Default for Settings {
@@ -91,6 +123,7 @@ impl Default for Settings {
             font_size: 13,
             record_history: true,
             ai: AiSettings::default(),
+            agents: AgentSettings::default(),
         }
     }
 }
@@ -100,6 +133,9 @@ impl Settings {
     pub fn clamped(mut self) -> Self {
         self.page_size = self.page_size.clamp(10, 100_000);
         self.font_size = self.font_size.clamp(9, 24);
+        if self.agents.port < 1024 {
+            self.agents.port = AgentSettings::default().port;
+        }
         self
     }
 }
@@ -215,6 +251,24 @@ impl Store {
 
     pub fn save_ui_state(&self, state: &UiState) -> Result<()> {
         self.write_json(UI, state)
+    }
+
+    /// Saved connections, without reading the keychain: passwords are
+    /// empty (unless one still sits in the file).
+    pub fn connection_list(&self) -> Vec<ConnectionConfig> {
+        self.read_json(CONNECTIONS)
+    }
+
+    /// One saved connection with its passwords filled in.
+    pub fn connection(&self, id: u64) -> Option<ConnectionConfig> {
+        let mut connection = self.connection_list().into_iter().find(|c| c.id == id)?;
+        if connection.password.is_empty() {
+            connection.password = self.secrets.get(&account(connection.id)).unwrap_or_default();
+        }
+        if let Some(ssh) = &mut connection.ssh {
+            ssh.password = self.secrets.get(&ssh_account(connection.id)).unwrap_or_default();
+        }
+        Some(connection)
     }
 
     /// Saved connections with their passwords filled in.
