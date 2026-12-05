@@ -167,11 +167,23 @@ impl Inspector {
                 .map(|d| match inputs.get(col) {
                     Some(input) => {
                         let menu = field_menu(subject.grid, input, row, col, cx);
+                        // The menu's chevron shows on the field under the
+                        // pointer or being typed in, so the list stays quiet.
+                        let group: SharedString = format!("field-{col}").into();
+                        let focused = input.read(cx).focus_handle(cx).is_focused(window);
                         d.child(
                             div()
                                 .relative()
+                                .group(group.clone())
                                 .child(Textarea::new(input).small().when(menu.is_some(), |t| t.pr(px(26.))))
-                                .children(menu.map(|menu| div().absolute().top(px(3.)).right(px(3.)).child(menu))),
+                                .children(menu.map(|menu| {
+                                    div()
+                                        .absolute()
+                                        .top(px(3.))
+                                        .right(px(3.))
+                                        .when(!focused, |this| this.opacity(0.).group_hover(group, |s| s.opacity(1.)))
+                                        .child(menu)
+                                })),
                         )
                     }
                     None => d.child(
