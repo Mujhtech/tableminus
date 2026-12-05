@@ -2280,11 +2280,14 @@ impl Render for Workspace {
             .children(self.sessions.clone())
             .child(
                 div().flex_1().overflow_hidden().child(
+                    // The sidebar, console and right panel keep their size:
+                    // opening one takes room from the middle, not the others.
                     h_resizable("workspace-split")
                         .child(
                             resizable_panel()
                                 .size(px(250.))
                                 .size_range(px(160.)..px(480.))
+                                .fixed()
                                 .visible(self.sidebar_visible)
                                 .child(self.render_sidebar(cx)),
                         )
@@ -2295,6 +2298,7 @@ impl Render for Workspace {
                                     resizable_panel()
                                         .size(px(200.))
                                         .size_range(px(80.)..px(600.))
+                                        .fixed()
                                         .visible(self.show_console)
                                         .child(self.console_panel.clone()),
                                 ),
@@ -2303,6 +2307,7 @@ impl Render for Workspace {
                             resizable_panel()
                                 .size(px(300.))
                                 .size_range(px(220.)..px(600.))
+                                .fixed()
                                 .visible(self.show_inspector)
                                 .child(match self.show_inspector {
                                     true => self.render_inspector(window, cx),
