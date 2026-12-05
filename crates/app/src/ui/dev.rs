@@ -15,7 +15,9 @@
 //!   other window, such as Preferences; `hover:X,Y` only moves there, for
 //!   a tooltip; `drag:X,Y,X2,Y2` presses at one point and lets go at the
 //!   other, and `timed-drag:X,Y,X2,Y2` does so drawing a frame per move
-//!   and prints the frames' times; `scroll:X,Y,DX,DY` scrolls by DX,DY
+//!   and prints the frames' times (`timed-type:TEXT` types TEXT a key a
+//!   frame, again and again for sixty frames, and prints theirs);
+//!   `scroll:X,Y,DX,DY` scrolls by DX,DY
 //!   points there, and
 //!   `zoom:X,Y,DY` does so holding ⌘).
 //!   Shots need the `shots` feature; they render the frame off screen, so the
@@ -26,7 +28,8 @@
 //! - any time: `another` shows the connections screen to open one more
 //!   connection in the window, `session:N` switches to the Nth (from 0).
 //! - an open connection: `open:NAME` (a table or a routine),
-//!   `structure[:SECTION]`, `query:SQL`, `sort:COLUMN_INDEX`, `select:ROW`,
+//!   `structure[:SECTION]`, `query:SQL`, `sql:TEXT` (a query tab holding
+//!   TEXT, `\n` for newlines, not run), `sort:COLUMN_INDEX`, `select:ROW`,
 //!   `edit:ROW,COLUMN,TEXT`, `paste:TEXT` (⌘V of TEXT, `\t` and `\n` for
 //!   tabs and newlines, without the clipboard), `panel`, `console`, `find` (⌘P),
 //!   `fold:schema:NAME`, `follow:ROW,COLUMN` (a foreign key's arrow),
@@ -211,6 +214,18 @@ pub fn timed_scroll(at: &str, window: &mut Window, cx: &mut App) {
     timed("timed-scroll", window, cx, |_, window, cx| {
         let delta = ScrollDelta::Pixels(point(px(0.), px(dy)));
         window.dispatch_event(PlatformInput::Scroll(ScrollEvent { position, delta, modifiers, ..Default::default() }), cx);
+    });
+}
+
+/// Type `text` a key a frame, over and over for sixty frames.
+pub fn timed_type(text: &str, window: &mut Window, cx: &mut App) {
+    let keys: Vec<String> = text.chars().map(String::from).collect();
+    if keys.is_empty() {
+        return;
+    }
+    timed("timed-type", window, cx, |t, window, cx| {
+        let frame = (t * 60.).round() as usize - 1;
+        type_text(&keys[frame % keys.len()], window, cx);
     });
 }
 

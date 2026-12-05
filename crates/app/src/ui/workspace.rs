@@ -2111,6 +2111,8 @@ impl Workspace {
                     tab.update(cx, |tab, cx| tab.run(true, window, cx));
                 }
             }
+            // `sql:TEXT`: a query tab holding TEXT (`\n` for newlines), not run.
+            "sql" => self.new_query(&arg.replace("\\n", "\n"), window, cx),
             "console" => self.show_console = true,
             "panel" => self.show_inspector = true,
             "assistant" => self.toggle_assistant(window, cx),

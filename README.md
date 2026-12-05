@@ -67,7 +67,8 @@ Steps are separated by `;` and run a moment apart:
   `drag:X,Y,X2,Y2` presses at one point and lets go at the other, and
   `timed-drag:X,Y,X2,Y2` does so drawing a frame per move and prints the
   frames' mean and worst times (with the `shots` feature), as do
-  `timed-move:X,Y,X2,Y2` for the pointer and `timed-scroll:X,Y,DY`;
+  `timed-move:X,Y,X2,Y2` for the pointer, `timed-scroll:X,Y,DY` and
+  `timed-type:TEXT`, which types TEXT a key a frame;
   `scroll:X,Y,DX,DY` scrolls there, and `zoom:X,Y,DY` does so holding ⌘),
   and `shot:NAME`, which writes the
   window as `NAME.png` into `TM_SHOTS` (default: the current directory);
@@ -82,6 +83,7 @@ Steps are separated by `;` and run a moment apart:
   open one (from 0);
 - once a file or connection is open: `open:NAME` (a table, else a function or
   sequence), `structure` (or `structure:info`, `structure:ddl`…), `query:SQL`,
+  `sql:TEXT` (a query tab holding TEXT, `\n` for newlines, not run),
   `sort:COLUMN`, `select:ROW`, `edit:ROW,COLUMN,TEXT`, `paste:TEXT` (⌘V of
   TEXT into the selected cell, `\t` and `\n` for tabs and newlines, without
   the clipboard), `panel` (the details

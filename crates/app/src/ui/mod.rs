@@ -218,6 +218,12 @@ impl AppView {
                         dev::timed_move(at, window, cx);
                     })
                     .is_ok()
+                } else if let Some(text) = step.strip_prefix("timed-type:") {
+                    cx.update(|window, cx| {
+                        dev::draw(window, cx);
+                        dev::timed_type(text, window, cx);
+                    })
+                    .is_ok()
                 } else if let Some(at) = step.strip_prefix("timed-scroll:") {
                     cx.update(|window, cx| {
                         dev::draw(window, cx);
