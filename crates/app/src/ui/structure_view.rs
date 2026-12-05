@@ -230,7 +230,7 @@ impl StructureView {
             ..Default::default()
         };
         self.grid.update(cx, |state, cx| {
-            state.delegate_mut().set_result(&result, false);
+            state.delegate_mut().set_result(result, false);
             state.refresh(cx);
         });
         cx.notify();

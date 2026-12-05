@@ -133,7 +133,7 @@ impl ColumnEditor {
         };
         self.grid.update(cx, |state, cx| {
             let grid = state.delegate_mut();
-            grid.set_result(&result, editable);
+            grid.set_result(result, editable);
             // Room for a type such as varchar(255) and a default such as
             // CURRENT_TIMESTAMP beside their chevrons; YES and NO need little.
             grid.min_widths(&[140., 150., 0., 160., 0., 220.]);

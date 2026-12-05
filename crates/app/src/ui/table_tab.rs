@@ -308,7 +308,7 @@ impl TableTab {
                             let grid = state.delegate_mut();
                             grid.column_types =
                                 this.columns.iter().map(|c| (c.name.clone(), c.data_type.clone())).collect();
-                            grid.set_result(&page, editable);
+                            grid.set_result(page, editable);
                             grid.empty = if this.applied_filter.is_some() {
                                 "No rows match the filter"
                             } else {

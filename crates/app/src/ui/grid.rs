@@ -175,8 +175,9 @@ pub struct ResultGrid {
     pub columns: Vec<String>,
     /// Rows as loaded (and, for client-side sorting, in display order).
     pub rows: Vec<Vec<Value>>,
-    /// Load order, so a client-side sort can be undone.
-    original: Vec<Vec<Value>>,
+    /// Where each row was loaded, once a client-side sort has moved them,
+    /// so the sort can be undone without keeping a second copy of the rows.
+    load_order: Vec<usize>,
     widths: Vec<Pixels>,
     pub loading: bool,
     /// `Some` when the grid is editable.
@@ -211,12 +212,28 @@ pub type FollowHandler = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
 /// Adds a row to an editable grid (see [`ResultGrid::with_new_row`]).
 pub type NewRowHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// Sort `rows` by a column, ascending or not, or with `None` put them back
+/// in load order: each row carries its load position in `load_order`
+/// (filled on the first sort), so no copy of the rows is kept.
+fn sort_rows(rows: &mut Vec<Vec<Value>>, load_order: &mut Vec<usize>, order: Option<(usize, bool)>) {
+    if load_order.len() != rows.len() {
+        *load_order = (0..rows.len()).collect();
+    }
+    let mut paired: Vec<(usize, Vec<Value>)> = std::mem::take(load_order).into_iter().zip(std::mem::take(rows)).collect();
+    match order {
+        Some((col, true)) => paired.sort_by(|(_, a), (_, b)| a[col].cmp_for_sort(&b[col])),
+        Some((col, false)) => paired.sort_by(|(_, a), (_, b)| b[col].cmp_for_sort(&a[col])),
+        None => paired.sort_by_key(|(at, _)| *at),
+    }
+    (*load_order, *rows) = paired.into_iter().unzip();
+}
+
 impl ResultGrid {
     pub fn new() -> Self {
         Self {
             columns: vec![],
             rows: vec![],
-            original: vec![],
+            load_order: vec![],
             widths: vec![],
             loading: false,
             changes: None,
@@ -368,23 +385,24 @@ impl ResultGrid {
     }
 
     /// Show a result. `editable` starts an empty change set for it.
-    pub fn set_result(&mut self, result: &QueryResult, editable: bool) {
+    /// Show `result`, which the grid keeps: a large one isn't copied.
+    pub fn set_result(&mut self, result: QueryResult, editable: bool) {
         // Rows from the server come back in the order asked for; anything
         // else arrives unsorted.
         if self.server_sort.is_none() || self.columns != result.columns {
             self.sort = None;
         }
         self.generation += 1;
-        self.columns = result.columns.clone();
-        self.rows = result.rows.clone();
-        self.original = result.rows.clone();
+        self.columns = result.columns;
+        self.rows = result.rows;
+        self.load_order.clear();
         self.widths = self
             .columns
             .iter()
             .enumerate()
             .map(|(ix, name)| {
                 // Size each column to its header and the first rows, within bounds.
-                let longest = result
+                let longest = self
                     .rows
                     .iter()
                     .take(100)
@@ -622,11 +640,7 @@ impl ResultGrid {
             return;
         }
         grid.sort = order;
-        match order {
-            Some((col, true)) => grid.rows.sort_by(|a, b| a[col].cmp_for_sort(&b[col])),
-            Some((col, false)) => grid.rows.sort_by(|a, b| b[col].cmp_for_sort(&a[col])),
-            None => grid.rows = grid.original.clone(),
-        }
+        sort_rows(&mut grid.rows, &mut grid.load_order, order);
         cx.notify();
     }
 
@@ -947,7 +961,25 @@ pub fn copy_cell(grid: &Entity<TableState<ResultGrid>>, cx: &mut App) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::paste_block;
+    use super::{paste_block, sort_rows};
+    use tm_core::Value;
+
+    #[test]
+    fn a_third_sort_puts_rows_back_in_load_order() {
+        let loaded: Vec<Vec<Value>> = ["b", "c", "a", "b"].map(|s| vec![Value::from(s)]).to_vec();
+        let (mut rows, mut order) = (loaded.clone(), Vec::new());
+        let firsts = |rows: &[Vec<Value>]| rows.iter().map(|r| r[0].to_string()).collect::<Vec<_>>().join("");
+        sort_rows(&mut rows, &mut order, Some((0, true)));
+        assert_eq!(firsts(&rows), "abbc");
+        sort_rows(&mut rows, &mut order, Some((0, false)));
+        assert_eq!(firsts(&rows), "cbba");
+        sort_rows(&mut rows, &mut order, None);
+        assert_eq!(rows, loaded);
+        // New rows: their load order starts again.
+        let mut fresh: Vec<Vec<Value>> = ["z", "y"].map(|s| vec![Value::from(s)]).to_vec();
+        sort_rows(&mut fresh, &mut order, None);
+        assert_eq!(firsts(&fresh), "zy");
+    }
 
     fn block(rows: &[&[&str]]) -> Vec<Vec<String>> {
         rows.iter().map(|row| row.iter().map(|c| c.to_string()).collect()).collect()

@@ -316,14 +316,14 @@ impl QueryTab {
         for (ix, (statement, outcome)) in outcomes.into_iter().enumerate() {
             match outcome {
                 Ok(result) if result.has_rows() => {
+                    let rows = result.rows.len();
                     let grid = cx.new(|cx| {
                         let mut grid = ResultGrid::new();
-                        grid.set_result(&result, false);
+                        grid.set_result(result, false);
                         TableState::new(grid, window, cx)
                             .col_movable(false)
                             .cell_selectable(true)
                     });
-                    let rows = result.rows.len();
                     results.push(ResultView {
                         title: format!("{} · {}", first_words(&statement), count(rows, "row")).into(),
                         rows,
