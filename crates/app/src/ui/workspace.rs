@@ -7,7 +7,7 @@ use gpui_kit::{
     component::tooltip::Tooltip,
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
+        ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         h_flex, h_resizable,
         input::{Input, InputEvent, InputState},
@@ -71,6 +71,7 @@ impl TabItem {
         match self {
             TabItem::Table(tab) if tab.read(cx).table.kind == TableKind::View => IconName::Eye,
             TabItem::Table(_) => IconName::Table,
+            TabItem::Query(tab) if tab.read(cx).path.is_some() => IconName::FileCode,
             TabItem::Query(_) => IconName::SquareTerminal,
             TabItem::Diagram(_) => IconName::Network,
             TabItem::Migrate(_) => IconName::ArrowRightLeft,
@@ -948,11 +949,19 @@ impl Workspace {
         .detach();
     }
 
-    fn open_query(&mut self, title: String, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_query(
+        &mut self,
+        title: String,
+        sql: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<QueryTab> {
         let db = self.db.clone();
         let config = self.config.clone();
         let schema = self.schema.clone();
         let tab = cx.new(|cx| QueryTab::new(db, config, schema, title, sql, window, cx));
+        // The tab strip shows a file's name and whether it's saved.
+        self._subscriptions.push(cx.observe(&tab, |_, _, cx| cx.notify()));
         self._subscriptions.push(cx.subscribe_in(&tab, window, |this, tab, event, window, cx| match event {
             QueryTabEvent::Saved => this.load_saved(cx),
             QueryTabEvent::Ask(ask) => {
@@ -964,9 +973,107 @@ impl Workspace {
                 cx.notify();
             }
         }));
-        self.tabs.push(TabItem::Query(tab));
+        self.tabs.push(TabItem::Query(tab.clone()));
         let ix = self.tabs.len() - 1;
         self.activate(ix, window, cx);
+        tab
+    }
+
+    /// ⌘O: `.sql` files, each in a query tab (or the tab already showing it).
+    fn open_sql_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| {
+                for path in paths {
+                    this.open_sql_file(path, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_sql_file(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.tabs.iter().position(|tab| matches!(tab, TabItem::Query(q) if q.read(cx).path.as_ref() == Some(&path)));
+        if let Some(ix) = open {
+            self.activate(ix, window, cx);
+            return;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let tab = self.open_query(String::new(), &text, window, cx);
+                tab.update(cx, |tab, cx| tab.set_file(path, cx));
+            }
+            Err(err) => window.push_toast(Toast::error(format!("Couldn't open {}: {err}", path.display())), cx),
+        }
+    }
+
+    /// Closing a query tab with unsaved changes to its file: Save, Don't
+    /// Save or Cancel, as an editor asks.
+    fn ask_to_save(&mut self, tab: Entity<QueryTab>, window: &mut Window, cx: &mut Context<Self>) {
+        let name = tab.read(cx).title.clone();
+        let this = cx.entity().downgrade();
+        // Save is the default, as in a Mac app: ↩ presses it.
+        let default = cx.focus_handle();
+        let focus = default.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let close = {
+                let (this, tab) = (this.clone(), tab.clone());
+                move |save: bool, window: &mut Window, cx: &mut App| {
+                    window.close_dialog(cx);
+                    if save {
+                        tab.update(cx, |tab, cx| tab.save(window, cx));
+                        if tab.read(cx).unsaved() {
+                            return;
+                        }
+                    }
+                    this.update(cx, |this, cx| {
+                        if let Some(ix) = this.tabs.iter().position(|t| matches!(t, TabItem::Query(q) if *q == tab)) {
+                            this.remove_tab(ix, window, cx);
+                        }
+                    })
+                    .ok();
+                }
+            };
+            let close = Rc::new(close);
+            let (save, discard, enter) = (close.clone(), close.clone(), close);
+            alert
+                // ↩ confirms the alert: it saves, as the default button.
+                .on_ok(move |_, window, cx| {
+                    enter(true, window, cx);
+                    false
+                })
+                .title(format!("Save the changes to {name}?"))
+                .description("They're lost if you close the tab without saving them.")
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            Button::new("dont-save")
+                                .label("Don't Save")
+                                .on_click(move |_, window, cx| discard(false, window, cx)),
+                        )
+                        .child(div().flex_1())
+                        .child(Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(
+                            Button::new("save")
+                                .primary()
+                                .label("Save")
+                                .track_focus(&default)
+                                .on_click(move |_, window, cx| save(true, window, cx)),
+                        ),
+                )
+        });
+        focus.focus(window, cx);
     }
 
     /// Show Details, or hide the panel when Details shows.
@@ -1020,6 +1127,17 @@ impl Workspace {
     }
 
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(TabItem::Query(tab)) = self.tabs.get(ix)
+            && tab.read(cx).unsaved()
+        {
+            let tab = tab.clone();
+            self.ask_to_save(tab, window, cx);
+            return;
+        }
+        self.remove_tab(ix, window, cx);
+    }
+
+    fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
         }
@@ -1981,7 +2099,11 @@ impl Workspace {
         // a table with uncommitted edits shows a dot there instead.
         let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
             let group = SharedString::from(format!("tab-{ix}"));
-            let dirty = matches!(tab, TabItem::Table(t) if t.read(cx).has_changes(cx));
+            let dirty = match tab {
+                TabItem::Table(t) => t.read(cx).has_changes(cx),
+                TabItem::Query(q) => q.read(cx).unsaved(),
+                _ => false,
+            };
             let shown = ix == self.active && !dirty;
             let close = Button::new(("close-tab", ix))
                 .ghost()
@@ -2113,6 +2235,8 @@ impl Workspace {
             }
             // `sql:TEXT`: a query tab holding TEXT (`\n` for newlines), not run.
             "sql" => self.new_query(&arg.replace("\\n", "\n"), window, cx),
+            // `open-sql:PATH`: a `.sql` file in a query tab, without the panel.
+            "open-sql" => self.open_sql_file(arg.into(), window, cx),
             "console" => self.show_console = true,
             "panel" => self.show_inspector = true,
             "assistant" => self.toggle_assistant(window, cx),
@@ -2242,6 +2366,7 @@ impl Render for Workspace {
             .track_focus(&self.focus_handle)
             .size_full()
             .on_action(cx.listener(|this, _: &NewQuery, window, cx| this.new_query("", window, cx)))
+            .on_action(cx.listener(|this, _: &OpenSqlFile, window, cx| this.open_sql_files(window, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 let ix = this.active;
                 this.close_tab(ix, window, cx)

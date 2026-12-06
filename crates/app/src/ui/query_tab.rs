@@ -3,7 +3,12 @@
 //! ⌘↩ runs the statement under the cursor (or the selection), ⌘⇧↩ runs
 //! everything. Each statement that returns rows gets its own result tab.
 
-use std::{rc::Rc, sync::Arc, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::Instant,
+};
 
 use gpui_kit::{
     component::tooltip::Tooltip,
@@ -77,6 +82,10 @@ pub struct QueryTab {
     failure: Option<Failure>,
     /// The last plan shown: its statement, and the plan as text.
     plan: Option<(String, String)>,
+    /// The `.sql` file the query was opened from or saved to.
+    pub path: Option<PathBuf>,
+    /// Edited since it was opened or saved.
+    pub modified: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -103,14 +112,13 @@ impl QueryTab {
         let subscriptions = vec![cx.subscribe_in(
             &editor,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter {
-                    secondary: true,
-                    shift,
-                } = event
-                {
-                    this.run(*shift, window, cx);
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { secondary: true, shift } => this.run(*shift, window, cx),
+                InputEvent::Change if !this.modified => {
+                    this.modified = true;
+                    cx.notify();
                 }
+                _ => {}
             },
         )];
         Self {
@@ -126,8 +134,58 @@ impl QueryTab {
             status: None,
             failure: None,
             plan: None,
+            path: None,
+            modified: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The tab shows `path`, whose text it holds.
+    pub fn set_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.title = file_title(&path).into();
+        self.path = Some(path);
+        self.modified = false;
+        cx.notify();
+    }
+
+    /// ⌘S: write the query to its file, asking where the first time.
+    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.path.clone() {
+            Some(path) => self.write_to(path, window, cx),
+            None => self.save_as(window, cx),
+        }
+    }
+
+    pub fn save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let directory = match &self.path {
+            Some(path) => path.parent().map(Path::to_path_buf).unwrap_or_default(),
+            None => super::export::dirs_documents(),
+        };
+        let suggested = match &self.path {
+            Some(path) => file_title(path),
+            None => format!("{}.sql", self.title),
+        };
+        let path = cx.prompt_for_new_path(&directory, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = path.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| this.write_to(path, window, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn write_to(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.editor.read(cx).value().to_string();
+        match std::fs::write(&path, text) {
+            Ok(()) => self.set_file(path, cx),
+            Err(err) => window.push_toast(Toast::error(format!("Couldn't save {}: {err}", path.display())), cx),
+        }
+    }
+
+    /// Unsaved edits to a file: closing the tab should ask.
+    pub fn unsaved(&self) -> bool {
+        self.modified && self.path.is_some()
     }
 
     /// The selection, else the statement under the cursor.
@@ -870,6 +928,11 @@ impl Focusable for QueryTab {
     }
 }
 
+/// A file's name, as its tab shows it.
+fn file_title(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
+}
+
 impl Render for QueryTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -882,6 +945,8 @@ impl Render for QueryTab {
             .on_action(cx.listener(|this, _: &SaveFavorite, window, cx| {
                 this.save_favorite(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save(window, cx)))
+            .on_action(cx.listener(|this, _: &SaveQueryAs, window, cx| this.save_as(window, cx)))
             .on_action(cx.listener(|this, _: &CancelQuery, _, cx| this.cancel(cx)))
             .on_action(cx.listener(|this, _: &Explain, window, cx| this.explain(window, cx)))
             .on_action(cx.listener(|this, _: &ExplainWithAi, _, cx| this.ask_explain(cx)))

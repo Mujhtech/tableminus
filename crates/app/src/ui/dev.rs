@@ -29,7 +29,8 @@
 //!   connection in the window, `session:N` switches to the Nth (from 0).
 //! - an open connection: `open:NAME` (a table or a routine),
 //!   `structure[:SECTION]`, `query:SQL`, `sql:TEXT` (a query tab holding
-//!   TEXT, `\n` for newlines, not run), `sort:COLUMN_INDEX`, `select:ROW`,
+//!   TEXT, `\n` for newlines, not run), `open-sql:PATH` (a `.sql` file in a
+//!   query tab), `sort:COLUMN_INDEX`, `select:ROW`,
 //!   `edit:ROW,COLUMN,TEXT`, `paste:TEXT` (⌘V of TEXT, `\t` and `\n` for
 //!   tabs and newlines, without the clipboard), `panel`, `console`, `find` (⌘P),
 //!   `fold:schema:NAME`, `follow:ROW,COLUMN` (a foreign key's arrow),

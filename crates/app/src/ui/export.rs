@@ -199,7 +199,13 @@ pub fn dirs_downloads() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// A dialog listing every format, each with Copy and Save buttons.
+/// Where `.sql` files are suggested to go.
+pub fn dirs_documents() -> PathBuf {
+    std::env::var("HOME")
+        .map(|home| PathBuf::from(home).join("Documents"))
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
 /// What each format is for, under its name.
 fn format_about(format: Format) -> (IconName, &'static str) {
     match format {
@@ -211,6 +217,7 @@ fn format_about(format: Format) -> (IconName, &'static str) {
     }
 }
 
+/// A dialog listing every format, each with Copy and Save buttons.
 pub fn open_dialog(source: ExportSource, window: &mut Window, cx: &mut App) {
     let source = Rc::new(source);
     let all = Rc::new(Cell::new(false));

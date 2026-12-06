@@ -32,6 +32,8 @@ actions!(
         RestoreDatabase,
         /// Copy a MySQL database into a PostgreSQL schema.
         MigrateToPostgres,
+        /// Open `.sql` files in query tabs.
+        OpenSqlFile,
     ]
 );
 
@@ -113,6 +115,10 @@ actions!(
         RunAll,
         FormatSql,
         SaveFavorite,
+        /// Write the query to its `.sql` file (asking where the first time).
+        SaveQuery,
+        /// Write the query to another `.sql` file.
+        SaveQueryAs,
         CancelQuery,
         /// Show how the server would run the statement under the cursor.
         Explain,
@@ -136,6 +142,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-k", SwitchDatabase, Some("Workspace")),
         KeyBinding::new("cmd-shift-l", ToggleConsole, Some("Workspace")),
         KeyBinding::new("cmd-shift-n", NewTable, Some("Workspace")),
+        KeyBinding::new("cmd-o", OpenSqlFile, Some("Workspace")),
         KeyBinding::new("cmd-n", NewWindow, None),
         KeyBinding::new("cmd-shift-o", OpenConnection, None),
         KeyBinding::new("cmd-shift-m", ShowAgents, None),
@@ -182,6 +189,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-enter", RunAll, Some("QueryTab")),
         KeyBinding::new("cmd-i", FormatSql, Some("QueryTab")),
         KeyBinding::new("cmd-shift-s", SaveFavorite, Some("QueryTab")),
+        // Deeper than the Workspace's ⌘S (commit every table's changes): a
+        // query tab saves its file, as an editor does.
+        KeyBinding::new("cmd-s", SaveQuery, Some("QueryTab")),
+        KeyBinding::new("cmd-alt-shift-s", SaveQueryAs, Some("QueryTab")),
         KeyBinding::new("cmd-.", CancelQuery, Some("QueryTab")),
         KeyBinding::new("cmd-shift-e", Explain, Some("QueryTab")),
         KeyBinding::new("cmd-alt-e", ExplainWithAi, Some("QueryTab")),
