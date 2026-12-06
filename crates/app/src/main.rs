@@ -134,6 +134,7 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Users and Privileges", ShowUsers),
                 MenuItem::separator(),
                 MenuItem::action("Export…", ExportData),
+                MenuItem::action("Export Tables…", ExportTables),
                 MenuItem::action("Back Up Database…", BackupDatabase),
                 MenuItem::action("Restore from SQL File…", RestoreDatabase),
                 MenuItem::action("Migrate to PostgreSQL…", MigrateToPostgres),

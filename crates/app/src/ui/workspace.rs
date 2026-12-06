@@ -32,6 +32,7 @@ use super::{
     completion::SharedSchema,
     console::ConsolePanel,
     diagram::{DiagramEvent, DiagramTab},
+    export,
     migrate::MigrateTab,
     processes::ProcessesTab,
     users::UsersTab,
@@ -839,6 +840,24 @@ impl Workspace {
         });
     }
 
+    /// Several tables to files: `table` checked at first, else the active
+    /// tab's, else every table.
+    fn export_tables(&mut self, table: Option<TableInfo>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tables.is_empty() {
+            window.push_toast(Toast::info("There are no tables to export"), cx);
+            return;
+        }
+        let table = table.or_else(|| match self.tabs.get(self.active) {
+            Some(TabItem::Table(tab)) => Some(tab.read(cx).table.clone()),
+            _ => None,
+        });
+        let checked = match table.and_then(|table| self.tables.iter().position(|t| *t == table)) {
+            Some(ix) => [ix].into(),
+            None => (0..self.tables.len()).collect(),
+        };
+        export::open_tables_dialog(self.db.clone(), self.tables.clone(), checked, window, cx);
+    }
+
     fn backup(&mut self, tables: Option<Vec<TableInfo>>, window: &mut Window, cx: &mut Context<Self>) {
         let tables = tables.unwrap_or_else(|| self.tables.clone());
         backup::open_backup(self.config.clone(), self.db.clone(), tables, window, cx);
@@ -899,6 +918,7 @@ impl Workspace {
                     tab.update(cx, |tab, cx| tab.export(window, cx));
                 }
             }))
+            .item(item("Export Tables…", |this, table, window, cx| this.export_tables(Some(table), window, cx)))
             .item(item("Back Up…", |this, table, window, cx| this.backup(Some(vec![table]), window, cx)));
         if editable {
             menu = menu
@@ -2714,6 +2734,13 @@ impl Workspace {
             // `migrate-expand:TABLE`.
             "processes" => self.open_processes(window, cx),
             "users" => self.open_users(window, cx),
+            "export-tables" => self.export_tables(None, window, cx),
+            // `export-tables-to:FOLDER`: every table, as CSV, without the
+            // dialog or the folder prompt.
+            "export-tables-to" => {
+                let tables = self.tables.clone();
+                export::export_tables_to(self.db.clone(), tables, tm_export::Format::Csv, arg.into(), window, cx);
+            }
             "migrate" => {
                 self.open_migrate(window, cx);
                 if let Some(TabItem::Migrate(tab)) = self.tabs.get(self.active).filter(|_| !arg.is_empty()) {
@@ -2861,6 +2888,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &MigrateToPostgres, window, cx| this.open_migrate(window, cx)))
             .on_action(cx.listener(|this, _: &ShowProcesses, window, cx| this.open_processes(window, cx)))
             .on_action(cx.listener(|this, _: &ShowUsers, window, cx| this.open_users(window, cx)))
+            .on_action(cx.listener(|this, _: &ExportTables, window, cx| this.export_tables(None, window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.sidebar_visible = !this.sidebar_visible;
                 cx.notify();

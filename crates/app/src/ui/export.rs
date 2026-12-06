@@ -1,14 +1,22 @@
 //! Copy rows to the clipboard or save them to a file, in any export format:
-//! the rows on screen, or every row of the table, read page by page.
+//! the rows on screen, or every row of the table, read page by page; or
+//! several tables at once, a file each, into a folder.
 
-use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 
 use anyhow::Result;
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
+        ActiveTheme as _, Disableable as _, FocusableExt as _, Icon, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
         h_flex,
         tab::{Tab, TabBar},
         v_flex,
@@ -320,4 +328,182 @@ pub fn open_dialog(source: ExportSource, window: &mut Window, cx: &mut App) {
         )
     });
     focus.focus(window, cx);
+}
+
+/// A dialog to export several tables, each to its own file in a folder:
+/// the tables checked (`checked` at first), in one format.
+pub fn open_tables_dialog(
+    db: Arc<dyn Database>,
+    tables: Vec<TableInfo>,
+    checked: BTreeSet<usize>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let checked = Rc::new(RefCell::new(checked));
+    let format = Rc::new(Cell::new(0usize));
+    let tables = Rc::new(tables);
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let theme = cx.theme();
+        let (muted, border) = (theme.muted_foreground, theme.border);
+        let count = checked.borrow().len();
+        let all = count == tables.len();
+        let list = tables.iter().enumerate().map(|(ix, table)| {
+            let checked = checked.clone();
+            let on = checked.borrow().contains(&ix);
+            div().px_3().py_1().child(
+                Checkbox::new(("export-table", ix))
+                    .focus_ring(false)
+                    .label(table.display_name())
+                    .checked(on)
+                    .on_click(move |value: &bool, window, _| {
+                        if *value {
+                            checked.borrow_mut().insert(ix);
+                        } else {
+                            checked.borrow_mut().remove(&ix);
+                        }
+                        window.refresh();
+                    }),
+            )
+        });
+        let toggle_all = {
+            let (checked, count) = (checked.clone(), tables.len());
+            Checkbox::new("export-all").focus_ring(false).label("All tables").checked(all).on_click(
+                move |value: &bool, window, _| {
+                    *checked.borrow_mut() = if *value { (0..count).collect() } else { BTreeSet::new() };
+                    window.refresh();
+                },
+            )
+        };
+        let formats = {
+            let format = format.clone();
+            TabBar::new("export-format")
+                .segmented()
+                .small()
+                .children(Format::ALL.into_iter().map(|f| Tab::new().label(f.label())))
+                .selected_index(format.get())
+                .on_click(move |ix: &usize, window, _| {
+                    format.set(*ix);
+                    window.refresh();
+                })
+        };
+        let start = {
+            let (db, tables, checked, format) = (db.clone(), tables.clone(), checked.clone(), format.clone());
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let chosen: Vec<TableInfo> = checked.borrow().iter().map(|&ix| tables[ix].clone()).collect();
+                window.close_dialog(cx);
+                save_tables(db.clone(), chosen, Format::ALL[format.get()], window, cx);
+            }
+        };
+        let label = match count {
+            1 => "Export 1 Table…".to_string(),
+            n => format!("Export {n} Tables…"),
+        };
+        dialog
+            .title("Export Tables")
+            .w(px(460.))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(formats)
+                    .child(div().text_xs().text_color(muted).child("Every row of each table, a file each, into a folder."))
+                    .child(toggle_all)
+                    .child(
+                        v_flex()
+                            .id("export-tables")
+                            .max_h(px(260.))
+                            .overflow_y_scroll()
+                            .py_1()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(border)
+                            .bg(theme.foreground.opacity(0.025))
+                            .children(list),
+                    ),
+            )
+            .footer(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(Button::new("export-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                    .child(Button::new("export-start").primary().label(label).disabled(count == 0).on_click(start)),
+            )
+    });
+}
+
+/// A file name for `table`: its name, with any schema, and nothing a path
+/// would read as a folder.
+fn file_name(table: &TableInfo, format: Format) -> String {
+    let name: String = table.display_name().chars().map(|c| if matches!(c, '/' | '\\' | ':') { '_' } else { c }).collect();
+    format!("{name}.{}", format.extension())
+}
+
+/// Ask for a folder, then write each table's rows into it, a file each.
+fn save_tables(db: Arc<dyn Database>, tables: Vec<TableInfo>, format: Format, window: &mut Window, cx: &mut App) {
+    let folder = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("Export Here".into()),
+    });
+    window
+        .spawn(cx, async move |cx| {
+            let Ok(Ok(Some(paths))) = folder.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            cx.update(|window, cx| export_tables_to(db, tables, format, folder, window, cx)).ok();
+        })
+        .detach();
+}
+
+/// Write each table's rows to `folder`, then say how it went.
+pub fn export_tables_to(
+    db: Arc<dyn Database>,
+    tables: Vec<TableInfo>,
+    format: Format,
+    folder: PathBuf,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let n = tables.len();
+    window.push_toast(Toast::info(format!("Exporting {n} table{}…", plural(n))), cx);
+    let task = cx.background_spawn(async move { write_tables(db, &tables, format, &folder).map(|rows| (rows, folder)) });
+    window
+        .spawn(cx, async move |cx| {
+            let result = task.await;
+            cx.update(|window, cx| {
+                let note = match result {
+                    Ok((rows, folder)) => Toast::success(format!(
+                        "Exported {n} table{} ({rows} row{}) to {}",
+                        plural(n),
+                        plural(rows),
+                        folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                    )),
+                    Err(err) => Toast::error(format!("Export failed: {}", super::error_text(&err))),
+                };
+                window.push_toast(note, cx);
+            })
+            .ok();
+        })
+        .detach();
+}
+
+/// Every row of each table, rendered and written. Blocking. The rows
+/// written, or the first table that failed.
+fn write_tables(db: Arc<dyn Database>, tables: &[TableInfo], format: Format, folder: &Path) -> Result<usize> {
+    use anyhow::Context as _;
+    let dialect = db.dialect();
+    let mut written = 0;
+    for table in tables {
+        let whole = WholeTable { db: db.clone(), table: table.clone(), filter: None, order: None, total: None };
+        let (columns, rows) = whole.fetch().with_context(|| format!("reading {}", table.display_name()))?;
+        let options = Options { include_header: true, sql: Some(SqlTarget { dialect, table }) };
+        let text = tm_export::export(format, &columns, &rows, &options);
+        let path = folder.join(file_name(table, format));
+        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+        written += rows.len();
+    }
+    Ok(written)
 }

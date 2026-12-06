@@ -36,6 +36,8 @@ actions!(
         ShowProcesses,
         /// The server's users and their privileges.
         ShowUsers,
+        /// Several tables to files, a file each.
+        ExportTables,
         /// Open `.sql` files in query tabs.
         OpenSqlFile,
     ]
