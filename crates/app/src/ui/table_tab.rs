@@ -10,6 +10,7 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         WindowExt as _,
         button::{Button, ButtonVariants as _},
+        menu::{DropdownMenu as _, PopupMenuItem},
         tab::{Tab, TabBar},
         h_flex,
         table::{TableEvent, TableState},
@@ -32,7 +33,7 @@ use super::{
     actions::*,
     export::{self, ExportSource, WholeTable},
     filter_bar::{FilterBar, FilterBarEvent},
-    grid::{Choice, ChoicesFn, FollowHandler, MenuIn, NewRowHandler, ResultGrid, SortHandler},
+    grid::{Choice, ChoicesFn, DataCells as _, FollowHandler, MenuIn, NewRowHandler, ResultGrid, SortHandler},
     lookup::Lookup,
     inspector::{Inspector, Subject},
     import,
@@ -157,6 +158,7 @@ impl TableTab {
                     TableEvent::DoubleClickedCell(row, col) => {
                         let (row, col) = (*row, *col);
                         data.update(cx, |state, cx| {
+                            let col = state.delegate().data_col(col);
                             state.delegate_mut().begin_edit(row, col, window, cx)
                         });
                     }
@@ -406,7 +408,7 @@ impl TableTab {
     /// with its value (`IS NULL` for NULL), without it, or containing it.
     fn quick_filter(&mut self, op: Operator, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.data.read(cx);
-        let Some((row, col)) = state.selected_cell() else {
+        let Some((row, col)) = state.data_cell() else {
             return;
         };
         let grid = state.delegate();
@@ -613,8 +615,7 @@ impl TableTab {
 
     /// The cell an action applies to: the right-clicked one, else the selected one.
     fn target_cell(&self, cx: &App) -> Option<(usize, usize)> {
-        let state = self.data.read(cx);
-        state.right_clicked_cell().or_else(|| state.selected_cell())
+        self.data.read(cx).target_data_cell()
     }
 
     fn target_row(&self, cx: &App) -> Option<usize> {
@@ -657,7 +658,7 @@ impl TableTab {
             let row = state.delegate_mut().changes.as_mut()?.insert_row();
             state.refresh(cx);
             state.scroll_to_row(row, cx);
-            state.set_selected_cell(row, col, cx);
+            state.select_data_cell(row, col, cx);
             Some(row)
         });
         let Some(row) = row else {
@@ -751,9 +752,8 @@ impl TableTab {
         }
         let state = self.data.read(cx);
         let target = state
-            .right_clicked_cell()
-            .or_else(|| state.selected_cell())
-            .or_else(|| state.selected_row().map(|row| (row, 0)));
+            .target_data_cell()
+            .or_else(|| state.selected_row().map(|row| (row, state.delegate().data_col(0))));
         let Some((row, col)) = target else {
             return;
         };
@@ -777,6 +777,53 @@ impl TableTab {
         };
         let source = self.export_source(Some(vec![row]), cx);
         export::copy(&source, format, window, cx);
+    }
+
+    /// Which columns the grid shows: a menu of them, checked when shown.
+    fn columns_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let hidden = self.data.read(cx).delegate().hidden_count();
+        let data = self.data.downgrade();
+        Button::new("columns")
+            .ghost()
+            .small()
+            .icon(IconName::EyeOff)
+            .when(hidden > 0, |button| button.label(format!("{hidden} hidden")))
+            .tooltip("Show or hide columns")
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
+                let Some(state) = data.upgrade() else {
+                    return menu;
+                };
+                let grid = state.read(cx).delegate();
+                let columns: Vec<(String, bool)> =
+                    grid.columns.iter().map(|name| (name.clone(), grid.is_hidden(name))).collect();
+                let any_hidden = grid.hidden_count() > 0;
+                let change = |change: Box<dyn Fn(&mut ResultGrid)>| {
+                    let state = state.downgrade();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        state
+                            .update(cx, |state, cx| {
+                                change(state.delegate_mut());
+                                state.clear_selection(cx);
+                                state.refresh(cx);
+                            })
+                            .ok();
+                    }
+                };
+                let mut menu = menu.scrollable(true).max_h(px(420.)).min_w(px(200.));
+                if any_hidden {
+                    menu = menu
+                        .item(PopupMenuItem::new("Show All Columns").on_click(change(Box::new(|grid| grid.show_all()))))
+                        .separator();
+                }
+                for (name, hidden) in columns {
+                    let toggle = {
+                        let name = name.clone();
+                        change(Box::new(move |grid| grid.set_hidden(&name, !hidden)))
+                    };
+                    menu = menu.item(PopupMenuItem::new(name).checked(!hidden).on_click(toggle));
+                }
+                menu
+            })
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -871,6 +918,7 @@ impl TableTab {
                         .on_click(cx.listener(|this, _, window, cx| this.import_csv(window, cx))),
                 )
             })
+            .when(self.mode == Mode::Data, |d| d.child(self.columns_button(cx)))
             .child(div().flex_1())
             .map(|d| match self.error.clone() {
                 Some(error) => d.child(

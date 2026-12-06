@@ -182,6 +182,11 @@ pub struct ResultGrid {
     /// so the sort can be undone without keeping a second copy of the rows.
     load_order: Vec<usize>,
     widths: Vec<Pixels>,
+    /// Columns the user hid, by name, so they stay hidden as the rows
+    /// reload; the table counts only `shown` columns.
+    hidden: std::collections::HashSet<String>,
+    /// The columns drawn, as indexes into `columns`, in order.
+    shown: Vec<usize>,
     pub loading: bool,
     /// `Some` when the grid is editable.
     pub changes: Option<ChangeSet>,
@@ -238,6 +243,8 @@ impl ResultGrid {
             rows: vec![],
             load_order: vec![],
             widths: vec![],
+            hidden: Default::default(),
+            shown: vec![],
             loading: false,
             changes: None,
             editing: None,
@@ -263,6 +270,57 @@ impl ResultGrid {
     /// be edited.
     fn adds_rows(&self) -> Option<NewRowHandler> {
         self.new_row.clone().filter(|_| self.is_editable())
+    }
+
+    /// The column of the data the table's `col` shows (the table counts
+    /// only shown columns).
+    pub fn data_col(&self, col: usize) -> usize {
+        self.shown.get(col).copied().unwrap_or(col)
+    }
+
+    /// Where the data's column `col` is in the table, unless hidden.
+    pub fn table_col(&self, col: usize) -> Option<usize> {
+        self.shown.iter().position(|&c| c == col)
+    }
+
+    pub fn hidden_count(&self) -> usize {
+        self.columns.len() - self.shown.len()
+    }
+
+    pub fn is_hidden(&self, name: &str) -> bool {
+        self.hidden.contains(name)
+    }
+
+    /// Hide the column `name`, or show it again. One column always shows.
+    pub fn set_hidden(&mut self, name: &str, hide: bool) {
+        if hide && self.shown.len() <= 1 {
+            return;
+        }
+        if hide {
+            self.hidden.insert(name.to_string());
+        } else {
+            self.hidden.remove(name);
+        }
+        self.update_shown();
+    }
+
+    pub fn show_all(&mut self) {
+        self.hidden.clear();
+        self.update_shown();
+    }
+
+    fn update_shown(&mut self) {
+        self.shown = (0..self.columns.len()).filter(|&c| !self.hidden.contains(&self.columns[c])).collect();
+        // Hiding every column a table has leaves none to click: show them.
+        if self.shown.is_empty() {
+            self.hidden.clear();
+            self.shown = (0..self.columns.len()).collect();
+        }
+        if let Some(editing) = &self.editing
+            && self.hidden.contains(&self.columns[editing.col])
+        {
+            self.editing = None;
+        }
     }
 
     /// Set the width of the column at `col`.
@@ -338,7 +396,7 @@ impl ResultGrid {
                     current.map(|v| v.to_string()),
                     move |value, _, cx| {
                         grid.update(cx, |state, cx| {
-                            state.set_selected_cell(row, col, cx);
+                            state.select_data_cell(row, col, cx);
                             state.delegate_mut().set_cell(row, col, Cell::Value(Value::Text(value)));
                             cx.notify();
                         })
@@ -353,7 +411,7 @@ impl ResultGrid {
                 let grid = grid.downgrade();
                 let pick = move |value: Value, _: &mut Window, cx: &mut App| {
                     grid.update(cx, |state, cx| {
-                        state.set_selected_cell(row, col, cx);
+                        state.select_data_cell(row, col, cx);
                         state.delegate_mut().set_cell(row, col, Cell::Value(value));
                         cx.notify();
                     })
@@ -366,14 +424,14 @@ impl ResultGrid {
                 // Once the menu has handed focus back.
                 window.defer(cx, move |window, cx| {
                     grid.update(cx, |state, cx| {
-                        state.set_selected_cell(row, col, cx);
+                        state.select_data_cell(row, col, cx);
                         state.delegate_mut().begin_edit(row, col, window, cx);
                     })
                 });
                 return;
             }
             grid.update(cx, |state, cx| {
-                state.set_selected_cell(row, col, cx);
+                state.select_data_cell(row, col, cx);
                 state.delegate_mut().choose(row, col, choice);
                 cx.notify();
             });
@@ -410,6 +468,7 @@ impl ResultGrid {
         }
         self.generation += 1;
         self.columns = result.columns;
+        self.update_shown();
         self.rows = result.rows;
         self.load_order.clear();
         self.widths = self
@@ -551,15 +610,13 @@ impl ResultGrid {
         };
         let (row, col) = (editing.row, editing.col);
         grid.commit_edit(cx);
-        let next = if forward {
-            Some(col + 1).filter(|c| *c < grid.columns.len())
-        } else {
-            col.checked_sub(1)
-        };
-        match next {
+        // The next shown column, in the table's order.
+        let at = grid.table_col(col).unwrap_or(0);
+        let next = if forward { Some(at + 1) } else { at.checked_sub(1) };
+        match next.and_then(|next| grid.shown.get(next).copied()) {
             Some(next) => {
                 grid.begin_edit(row, next, window, cx);
-                state.set_selected_cell(row, next, cx);
+                state.select_data_cell(row, next, cx);
             }
             None => state.focus_handle(cx).focus(window, cx),
         }
@@ -696,7 +753,7 @@ impl ResultGrid {
 
 impl TableDelegate for ResultGrid {
     fn columns_count(&self, _: &App) -> usize {
-        self.columns.len()
+        self.shown.len()
     }
 
     /// A quiet line of text, as Zed's empty lists have.
@@ -731,6 +788,7 @@ impl TableDelegate for ResultGrid {
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
+        let col_ix = self.data_col(col_ix);
         Column::new(SharedString::from(col_ix.to_string()), self.columns[col_ix].clone())
             .width(self.widths.get(col_ix).copied().unwrap_or(px(120.)))
             .p_0()
@@ -744,6 +802,7 @@ impl TableDelegate for ResultGrid {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let col_ix = self.data_col(col_ix);
         let arrow = match self.sort {
             Some((col, true)) if col == col_ix => Some(IconName::ChevronUp),
             Some((col, false)) if col == col_ix => Some(IconName::ChevronDown),
@@ -763,6 +822,42 @@ impl TableDelegate for ResultGrid {
                     cx.stop_propagation();
                     Self::toggle_sort(state, col_ix, window, cx);
                 }))
+            })
+            .context_menu({
+                let state = cx.entity().downgrade();
+                let name = self.columns[col_ix].clone();
+                let (any_hidden, last) = (self.hidden_count() > 0, self.shown.len() <= 1);
+                move |menu, _, _| {
+                    let change = |change: fn(&mut ResultGrid, &str)| {
+                        let (state, name) = (state.clone(), name.clone());
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            state
+                                .update(cx, |state, cx| {
+                                    change(state.delegate_mut(), &name);
+                                    // Table columns count from the first shown.
+                                    state.clear_selection(cx);
+                                    state.refresh(cx);
+                                })
+                                .ok();
+                        }
+                    };
+                    let copy = {
+                        let name = name.clone();
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(name.clone()))
+                        }
+                    };
+                    menu.item(
+                        PopupMenuItem::new("Hide Column")
+                            .disabled(last)
+                            .on_click(change(|grid, name| grid.set_hidden(name, true))),
+                    )
+                    .when(any_hidden, |menu| {
+                        menu.item(PopupMenuItem::new("Show All Columns").on_click(change(|grid, _| grid.show_all())))
+                    })
+                    .separator()
+                    .item(PopupMenuItem::new("Copy Column Name").on_click(copy))
+                }
             })
     }
 
@@ -807,6 +902,7 @@ impl TableDelegate for ResultGrid {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let col_ix = self.data_col(col_ix);
         if let Some(editing) = &self.editing
             && editing.row == row_ix
             && editing.col == col_ix
@@ -897,7 +993,7 @@ impl TableDelegate for ResultGrid {
                         return menu;
                     };
                     state.update(cx, |state, cx| {
-                        state.set_selected_cell(row_ix, col_ix, cx);
+                        state.select_data_cell(row_ix, col_ix, cx);
                         // Its actions go to the grid, wherever focus was.
                         let menu = menu.action_context(state.focus_handle(cx));
                         state.delegate_mut().context_menu(row_ix, menu, window, cx)
@@ -943,7 +1039,7 @@ impl TableDelegate for ResultGrid {
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
-        Some(self.cell_text(row_ix, col_ix).0.into())
+        Some(self.cell_text(row_ix, self.data_col(col_ix)).0.into())
     }
 
     fn loading(&self, _: &App) -> bool {
@@ -990,11 +1086,39 @@ fn paste_block(text: &str) -> Vec<Vec<String>> {
     }
 }
 
+/// A grid's table counts only the columns shown; these read and set its
+/// cells by the columns of the data, hidden ones included.
+pub trait DataCells {
+    /// The selected cell.
+    fn data_cell(&self) -> Option<(usize, usize)>;
+    /// The cell right-clicked, else the one selected.
+    fn target_data_cell(&self) -> Option<(usize, usize)>;
+    /// Select the data's cell, when its column shows.
+    fn select_data_cell(&mut self, row: usize, col: usize, cx: &mut Context<TableState<ResultGrid>>);
+}
+
+impl DataCells for TableState<ResultGrid> {
+    fn data_cell(&self) -> Option<(usize, usize)> {
+        self.selected_cell().map(|(row, col)| (row, self.delegate().data_col(col)))
+    }
+
+    fn target_data_cell(&self) -> Option<(usize, usize)> {
+        let cell = self.right_clicked_cell().or_else(|| self.selected_cell());
+        cell.map(|(row, col)| (row, self.delegate().data_col(col)))
+    }
+
+    fn select_data_cell(&mut self, row: usize, col: usize, cx: &mut Context<TableState<ResultGrid>>) {
+        if let Some(col) = self.delegate().table_col(col) {
+            self.set_selected_cell(row, col, cx);
+        }
+    }
+}
+
 /// ⌘C in `grid`: the cell right-clicked or selected, as its whole value.
 /// Returns false when no cell is, so the caller can copy a selected row.
 pub fn copy_cell(grid: &Entity<TableState<ResultGrid>>, cx: &mut App) -> bool {
     let state = grid.read(cx);
-    let Some((row, col)) = state.right_clicked_cell().or_else(|| state.selected_cell()) else {
+    let Some((row, col)) = state.target_data_cell() else {
         return false;
     };
     let text = state.delegate().copy_text(row, col);
