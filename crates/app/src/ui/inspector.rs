@@ -2,7 +2,8 @@
 //! the active tab. A row of table data or of query results, or a column,
 //! index or foreign key of a table's structure, shows as one field per
 //! column. Fields can be edited where the grid they come from can, by
-//! typing or from their menu of values (NULL, DEFAULT, NOW()…).
+//! typing or from their menu of values (NULL, DEFAULT, NOW()…). JSON shows
+//! indented, in the monospaced font.
 
 use gpui_kit::{
     assets::IconName,
@@ -29,6 +30,25 @@ fn field_text(value: &Option<Value>) -> (String, &'static str) {
         Some(Value::Null) => (String::new(), "NULL"),
         Some(value) => (value.to_string(), ""),
     }
+}
+
+/// A value's JSON, indented, when it holds an object or array.
+fn json_of(value: &Option<Value>) -> Option<String> {
+    match value {
+        Some(Value::Text(text)) => super::json_text::pretty(text),
+        _ => None,
+    }
+}
+
+/// What a JSON field writes back: nothing when only its spacing changed,
+/// and JSON kept on one line when it was stored on one.
+fn json_edit(original: &str, text: String) -> Option<String> {
+    use super::json_text::compact;
+    if compact(&text) == compact(original) {
+        return None;
+    }
+    let valid = serde_json::from_str::<serde_json::Value>(&text).is_ok();
+    Some(if valid && !original.contains('\n') { compact(&text) } else { text })
 }
 
 /// The chevron at a field's right edge that opens its menu of values.
@@ -128,6 +148,8 @@ struct Fields {
     /// Pending changes when the inputs were filled; refill when they move.
     version: usize,
     inputs: Vec<Entity<TextareaState>>,
+    /// Which inputs show JSON, indented.
+    json: Vec<bool>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -155,12 +177,17 @@ impl Inspector {
         self.sync(subject.grid, row, window, cx);
         let grid = subject.grid.read(cx).delegate();
         let inputs = self.fields.as_ref().map(|f| f.inputs.clone()).unwrap_or_default();
+        let json = self.fields.as_ref().map(|f| f.json.clone()).unwrap_or_default();
+        let mono = cx.theme().mono_font_family.clone();
         let fields = grid.columns.iter().enumerate().map(|(col, name)| {
             let data_type = subject.types.get(col).cloned().unwrap_or_default();
-            let (text, muted) = match grid.current(row, col) {
+            let current = grid.current(row, col);
+            let pretty = if inputs.is_empty() { json_of(&current) } else { None };
+            let is_json = pretty.is_some() || json.get(col).copied().unwrap_or(false);
+            let (text, muted) = match current {
                 None => ("DEFAULT".to_string(), true),
                 Some(Value::Null) => ("NULL".to_string(), true),
-                Some(value) => (value.to_string(), false),
+                Some(value) => (pretty.unwrap_or_else(|| value.to_string()), false),
             };
             v_flex()
                 .gap_1()
@@ -188,7 +215,12 @@ impl Inspector {
                             div()
                                 .relative()
                                 .group(group.clone())
-                                .child(Textarea::new(input).small().when(menu.is_some(), |t| t.pr(px(26.))))
+                                .child(
+                                    Textarea::new(input)
+                                        .small()
+                                        .when(is_json, |t| t.font_family(mono.clone()))
+                                        .when(menu.is_some(), |t| t.pr(px(26.))),
+                                )
                                 .children(menu.map(|menu| {
                                     div()
                                         .absolute()
@@ -206,6 +238,7 @@ impl Inspector {
                             .rounded(px(5.))
                             .bg(cx.theme().secondary)
                             .text_sm()
+                            .when(is_json, |d| d.font_family(mono.clone()).text_xs())
                             .when(muted, |d| d.italic().text_color(cx.theme().muted_foreground))
                             .child(text),
                     ),
@@ -242,17 +275,21 @@ impl Inspector {
             return;
         }
         let mut inputs = Vec::new();
+        let mut json = Vec::new();
         let mut subscriptions = Vec::new();
         if delegate.is_editable() {
             let values: Vec<Option<Value>> = (0..delegate.columns.len()).map(|col| delegate.current(row, col)).collect();
             for (col, value) in values.into_iter().enumerate() {
-                let (text, placeholder) = field_text(&value);
+                let (original, placeholder) = field_text(&value);
+                let pretty = json_of(&value);
+                json.push(pretty.is_some());
                 let blob = matches!(value, Some(Value::Blob(_)));
                 let input = cx.new(|cx| {
+                    let rows = if pretty.is_some() { 16 } else { 10 };
                     let mut input = TextareaState::new(window, cx)
-                        .auto_grow(1, 10)
+                        .auto_grow(1, rows)
                         .placeholder(placeholder)
-                        .default_value(text);
+                        .default_value(pretty.clone().unwrap_or_else(|| original.clone()));
                     input.set_disabled(blob, cx);
                     input
                 });
@@ -260,6 +297,13 @@ impl Inspector {
                 subscriptions.push(cx.subscribe(&input, move |_, input, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Blur | InputEvent::PressEnter { secondary: true, .. }) {
                         let text = input.read(cx).value().to_string();
+                        let text = match pretty {
+                            Some(_) => match json_edit(&original, text) {
+                                Some(text) => text,
+                                None => return,
+                            },
+                            None => text,
+                        };
                         grid.update(cx, |state, cx| {
                             if state.delegate_mut().set_text(row, col, text) {
                                 state.refresh(cx);
@@ -277,6 +321,7 @@ impl Inspector {
             row,
             version,
             inputs,
+            json,
             _subscriptions: subscriptions,
         });
     }

@@ -20,6 +20,7 @@ mod import;
 mod migrate;
 mod name_dialog;
 mod inspector;
+mod json_text;
 mod lookup;
 mod new_table;
 pub mod picker;
