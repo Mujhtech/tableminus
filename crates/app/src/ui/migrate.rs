@@ -54,6 +54,7 @@ enum Busy {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Tables,
+    Objects,
     Issues,
     Log,
     Manual,
@@ -467,6 +468,7 @@ impl MigrateTab {
     pub fn show_view(&mut self, name: &str, cx: &mut Context<Self>) {
         self.view = match name {
             "issues" => View::Issues,
+            "objects" => View::Objects,
             "log" => View::Log,
             "sql" | "manual" => View::Manual,
             _ => View::Tables,
@@ -1074,6 +1076,59 @@ impl MigrateTab {
             )
             .into_any_element()
     }
+
+    /// The views, routines and triggers as translated, made after the
+    /// tables: each with its SQL.
+    fn render_objects(&self, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let Some(plan) = &self.plan else {
+            return div().p_4().text_sm().text_color(muted).child("Check to see the views, routines and triggers translated.").into_any_element();
+        };
+        if plan.objects.is_empty() {
+            return div()
+                .p_4()
+                .text_sm()
+                .text_color(muted)
+                .child("No views, routines or triggers translate whole; any that don't are in Manual SQL.")
+                .into_any_element();
+        }
+        v_flex()
+            .w_full()
+            .px_4()
+            .py_3()
+            .gap_3()
+            .child(div().text_sm().text_color(muted).child(
+                "Translated from MySQL and made after the rows, indexes and keys. Read them: they run as PostgreSQL does.",
+            ))
+            .children(plan.objects.iter().map(|object| {
+                let kind = match object.kind.as_str() {
+                    "view" => "View",
+                    "function" => "Function",
+                    "procedure" => "Procedure",
+                    _ => "Trigger",
+                };
+                let title = match &object.table {
+                    Some(table) => format!("{kind} {} on {table}", object.name),
+                    None => format!("{kind} {}", object.name),
+                };
+                v_flex()
+                    .gap_1()
+                    .child(div().text_sm().font_medium().child(title))
+                    .child(
+                        v_flex()
+                            .p_3()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.muted.opacity(0.35))
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .children(object.script().lines().map(|line| div().min_h(px(16.)).child(line.to_string()))),
+                    )
+            }))
+            .into_any_element()
+    }
 }
 
 /// A type as the column list shows it: an enum type by its own name, not
@@ -1099,16 +1154,19 @@ fn duration(elapsed: Duration) -> String {
 impl Render for MigrateTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let issues = self.plan.as_ref().map_or(0, |p| p.issues.len());
+        let objects = self.plan.as_ref().map_or(0, |p| p.objects.len());
         let manual = self.manual_sql().map_or(0, |(n, _)| n);
         let count = |label: &str, n: usize| if n > 0 { format!("{label} ({n})") } else { label.to_string() };
         let view_ix = match self.view {
             View::Tables => 0,
-            View::Issues => 1,
-            View::Log => 2,
-            View::Manual => 3,
+            View::Objects => 1,
+            View::Issues => 2,
+            View::Log => 3,
+            View::Manual => 4,
         };
         let body = match self.view {
             View::Tables => self.render_tables(cx),
+            View::Objects => self.render_objects(cx),
             View::Issues => self.render_issues(cx),
             View::Log => self.render_log(cx),
             View::Manual => self.render_manual(cx),
@@ -1127,12 +1185,13 @@ impl Render for MigrateTab {
                     .child(
                         TabBar::new("migrate-views")
                             .child(Tab::new().label("Tables"))
+                            .child(Tab::new().label(count("Objects", objects)))
                             .child(Tab::new().label(count("Issues", issues)))
                             .child(Tab::new().label("Log"))
                             .child(Tab::new().label(count("Manual SQL", manual)))
                             .selected_index(view_ix)
                             .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                this.view = [View::Tables, View::Issues, View::Log, View::Manual][*ix];
+                                this.view = [View::Tables, View::Objects, View::Issues, View::Log, View::Manual][*ix];
                                 cx.notify();
                             })),
                     )

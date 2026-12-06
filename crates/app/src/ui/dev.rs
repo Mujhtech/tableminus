@@ -40,7 +40,7 @@
 //!   `diagram-export:PATH` (it saved as PATH, .png or .svg),
 //!   `migrate[:TARGET]` (Migrate to PostgreSQL, into the saved connection
 //!   TARGET), `migrate-check`, `migrate-run`,
-//!   `migrate-view:tables|issues|log|sql`, `migrate-expand:TABLE`,
+//!   `migrate-view:tables|objects|issues|log|sql`, `migrate-expand:TABLE`,
 //!   `drop:TABLE`, `truncate:TABLE`, `import:CSV_PATH` (the open table's import
 //!   dialog), `export:EXTENSION,all|page,PATH` (its export dialog's Save),
 //!   `backup`, `backup-to:PATH`, `restore:PATH`, `newtable` (see

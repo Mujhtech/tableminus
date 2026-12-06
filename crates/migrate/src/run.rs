@@ -226,6 +226,7 @@ pub fn run(run: &Run, checkpoint: &mut Checkpoint, save: &mut dyn FnMut(&Checkpo
 
     if phase != Phase::DataOnly {
         finish_structure(run)?;
+        make_objects(run);
     }
     if phase != Phase::SchemaOnly {
         run.step("Setting identities");
@@ -532,6 +533,44 @@ fn finish_structure(run: &Run) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The views, routines and triggers, each in a transaction of its own. A
+/// view on a view made later fails at first: they go round again while
+/// any more succeed. What still fails goes to Manual SQL.
+fn make_objects(run: &Run) {
+    let plan = run.plan;
+    if plan.objects.is_empty() {
+        return;
+    }
+    run.step("Making views, routines and triggers");
+    let mut waiting: Vec<&crate::ObjectPlan> = plan.objects.iter().collect();
+    let mut made = 0;
+    loop {
+        let before = waiting.len();
+        let mut failed = Vec::new();
+        for object in waiting {
+            match run.target.execute_in_transaction(&object.statements) {
+                Ok(_) => made += 1,
+                Err(err) => failed.push((object, err)),
+            }
+        }
+        if failed.is_empty() || failed.len() == before || run.stopped() {
+            for (object, err) in failed {
+                run.fail(format!("The {} {} failed: {err:#}", object.kind, object.name));
+                run.status.lock().unwrap().manual.push(Manual {
+                    table: object.table.clone(),
+                    reason: format!("The {} {} was translated, but PostgreSQL refused it: {err:#}", object.kind, object.name),
+                    sql: object.script().trim_end().to_string(),
+                });
+            }
+            break;
+        }
+        waiting = failed.into_iter().map(|(object, _)| object).collect();
+    }
+    if made > 0 {
+        run.say(format!("Made {made} view{}, routine{0} and trigger{0} in all.", if made == 1 { "" } else { "s" }));
+    }
 }
 
 /// `1234567` as `1,234,567`.

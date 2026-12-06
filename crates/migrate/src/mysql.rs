@@ -15,11 +15,48 @@ pub struct Catalog {
     pub version: String,
     pub mariadb: bool,
     pub tables: Vec<Table>,
-    pub views: Vec<String>,
-    /// Functions and procedures: `(FUNCTION|PROCEDURE, name)`.
-    pub routines: Vec<(String, String)>,
-    /// `(table, trigger)`.
-    pub triggers: Vec<(String, String)>,
+    pub views: Vec<View>,
+    /// Functions and procedures.
+    pub routines: Vec<Routine>,
+    pub triggers: Vec<Trigger>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct View {
+    pub name: String,
+    /// Its query; empty when it couldn't be read.
+    pub definition: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Routine {
+    pub name: String,
+    pub procedure: bool,
+    /// A function's result type.
+    pub returns: String,
+    pub params: Vec<Param>,
+    /// From BEGIN to END, or the one statement; empty when it couldn't be
+    /// read (the routine's definer, or SHOW_ROUTINE, can).
+    pub body: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Param {
+    /// IN, OUT or INOUT.
+    pub mode: String,
+    pub name: String,
+    pub data_type: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Trigger {
+    pub name: String,
+    pub table: String,
+    /// BEFORE or AFTER.
+    pub timing: String,
+    /// INSERT, UPDATE or DELETE.
+    pub event: String,
+    pub body: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -143,7 +180,7 @@ pub fn read(db: &dyn Database) -> Result<Catalog> {
     for row in &tables.rows {
         let name = text(&row[0]);
         if text(&row[1]).contains("VIEW") {
-            catalog.views.push(name);
+            catalog.views.push(View { name, definition: String::new() });
             continue;
         }
         index_of.insert(name.clone(), catalog.tables.len());
@@ -260,17 +297,59 @@ pub fn read(db: &dyn Database) -> Result<Catalog> {
         fk.ref_columns.push(text(&row[5]));
     }
 
-    // Views, routines and triggers are only reported: a failure to list
-    // them (privileges) leaves the lists empty.
+    // Views', routines' and triggers' definitions: one that can't be read
+    // (privileges) is left empty, to be made by hand.
+    if let Ok(views) =
+        db.execute("SELECT TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE()")
+    {
+        for row in &views.rows {
+            let name = text(&row[0]);
+            if let Some(view) = catalog.views.iter_mut().find(|v| v.name == name) {
+                view.definition = text(&row[1]);
+            }
+        }
+    }
     if let Ok(routines) = db.execute(
-        "SELECT ROUTINE_TYPE, ROUTINE_NAME FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE() ORDER BY ROUTINE_NAME",
+        "SELECT ROUTINE_NAME, ROUTINE_TYPE, DTD_IDENTIFIER, ROUTINE_DEFINITION FROM information_schema.ROUTINES \
+         WHERE ROUTINE_SCHEMA = DATABASE() ORDER BY ROUTINE_NAME",
     ) {
-        catalog.routines = routines.rows.iter().map(|r| (text(&r[0]), text(&r[1]))).collect();
+        catalog.routines = routines
+            .rows
+            .iter()
+            .map(|r| Routine {
+                name: text(&r[0]),
+                procedure: text(&r[1]).eq_ignore_ascii_case("PROCEDURE"),
+                returns: text(&r[2]),
+                params: Vec::new(),
+                body: text(&r[3]),
+            })
+            .collect();
+        if let Ok(params) = db.execute(
+            "SELECT SPECIFIC_NAME, ROUTINE_TYPE, PARAMETER_MODE, PARAMETER_NAME, DTD_IDENTIFIER FROM information_schema.PARAMETERS \
+             WHERE SPECIFIC_SCHEMA = DATABASE() AND ORDINAL_POSITION > 0 ORDER BY SPECIFIC_NAME, ORDINAL_POSITION",
+        ) {
+            for row in &params.rows {
+                let (name, procedure) = (text(&row[0]), text(&row[1]).eq_ignore_ascii_case("PROCEDURE"));
+                if let Some(routine) = catalog.routines.iter_mut().find(|r| r.name == name && r.procedure == procedure) {
+                    routine.params.push(Param {
+                        mode: optional(&row[2]).unwrap_or_else(|| "IN".into()),
+                        name: text(&row[3]),
+                        data_type: text(&row[4]),
+                    });
+                }
+            }
+        }
     }
     if let Ok(triggers) = db.execute(
-        "SELECT EVENT_OBJECT_TABLE, TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY TRIGGER_NAME",
+        "SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_STATEMENT \
+         FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() \
+         ORDER BY EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_ORDER",
     ) {
-        catalog.triggers = triggers.rows.iter().map(|r| (text(&r[0]), text(&r[1]))).collect();
+        catalog.triggers = triggers
+            .rows
+            .iter()
+            .map(|r| Trigger { name: text(&r[0]), table: text(&r[1]), timing: text(&r[2]), event: text(&r[3]), body: text(&r[4]) })
+            .collect();
     }
     Ok(catalog)
 }

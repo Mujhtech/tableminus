@@ -96,6 +96,42 @@ WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1234)
 SELECT CONCAT('line ', i), NOW() FROM n;
 "#;
 
+/// Views, routines and triggers, made after the rows: the last can't be
+/// translated (it returns rows to the caller).
+const OBJECTS: &[&str] = &[
+    "CREATE VIEW user_orders AS SELECT u.email, COUNT(o.id) AS n, IFNULL(SUM(o.total), 0) AS spent, \
+     GROUP_CONCAT(DISTINCT o.yr ORDER BY o.yr SEPARATOR '|') AS years, DATE_FORMAT(MAX(o.shipped), '%Y-%m') AS last_month \
+     FROM users u LEFT JOIN orders o ON o.user_id = u.id GROUP BY u.email",
+    "CREATE VIEW big_spenders AS SELECT email FROM user_orders WHERE spent > 100",
+    "CREATE FUNCTION orders_over(p_min DECIMAL(10,2)) RETURNS INT READS SQL DATA
+     BEGIN
+       DECLARE n INT DEFAULT 0;
+       SELECT COUNT(*) INTO n FROM orders WHERE total >= p_min;
+       IF n > 100000 THEN
+         SET n = n - 1;
+       ELSEIF n = 0 THEN
+         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'no orders';
+       END IF;
+       RETURN n;
+     END",
+    "CREATE PROCEDURE bump_qty(IN p_sku VARCHAR(20), IN p_by INT)
+     BEGIN
+       DECLARE i INT DEFAULT 0;
+       WHILE i < p_by DO
+         UPDATE items SET qty = qty + 1 WHERE sku = p_sku;
+         SET i = i + 1;
+       END WHILE;
+     END",
+    "CREATE TRIGGER items_upper BEFORE INSERT ON items FOR EACH ROW
+     BEGIN
+       IF NEW.qty < 0 THEN
+         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'negative quantity';
+       END IF;
+       SET NEW.sku = UPPER(NEW.sku);
+     END",
+    "CREATE PROCEDURE noisy() BEGIN SELECT * FROM log; END",
+];
+
 #[test]
 #[ignore = "needs MySQL and PostgreSQL servers"]
 fn migrates_and_resumes() {
@@ -108,6 +144,9 @@ fn migrates_and_resumes() {
         .execute(if mariadb { "SET SESSION max_recursive_iterations = 10000" } else { "SET SESSION cte_max_recursion_depth = 10000" })
         .unwrap();
     source.execute(FIXTURE).unwrap();
+    for sql in OBJECTS {
+        source.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+    }
     let target = postgres();
     target.execute("DROP SCHEMA IF EXISTS shop CASCADE").unwrap();
 
@@ -120,7 +159,8 @@ fn migrates_and_resumes() {
     assert!(warnings.iter().any(|w| w.contains("users.bio") && w.contains("NUL")), "{warnings:#?}");
     assert!(!warnings.iter().any(|w| w.contains("orders.note")), "an em dash isn't a NUL byte: {warnings:#?}");
     assert!(warnings.iter().any(|w| w.contains("users.role") && w.contains("empty marker")), "{warnings:#?}");
-    assert!(warnings.iter().any(|w| w.contains("Views")), "{warnings:#?}");
+    assert!(warnings.iter().any(|w| w.contains("6 views, functions and triggers in all are translated")), "{warnings:#?}");
+    assert!(warnings.iter().any(|w| w.contains("1 view, function or trigger can't be translated")), "{warnings:#?}");
 
     // Stop part way through orders, then resume.
     let (stop, status) = (AtomicBool::new(false), Mutex::new(Status::default()));
@@ -181,6 +221,23 @@ fn migrates_and_resumes() {
     assert_eq!(one(pg, "INSERT INTO shop.orders (user_id) VALUES ('2f1c7a52-6e1b-4c1e-9c39-0d9b0f6f1a01') RETURNING id"), next);
     let manual = tm_migrate::run::manual_sql(&plan, &status);
     assert!(manual.contains("CREATE TRIGGER"), "{manual}");
+    assert!(manual.contains("The procedure noisy needs finishing by hand: a SELECT that returns rows"), "{manual}");
+    // The views (one on the other), the function, the procedure and the
+    // trigger work in PostgreSQL.
+    assert_eq!(one(pg, "SELECT count(*) FROM shop.user_orders"), Value::Int(3));
+    assert_eq!(one(pg, "SELECT years FROM shop.user_orders WHERE email = 'ada@example.com'"), Value::from("2024"));
+    assert_eq!(one(pg, "SELECT last_month FROM shop.user_orders WHERE email = 'ada@example.com'"), Value::from("2024-02"));
+    assert!(matches!(one(pg, "SELECT count(*) FROM shop.big_spenders"), Value::Int(n) if n > 0));
+    assert_eq!(one(pg, "SELECT shop.orders_over(600)"), one(pg, "SELECT count(*)::int FROM shop.orders WHERE total >= 600"));
+    let refused = pg.execute("SELECT shop.orders_over(1000000)").unwrap_err();
+    assert!(format!("{refused:#}").contains("no orders"), "{refused:#}");
+    let Value::Int(qty) = one(pg, "SELECT qty FROM shop.items WHERE sku = 'A-3'") else { panic!("qty") };
+    pg.execute("CALL shop.bump_qty('A-3', 2)").unwrap();
+    assert_eq!(one(pg, "SELECT qty FROM shop.items WHERE sku = 'A-3'"), Value::Int(qty + 2));
+    pg.execute("INSERT INTO shop.items VALUES (10, 'x-new', 1)").unwrap();
+    assert_eq!(one(pg, "SELECT count(*) FROM shop.items WHERE sku = 'X-NEW'"), Value::Int(1));
+    let refused = pg.execute("INSERT INTO shop.items VALUES (10, 'y', -1)").unwrap_err();
+    assert!(format!("{refused:#}").contains("negative quantity"), "{refused:#}");
     // The trigger written for ON UPDATE CURRENT_TIMESTAMP runs, and works.
     let trigger = plan.manual.iter().find(|m| m.sql.contains("CREATE TRIGGER")).unwrap();
     pg.execute(&trigger.sql).unwrap_or_else(|e| panic!("{}: {e:#}", trigger.sql));

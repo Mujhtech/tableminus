@@ -7,9 +7,10 @@ pub mod copy;
 pub mod mysql;
 pub mod plan;
 pub mod run;
+pub mod translate;
 pub mod types;
 
-pub use plan::{Issue, Manual, Options, Phase, Plan};
+pub use plan::{Issue, Manual, ObjectPlan, Options, Phase, Plan};
 pub use run::{Checkpoint, Outcome, Run, Status, TableState};
 
 use std::collections::BTreeSet;

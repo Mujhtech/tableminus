@@ -13,6 +13,7 @@ use crate::{
     copy::Kind,
     mysql::{Catalog, Table},
     run::group,
+    translate::{self, Names, Translated},
     types::{self, Casts, MAX_NAME, pg_literal, qualified, quote_my, quote_pg},
 };
 
@@ -104,6 +105,26 @@ pub struct ForeignKeyPlan {
     pub orphans: String,
 }
 
+/// A view, function, procedure or trigger, translated: made after the
+/// tables, indexes and keys.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ObjectPlan {
+    /// view, function, procedure or trigger.
+    pub kind: String,
+    pub name: String,
+    /// A trigger's table.
+    pub table: Option<String>,
+    /// Run together: a trigger's function and the trigger.
+    pub statements: Vec<String>,
+}
+
+impl ObjectPlan {
+    /// Its statements as a script.
+    pub fn script(&self) -> String {
+        self.statements.iter().map(|s| format!("{s};\n")).collect()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     pub database: String,
@@ -116,6 +137,9 @@ pub struct Plan {
     pub manual: Vec<Manual>,
     /// Tables left out by the choice of tables.
     pub skipped: Vec<String>,
+    /// Functions and procedures, then views, then triggers.
+    #[serde(default)]
+    pub objects: Vec<ObjectPlan>,
 }
 
 impl Plan {
@@ -765,19 +789,81 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
         });
     }
 
-    let list = |names: Vec<String>| names.join(", ");
-    if !catalog.views.is_empty() {
-        warn(&mut plan, None, format!("Views aren't converted (MySQL SQL can't be translated safely): {}.", list(catalog.views.clone())));
-    }
-    if !catalog.routines.is_empty() {
-        warn(&mut plan, None, format!("Functions and procedures aren't converted: {}.", list(catalog.routines.iter().map(|(_, n)| n.clone()).collect())));
-    }
-    let triggers: Vec<String> =
-        catalog.triggers.iter().filter(|(t, _)| chosen.contains(t)).map(|(t, n)| format!("{n} on {t}")).collect();
-    if !triggers.is_empty() {
-        warn(&mut plan, None, format!("Triggers aren't converted: {}.", list(triggers)));
-    }
+    objects(&mut plan, catalog, schema, &chosen);
     plan
+}
+
+/// Views, routines and triggers (on the tables chosen), translated: those
+/// that translate whole are made; the rest go to Manual SQL with their
+/// draft.
+fn objects(plan: &mut Plan, catalog: &Catalog, schema: &str, chosen: &BTreeSet<String>) {
+    let names = Names::new(
+        &catalog.database,
+        schema,
+        catalog.tables.iter().flat_map(|t| std::iter::once(t.name.clone()).chain(t.columns.iter().map(|c| c.name.clone()))),
+    );
+    let unread = || vec!["its definition couldn't be read: only its definer, or a user with SHOW_ROUTINE or SHOW VIEW, can".to_string()];
+    let mut all: Vec<(&str, &str, Option<&str>, &str, Translated)> = Vec::new();
+    for routine in &catalog.routines {
+        let kind = if routine.procedure { "procedure" } else { "function" };
+        let mut translated = translate::routine(&names, routine);
+        if routine.body.trim().is_empty() {
+            translated.problems = unread();
+        }
+        all.push((kind, &routine.name, None, &routine.body, translated));
+    }
+    for view in &catalog.views {
+        let mut translated = translate::view(&names, &view.name, &view.definition);
+        if view.definition.trim().is_empty() {
+            translated.problems = unread();
+        }
+        all.push(("view", &view.name, None, &view.definition, translated));
+    }
+    for trigger in catalog.triggers.iter().filter(|t| chosen.contains(&t.table)) {
+        all.push(("trigger", &trigger.name, Some(&trigger.table), &trigger.body, translate::trigger(&names, trigger)));
+    }
+    let (mut made, mut left) = (0, 0);
+    for (kind, name, table, source, translated) in all {
+        if translated.problems.is_empty() {
+            made += 1;
+            plan.objects.push(ObjectPlan {
+                kind: kind.into(),
+                name: name.into(),
+                table: table.map(str::to_string),
+                statements: translated.statements,
+            });
+            continue;
+        }
+        left += 1;
+        let mut reason = format!("The {kind} {name} needs finishing by hand: {}.", translated.problems.join("; "));
+        if !source.trim().is_empty() {
+            reason.push_str("\nIn MySQL:");
+            for line in source.trim().lines() {
+                reason.push_str(&format!("\n  {line}"));
+            }
+        }
+        let sql = translated.statements.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n");
+        plan.manual.push(Manual { table: table.map(str::to_string), reason, sql });
+    }
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    if made > 0 {
+        plan.issues.push(Issue {
+            blocker: false,
+            table: None,
+            text: format!(
+                "{made} view{}, function{0} and trigger{0} in all are translated to PostgreSQL and made last: \
+                 check they behave as they did.",
+                plural(made)
+            ),
+        });
+    }
+    if left > 0 {
+        plan.issues.push(Issue {
+            blocker: false,
+            table: None,
+            text: format!("{left} view{}, function{0} or trigger{0} can't be translated whole: see Manual SQL.", plural(left)),
+        });
+    }
 }
 
 /// MySQL's ON UPDATE CURRENT_TIMESTAMP as a trigger: the column is
@@ -853,7 +939,19 @@ mod tests {
             database: "shop".into(),
             version: "8.0.36".into(),
             tables: vec![log, orders, users],
-            views: vec!["totals".into()],
+            views: vec![crate::mysql::View {
+                name: "totals".into(),
+                definition: "select `shop`.`orders`.`user_id` AS `user_id`,count(0) AS `orders` from `shop`.`orders` \
+                             group by `shop`.`orders`.`user_id`"
+                    .into(),
+            }],
+            triggers: vec![crate::mysql::Trigger {
+                name: "users_lower".into(),
+                table: "users".into(),
+                timing: "BEFORE".into(),
+                event: "INSERT".into(),
+                body: "SET NEW.email = LOWER(NEW.email)".into(),
+            }],
             ..Default::default()
         }
     }
@@ -891,7 +989,14 @@ mod tests {
         let warnings: Vec<&str> = plan.warnings().map(|w| w.text.as_str()).collect();
         assert!(warnings.iter().any(|w| w.contains("MyISAM")));
         assert!(warnings.iter().any(|w| w.contains("no primary key")));
-        assert!(warnings.iter().any(|w| w.contains("Views")));
+        assert!(warnings.iter().any(|w| w.contains("translated to PostgreSQL")));
+        assert_eq!(plan.objects.len(), 2, "{:?}", plan.objects);
+        assert_eq!(
+            plan.objects[0].statements[0],
+            "CREATE OR REPLACE VIEW \"public\".\"totals\" AS\nselect \"public\".\"orders\".\"user_id\" AS \"user_id\",count(0) AS \"orders\" \
+             from \"public\".\"orders\" group by \"public\".\"orders\".\"user_id\""
+        );
+        assert_eq!(plan.objects[1].kind, "trigger");
         assert!(plan.manual.iter().any(|m| m.sql.contains("CREATE TRIGGER")));
     }
 
