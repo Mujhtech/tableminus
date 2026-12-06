@@ -24,6 +24,7 @@ mod json_text;
 mod lookup;
 mod new_table;
 pub mod picker;
+mod processes;
 mod query_tab;
 mod sessions;
 pub mod settings;

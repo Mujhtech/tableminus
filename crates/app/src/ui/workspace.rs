@@ -33,6 +33,7 @@ use super::{
     console::ConsolePanel,
     diagram::{DiagramEvent, DiagramTab},
     migrate::MigrateTab,
+    processes::ProcessesTab,
     name_dialog,
     new_table,
     picker::{self, PickItem},
@@ -56,6 +57,7 @@ enum TabItem {
     Query(Entity<QueryTab>),
     Diagram(Entity<DiagramTab>),
     Migrate(Entity<MigrateTab>),
+    Processes(Entity<ProcessesTab>),
 }
 
 impl TabItem {
@@ -65,6 +67,7 @@ impl TabItem {
             TabItem::Query(tab) => tab.read(cx).title.clone(),
             TabItem::Diagram(_) => "ER Diagram".into(),
             TabItem::Migrate(_) => "Migrate to PostgreSQL".into(),
+            TabItem::Processes(_) => "Process List".into(),
         }
     }
 
@@ -76,6 +79,7 @@ impl TabItem {
             TabItem::Query(_) => IconName::SquareTerminal,
             TabItem::Diagram(_) => IconName::Network,
             TabItem::Migrate(_) => IconName::ArrowRightLeft,
+            TabItem::Processes(_) => IconName::Activity,
         }
     }
 
@@ -85,6 +89,7 @@ impl TabItem {
             TabItem::Query(tab) => tab.read(cx).editor.read(cx).focus_handle(cx),
             TabItem::Diagram(tab) => tab.read(cx).focus_handle(cx),
             TabItem::Migrate(tab) => tab.read(cx).focus_handle(cx),
+            TabItem::Processes(tab) => tab.read(cx).focus_handle(cx),
         }
     }
 }
@@ -293,7 +298,7 @@ impl Workspace {
                     }
                 }
                 TabItem::Diagram(_) => SavedTab::Diagram,
-                TabItem::Migrate(_) => continue,
+                TabItem::Migrate(_) | TabItem::Processes(_) => continue,
             };
             if ix <= self.active {
                 active = tabs.len();
@@ -1100,6 +1105,25 @@ impl Workspace {
         }
     }
 
+    /// The server's process list, in one tab.
+    fn open_processes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if tm_schema::process_list(self.db.dialect()).is_none() {
+            let name = self.config.driver.label();
+            window.push_toast(Toast::info(format!("{name} has no process list to show")), cx);
+            return;
+        }
+        let ix = match self.tabs.iter().position(|tab| matches!(tab, TabItem::Processes(_))) {
+            Some(ix) => ix,
+            None => {
+                let db = self.db.clone();
+                let tab = cx.new(|cx| ProcessesTab::new(db, window, cx));
+                self.tabs.push(TabItem::Processes(tab));
+                self.tabs.len() - 1
+            }
+        };
+        self.activate(ix, window, cx);
+    }
+
     /// The tab that copies this MySQL database into PostgreSQL.
     fn open_migrate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.config.driver != Driver::Mysql {
@@ -1161,7 +1185,7 @@ impl Workspace {
             .iter()
             .filter_map(|tab| match tab {
                 TabItem::Table(tab) => Some(tab.clone()),
-                TabItem::Query(_) | TabItem::Diagram(_) | TabItem::Migrate(_) => None,
+                TabItem::Query(_) | TabItem::Diagram(_) | TabItem::Migrate(_) | TabItem::Processes(_) => None,
             })
             .collect()
     }
@@ -1552,6 +1576,7 @@ impl Workspace {
                 let tables = self.tables.clone();
                 tab.update(cx, |tab, cx| tab.set_tables(&tables, cx));
             }
+            Some(TabItem::Processes(tab)) => tab.update(cx, |tab, cx| tab.load(cx)),
             _ => {}
         }
     }
@@ -2462,7 +2487,7 @@ impl Workspace {
             Some(TabItem::Table(tab)) => tab.update(cx, |tab, cx| tab.render_inspector(window, cx)),
             Some(TabItem::Query(tab)) => tab.update(cx, |tab, cx| tab.render_inspector(window, cx)),
             Some(TabItem::Diagram(tab)) => tab.read(cx).render_inspector(cx),
-            Some(TabItem::Migrate(_)) | None => div()
+            Some(TabItem::Migrate(_)) | Some(TabItem::Processes(_)) | None => div()
                 .pt_8()
                 .text_sm()
                 .text_center()
@@ -2575,6 +2600,7 @@ impl Workspace {
             TabItem::Query(tab) => tab.clone().into_any_element(),
             TabItem::Diagram(tab) => tab.clone().into_any_element(),
             TabItem::Migrate(tab) => tab.clone().into_any_element(),
+            TabItem::Processes(tab) => tab.clone().into_any_element(),
         };
 
         v_flex()
@@ -2656,6 +2682,7 @@ impl Workspace {
             // PostgreSQL connection named TARGET; then `migrate-check`,
             // `migrate-run`, `migrate-view:tables|issues|log|sql` and
             // `migrate-expand:TABLE`.
+            "processes" => self.open_processes(window, cx),
             "migrate" => {
                 self.open_migrate(window, cx);
                 if let Some(TabItem::Migrate(tab)) = self.tabs.get(self.active).filter(|_| !arg.is_empty()) {
@@ -2801,6 +2828,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleAssistant, window, cx| this.toggle_assistant(window, cx)))
             .on_action(cx.listener(|this, _: &ShowDiagram, window, cx| this.open_diagram(None, window, cx)))
             .on_action(cx.listener(|this, _: &MigrateToPostgres, window, cx| this.open_migrate(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowProcesses, window, cx| this.open_processes(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.sidebar_visible = !this.sidebar_visible;
                 cx.notify();

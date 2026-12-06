@@ -501,6 +501,20 @@ impl ResultGrid {
         }
     }
 
+    /// New rows under the same columns, read-only, for a list refreshed in
+    /// place: each column keeps its width (and any the user dragged it to,
+    /// as the table holds those) and the rows their sort.
+    pub fn replace_rows(&mut self, rows: Vec<Vec<Value>>) {
+        self.generation += 1;
+        self.rows = rows;
+        self.load_order.clear();
+        self.editing = None;
+        self.changes = None;
+        if self.sort.is_some() {
+            sort_rows(&mut self.rows, &mut self.load_order, self.sort);
+        }
+    }
+
     pub fn has_changes(&self) -> bool {
         self.changes.as_ref().is_some_and(|c| !c.is_empty())
     }

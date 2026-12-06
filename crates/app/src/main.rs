@@ -130,6 +130,7 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Open…", QuickOpen),
                 MenuItem::action("Open SQL File…", OpenSqlFile),
                 MenuItem::action("Switch Database…", SwitchDatabase),
+                MenuItem::action("Process List", ShowProcesses),
                 MenuItem::separator(),
                 MenuItem::action("Export…", ExportData),
                 MenuItem::action("Back Up Database…", BackupDatabase),

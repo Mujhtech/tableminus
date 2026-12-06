@@ -32,6 +32,8 @@ actions!(
         RestoreDatabase,
         /// Copy a MySQL database into a PostgreSQL schema.
         MigrateToPostgres,
+        /// The server's sessions, to cancel a query or kill a process.
+        ShowProcesses,
         /// Open `.sql` files in query tabs.
         OpenSqlFile,
     ]
