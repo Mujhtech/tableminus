@@ -37,6 +37,7 @@
 //!   `fold:schema:NAME`, `follow:ROW,COLUMN` (a foreign key's arrow),
 //!   `assistant` (its panel), `ask:TEXT` (a message to it),
 //!   `diagram[:TABLE]` (the ER diagram, at TABLE if given),
+//!   `diagram-export:PATH` (it saved as PATH, .png or .svg),
 //!   `migrate[:TARGET]` (Migrate to PostgreSQL, into the saved connection
 //!   TARGET), `migrate-check`, `migrate-run`,
 //!   `migrate-view:tables|issues|log|sql`, `migrate-expand:TABLE`,

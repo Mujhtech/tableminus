@@ -15,6 +15,8 @@
 use std::{
     cell::Cell,
     collections::{BTreeSet, HashMap},
+    fmt::Write as _,
+    path::PathBuf,
     rc::Rc,
     sync::{
         Arc,
@@ -26,7 +28,7 @@ use std::{
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
         menu::{DropdownMenu as _, PopupMenuItem},
@@ -40,7 +42,10 @@ use tm_core::{ColumnInfo, Database, ForeignKey, TableInfo, TableKind};
 use tm_diagram::{Diagram, HEADER, ROW};
 use tm_store::UiState;
 
-use super::actions::{ActualSize, Deselect, ZoomIn, ZoomOut, ZoomToFit, ZoomToSelection};
+use super::{
+    actions::{ActualSize, Deselect, ZoomIn, ZoomOut, ZoomToFit, ZoomToSelection},
+    toast::{Toast, ToastExt as _},
+};
 use crate::state::AppState;
 
 /// More than this many tables are left out: a diagram of thousands helps
@@ -121,6 +126,22 @@ struct Palette {
 }
 
 impl Palette {
+    /// The theme's.
+    fn of(cx: &App) -> Palette {
+        let theme = cx.theme();
+        Palette {
+            board: theme.sidebar,
+            background: theme.background,
+            header: theme.secondary,
+            active_header: theme.primary.opacity(0.12),
+            border: theme.border,
+            primary: theme.primary,
+            foreground: theme.foreground,
+            muted: theme.muted_foreground,
+            key: theme.warning,
+        }
+    }
+
     /// The colours a dimmed card is drawn in: each faded into the board.
     /// Mixed in, not laid over as a veil: a layer draws its text after all
     /// its quads, so a veil would fade the card but not its text.
@@ -1179,6 +1200,279 @@ impl DiagramTab {
     }
 }
 
+/// What a diagram is saved as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Picture {
+    Png,
+    Svg,
+}
+
+impl Picture {
+    /// The kind a file's extension names; SVG unless it says PNG.
+    pub fn of(path: &std::path::Path) -> Picture {
+        match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+            Some("png") => Picture::Png,
+            _ => Picture::Svg,
+        }
+    }
+}
+
+impl DiagramTab {
+    /// Ask where, then save the diagram as a picture.
+    fn export(&mut self, picture: Picture, window: &mut Window, cx: &mut Context<Self>) {
+        let extension = if picture == Picture::Png { "png" } else { "svg" };
+        let name = format!("{} diagram.{extension}", self.schema_label(&self.schema));
+        let path = cx.prompt_for_new_path(&super::export::dirs_downloads(), Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = path.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| this.export_to(picture, path, window, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Save the diagram to `path`: its SVG, or that drawn as a PNG.
+    pub fn export_to(&mut self, picture: Picture, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(svg) = self.svg(cx) else {
+            window.push_toast(Toast::warning("The diagram isn't drawn yet"), cx);
+            return;
+        };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let task = cx.background_spawn(async move {
+            let bytes = match picture {
+                Picture::Svg => svg.into_bytes(),
+                Picture::Png => tm_diagram::png(&svg)?,
+            };
+            std::fs::write(&path, bytes).map_err(|e| e.to_string())
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let result = task.await;
+            cx.update(|window, cx| {
+                let toast = match result {
+                    Ok(()) => Toast::success(format!("Saved the diagram as {name}")),
+                    Err(e) => Toast::error(format!("Couldn't save the diagram: {e}")),
+                };
+                window.push_toast(toast, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The diagram as SVG, as the board draws it at 100% with nothing
+    /// selected; `None` before it's read and measured.
+    fn svg(&self, cx: &App) -> Option<String> {
+        let tables = &self.diagram.tables;
+        if self.loading.is_some() || tables.is_empty() || self.texts.len() != tables.len() {
+            return None;
+        }
+        let palette = Palette::of(cx);
+        let lines: Vec<(Curve, bool)> = self
+            .diagram
+            .links
+            .iter()
+            .map(|link| {
+                let ((fx, fy, fs), (tx, ty, ts)) = self.diagram.route(link, &self.positions);
+                (curve((point(px(fx), px(fy)), fs), (point(px(tx), px(ty)), ts), 1.), link.optional)
+            })
+            .collect();
+        // The box around the cards and the links (a curve stays within its
+        // control points), with room for the links' marks.
+        let (mut x1, mut y1, mut x2, mut y2) = tm_diagram::bounds(&self.diagram, &self.positions)?;
+        for (line, _) in &lines {
+            for p in [line.from, line.out, line.pull_out, line.pull_in, line.into, line.to] {
+                let (x, y) = (f32::from(p.x), f32::from(p.y));
+                (x1, y1, x2, y2) = (x1.min(x), y1.min(y), x2.max(x), y2.max(y));
+            }
+        }
+        const MARGIN: f32 = 32.;
+        let (dx, dy) = (MARGIN - x1, MARGIN - y1);
+        let (width, height) = ((x2 - x1 + 2. * MARGIN).ceil(), (y2 - y1 + 2. * MARGIN).ceil());
+        let at = |p: Point<Pixels>| format!("{:.1} {:.1}", f32::from(p.x) + dx, f32::from(p.y) + dy);
+
+        let family = &self.texts_font;
+        let mut families = String::new();
+        if !family.starts_with('.') {
+            families.push_str(&format!("'{}', ", escape(family)));
+        }
+        families.push_str("-apple-system, 'SF Pro Text', 'Helvetica Neue', Helvetica, Arial, sans-serif");
+        let mut svg = String::new();
+        let _ = writeln!(
+            svg,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" font-family="{families}">"#
+        );
+        svg.push_str(concat!(
+            r#"<defs><filter id="shadow" x="-10%" y="-10%" width="120%" height="120%">"#,
+            r##"<feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#000000" flood-opacity="0.08"/></filter></defs>"##,
+            "\n"
+        ));
+        let _ = writeln!(svg, r#"<rect width="100%" height="100%" {}/>"#, paint("fill", palette.board));
+
+        // The links, under the cards: as paint_edges draws them at 100%.
+        let _ = writeln!(
+            svg,
+            r#"<g fill="none" {} stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">"#,
+            paint("stroke", link_color(cx))
+        );
+        for (line, optional) in &lines {
+            let (from, to) = (line.from, line.to);
+            let fs = if line.out.x > from.x { 1. } else { -1. };
+            let ts = if line.into.x > to.x { 1. } else { -1. };
+            let p = |x: Pixels, y: Pixels| at(point(x, y));
+            let (toe, bar) = (px(6.), |x: f32| p(to.x + px(x * ts), to.y - px(6.)) + " L" + &p(to.x + px(x * ts), to.y + px(6.)));
+            let mut d = format!(
+                "M{} L{} C{} {} {} L{} M{} L{} L{} M{}",
+                at(from),
+                at(line.out),
+                at(line.pull_out),
+                at(line.pull_in),
+                at(line.into),
+                at(to),
+                p(from.x, from.y - toe),
+                p(from.x + px(12. * fs), from.y),
+                p(from.x, from.y + toe),
+                bar(7.),
+            );
+            if !optional {
+                d.push_str(&format!(" M{}", bar(11.)));
+            }
+            let _ = write!(svg, r#"<path d="{d}"/>"#);
+            if *optional {
+                let (cx, cy) = (f32::from(to.x) + 15. * ts + dx, f32::from(to.y) + dy);
+                let _ = write!(svg, r#"<circle cx="{cx:.1}" cy="{cy:.1}" r="3.5"/>"#);
+            }
+            svg.push('\n');
+        }
+        svg.push_str("</g>\n");
+
+        // The cards, in drawing order: as paint_card draws them.
+        let icons: HashMap<IconName, Option<(String, String)>> = [IconName::Table, IconName::KeyRound, IconName::Link]
+            .into_iter()
+            .map(|icon| (icon.clone(), icon_parts(&icon.path(), cx)))
+            .collect();
+        let icon = |svg: &mut String, name: IconName, x: f32, y: f32, side: f32, color: Hsla| {
+            if let Some(Some((attributes, inner))) = icons.get(&name) {
+                let (hex, alpha) = css(color);
+                let _ = write!(
+                    svg,
+                    r#"<svg x="{x:.1}" y="{y:.1}" width="{side}" height="{side}" color="{hex}" opacity="{alpha:.3}"{attributes}>{inner}</svg>"#
+                );
+            }
+        };
+        let text = |svg: &mut String, value: &str, x: f32, middle: f32, size: f32, weight: u16, color: Hsla, end: bool| {
+            // The baseline that centres lower-case and capitals alike.
+            let y = middle + size * 0.36;
+            let anchor = if end { r#" text-anchor="end""# } else { "" };
+            let _ = write!(
+                svg,
+                r#"<text x="{x:.1}" y="{y:.1}" font-size="{size}" font-weight="{weight}" {}{anchor}>{}</text>"#,
+                paint("fill", color),
+                escape(value)
+            );
+        };
+        for &ix in &self.order {
+            let (table, card) = (&tables[ix], &self.texts[ix]);
+            let (x, y) = (self.positions[ix].0 + dx, self.positions[ix].1 + dy);
+            let (w, h) = (table.width, table.height());
+            let _ = write!(
+                svg,
+                r#"<g><rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="7.5" {} {} filter="url(#shadow)"/>"#,
+                x + 0.5,
+                y + 0.5,
+                w - 1.,
+                h - 1.,
+                paint("fill", palette.background),
+                paint("stroke", palette.border)
+            );
+            // The title bar inside the border, its top corners rounded.
+            let _ = write!(
+                svg,
+                r#"<path d="M{l:.1} {b:.1} V{t2:.1} A7 7 0 0 1 {l2:.1} {t:.1} H{r2:.1} A7 7 0 0 1 {r:.1} {t2:.1} V{b:.1} Z" {}/>"#,
+                paint("fill", palette.header),
+                l = x + 1.,
+                r = x + w - 1.,
+                l2 = x + 8.,
+                r2 = x + w - 8.,
+                t = y + 1.,
+                t2 = y + 8.,
+                b = y + HEADER,
+            );
+            let _ = write!(
+                svg,
+                r#"<path d="M{:.1} {:.1} H{:.1}" {}/>"#,
+                x + 1.,
+                y + HEADER - 0.5,
+                x + w - 1.,
+                paint("stroke", palette.border)
+            );
+            icon(&mut svg, IconName::Table, x + PAD, y + (HEADER - NAME_SIZE) / 2., NAME_SIZE, palette.primary);
+            let name_x = x + PAD + NAME_SIZE + GAP;
+            text(&mut svg, &card.name, name_x, y + HEADER / 2., NAME_SIZE, 600, palette.foreground, false);
+            for (row_ix, row) in card.rows.iter().enumerate() {
+                let middle = y + HEADER + ROW * row_ix as f32 + ROW / 2.;
+                let (side, icon_x) = (11., x + PAD + 0.5);
+                if row.primary_key {
+                    icon(&mut svg, IconName::KeyRound, icon_x, middle - side / 2., side, palette.key);
+                } else if row.foreign_key {
+                    icon(&mut svg, IconName::Link, icon_x, middle - side / 2., side, palette.primary);
+                }
+                let weight = if row.primary_key { 500 } else { 400 };
+                text(&mut svg, &row.name, x + PAD + ICON + GAP, middle, COLUMN_SIZE, weight, palette.foreground, false);
+                text(&mut svg, &row.data_type, x + w - PAD, middle, TYPE_SIZE, 400, palette.muted, true);
+            }
+            svg.push_str("</g>\n");
+        }
+        svg.push_str("</svg>\n");
+        Some(svg)
+    }
+}
+
+/// The links' colour.
+fn link_color(cx: &App) -> Hsla {
+    cx.theme().muted_foreground.opacity(0.6)
+}
+
+/// A colour as `#rrggbb`, and its opacity.
+fn css(color: Hsla) -> (String, f32) {
+    let rgba = Rgba::from(color);
+    let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+    (format!("#{:02x}{:02x}{:02x}", byte(rgba.r), byte(rgba.g), byte(rgba.b)), rgba.a)
+}
+
+/// `fill` or `stroke` in `color`, with its opacity when not opaque.
+fn paint(attribute: &str, color: Hsla) -> String {
+    let (hex, alpha) = css(color);
+    if alpha < 0.999 { format!(r#"{attribute}="{hex}" {attribute}-opacity="{alpha:.3}""#) } else { format!(r#"{attribute}="{hex}""#) }
+}
+
+/// Text made safe for XML.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+/// An icon's SVG, from the app's assets, as the attributes of its outer
+/// element (less its size) and what's inside it, to draw it anywhere.
+fn icon_parts(path: &str, cx: &App) -> Option<(String, String)> {
+    let bytes = cx.asset_source().load(path).ok()??;
+    let source = std::str::from_utf8(&bytes).ok()?;
+    let start = source.find("<svg")?;
+    let open_end = start + source[start..].find('>')?;
+    let close = source.rfind("</svg>")?;
+    let mut attributes = String::new();
+    let mut rest = source[start + 4..open_end].trim_end_matches('/');
+    while let Some(eq) = rest.find("=\"") {
+        let name = rest[..eq].trim();
+        let after = &rest[eq + 2..];
+        let quote = after.find('"')?;
+        if !matches!(name, "xmlns" | "width" | "height" | "class" | "x" | "y") {
+            let _ = write!(attributes, r#" {name}="{}""#, &after[..quote]);
+        }
+        rest = &after[quote + 1..];
+    }
+    Some((attributes, source[open_end + 1..close].trim().to_string()))
+}
+
 /// What stands out, and what is dimmed.
 #[derive(Default)]
 struct Focused {
@@ -1524,17 +1818,7 @@ impl Render for DiagramTab {
         } else {
             let focused = self.focused();
             let cards = self.cards(&focused);
-            let palette = Palette {
-                board: theme.sidebar,
-                background: theme.background,
-                header: theme.secondary,
-                active_header: theme.primary.opacity(0.12),
-                border: theme.border,
-                primary: theme.primary,
-                foreground: theme.foreground,
-                muted: theme.muted_foreground,
-                key: theme.warning,
-            };
+            let palette = Palette::of(cx);
             let faded = palette.faded();
             let fonts = Fonts::new(self.texts_font.clone());
             // The focused table's links go over the dimmed cards and under
@@ -1543,11 +1827,7 @@ impl Render for DiagramTab {
             let (dimmed, cards): (Vec<CardPaint>, Vec<CardPaint>) = cards.into_iter().partition(|c| c.dim);
             let viewport = self.viewport.clone();
             let (pan, zoom) = (self.pan, self.zoom);
-            let colors = (
-                theme.muted_foreground.opacity(0.6),
-                theme.primary,
-                theme.muted_foreground.opacity(0.18),
-            );
+            let colors = (link_color(cx), theme.primary, theme.muted_foreground.opacity(0.18));
             let dots = theme.border;
             div()
                 .id("diagram-board")

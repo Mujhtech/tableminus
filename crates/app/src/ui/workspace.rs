@@ -2805,6 +2805,14 @@ impl Workspace {
                     });
                 }
             }
+            // `diagram-export:PATH`: the diagram shown, saved as .png or .svg.
+            "diagram-export" => {
+                if let Some(TabItem::Diagram(tab)) = self.tabs.get(self.active) {
+                    let path = std::path::PathBuf::from(arg);
+                    let picture = super::diagram::Picture::of(&path);
+                    tab.update(cx, |tab, cx| tab.export_to(picture, path, window, cx));
+                }
+            }
             "diagram" => {
                 let table = (!arg.is_empty())
                     .then(|| self.tables.iter().find(|t| t.name == arg || t.display_name() == arg).cloned())

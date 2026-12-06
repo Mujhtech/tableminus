@@ -7,3 +7,6 @@ license.workspace = true
 
 [dependencies]
 tm-core.workspace = true
+# Diagrams saved as PNG, drawn from their SVG with the resvg gpui draws
+# its icons with: the same features, so nothing more is built.
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }

@@ -406,6 +406,25 @@ pub fn bounds(diagram: &Diagram, positions: &[(f32, f32)]) -> Option<(f32, f32, 
     })
 }
 
+/// Most pixels a PNG of the diagram gets: a few hundred tables at twice
+/// the size would take gigabytes.
+const MAX_PIXELS: f32 = 60_000_000.;
+
+/// `svg` (a diagram drawn as SVG) as a PNG, at twice its size or as near
+/// as [`MAX_PIXELS`] allows, its text in the system's fonts.
+pub fn png(svg: &str) -> Result<Vec<u8>, String> {
+    use resvg::{tiny_skia, usvg};
+    let mut options = usvg::Options::default();
+    options.fontdb_mut().load_system_fonts();
+    let tree = usvg::Tree::from_str(svg, &options).map_err(|e| e.to_string())?;
+    let size = tree.size();
+    let scale = (MAX_PIXELS / (size.width() * size.height())).sqrt().min(2.);
+    let (width, height) = ((size.width() * scale).ceil() as u32, (size.height() * scale).ceil() as u32);
+    let mut pixmap = tiny_skia::Pixmap::new(width.max(1), height.max(1)).ok_or("The diagram is too large to draw")?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    pixmap.encode_png().map_err(|e| e.to_string())
+}
+
 /// Wide enough for the longest name and type, within reason.
 fn width(name: &str, columns: &[Column]) -> f32 {
     let longest = columns
@@ -528,6 +547,17 @@ fn pack(blocks: &[Block], positions: &mut [(f32, f32)]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn svg_becomes_a_png_twice_its_size() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="0 0 40 20">
+            <rect width="40" height="20" fill="#336699"/><text x="4" y="14" font-size="12">users</text></svg>"##;
+        let png = super::png(svg).unwrap();
+        assert_eq!(&png[1..4], b"PNG");
+        // Width and height, from the IHDR chunk.
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 80);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 40);
+    }
+
     use tm_core::TableKind;
 
     use super::*;

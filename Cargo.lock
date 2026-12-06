@@ -9465,6 +9465,7 @@ dependencies = [
 name = "tm-diagram"
 version = "0.1.0"
 dependencies = [
+ "resvg",
  "tm-core",
 ]
 
