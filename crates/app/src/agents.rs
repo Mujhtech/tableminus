@@ -207,11 +207,17 @@ impl tm_mcp::Host for AppHost {
     }
 
     fn allow_change(&self, call: &Call, config: &ConnectionConfig) -> Result<(), String> {
+        // The connection's safe mode: read only refuses; one that asks
+        // before writes has the user asked here too.
+        let ask = tm_core::SafeMode::of(config).ask(config.tag, false, true);
+        if ask == tm_core::Ask::Refuse {
+            return Err("This connection is read only: its safe mode refuses statements that write.".into());
+        }
         match *self.changes.lock().unwrap() {
             AgentChanges::Never => {
                 return Err("TableMinus lets agents only read. The user can allow changes in Preferences → Agents.".into());
             }
-            AgentChanges::Allow if !config.tag.is_guarded() => return Ok(()),
+            AgentChanges::Allow if ask == tm_core::Ask::Nothing => return Ok(()),
             _ => {}
         }
         let (reply, answer) = mpsc::channel();

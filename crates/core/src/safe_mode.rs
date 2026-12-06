@@ -1,0 +1,105 @@
+//! Safe mode, in TablePlus's levels: how much a connection asks before it
+//! runs statements, kept in its `options["safe_mode"]`.
+
+use crate::{ConnectionConfig, Tag};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SafeMode {
+    /// As the connection's tag says: Production asks before writing.
+    #[default]
+    ByTag,
+    /// Never asks.
+    Silent,
+    /// Asks before statements that write.
+    AlertWrites,
+    /// Asks before every statement.
+    Alert,
+    /// Wants the connection's password before statements that write.
+    PasswordWrites,
+    /// Wants the connection's password before every statement.
+    Password,
+    /// Writes nothing: edits are off and writing statements are refused.
+    ReadOnly,
+}
+
+/// What to do before running statements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    Nothing,
+    Confirm,
+    Password,
+    Refuse,
+}
+
+impl SafeMode {
+    /// The words the connection form takes for each level.
+    pub const NAMES: [(SafeMode, &'static str); 6] = [
+        (SafeMode::Silent, "silent"),
+        (SafeMode::AlertWrites, "alert writes"),
+        (SafeMode::Alert, "alert"),
+        (SafeMode::PasswordWrites, "password writes"),
+        (SafeMode::Password, "password"),
+        (SafeMode::ReadOnly, "read only"),
+    ];
+
+    /// `config`'s level; anything unknown reads as the tag's.
+    pub fn of(config: &ConnectionConfig) -> Self {
+        let words: String = config
+            .option("safe_mode")
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c == '-' || c == '_' { ' ' } else { c })
+            .collect();
+        let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+        Self::NAMES.iter().find(|(_, name)| *name == words).map_or(SafeMode::ByTag, |(mode, _)| *mode)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SafeMode::ByTag => "By tag",
+            SafeMode::Silent => "Silent",
+            SafeMode::AlertWrites => "Alert before writes",
+            SafeMode::Alert => "Alert before every query",
+            SafeMode::PasswordWrites => "Password before writes",
+            SafeMode::Password => "Password before every query",
+            SafeMode::ReadOnly => "Read only",
+        }
+    }
+
+    /// What to do before running statements that `writes` (or only read),
+    /// on a connection tagged `tag`. `always_confirm` is the preference
+    /// that confirms every write, which only the tag's level heeds.
+    pub fn ask(self, tag: Tag, always_confirm: bool, writes: bool) -> Ask {
+        match self {
+            SafeMode::ByTag if writes && (tag.is_guarded() || always_confirm) => Ask::Confirm,
+            SafeMode::ByTag | SafeMode::Silent => Ask::Nothing,
+            SafeMode::AlertWrites if !writes => Ask::Nothing,
+            SafeMode::AlertWrites | SafeMode::Alert => Ask::Confirm,
+            SafeMode::PasswordWrites if !writes => Ask::Nothing,
+            SafeMode::PasswordWrites | SafeMode::Password => Ask::Password,
+            SafeMode::ReadOnly if writes => Ask::Refuse,
+            SafeMode::ReadOnly => Ask::Nothing,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn levels_read_and_ask() {
+        let mut config = ConnectionConfig::default();
+        assert_eq!(SafeMode::of(&config), SafeMode::ByTag);
+        config.options.insert("safe_mode".into(), " Password-Writes ".into());
+        assert_eq!(SafeMode::of(&config), SafeMode::PasswordWrites);
+        config.options.insert("safe_mode".into(), "read_only".into());
+        assert_eq!(SafeMode::of(&config), SafeMode::ReadOnly);
+        assert_eq!(SafeMode::ByTag.ask(Tag::Production, false, true), Ask::Confirm);
+        assert_eq!(SafeMode::ByTag.ask(Tag::Local, false, true), Ask::Nothing);
+        assert_eq!(SafeMode::Silent.ask(Tag::Production, true, true), Ask::Nothing);
+        assert_eq!(SafeMode::Alert.ask(Tag::Local, false, false), Ask::Confirm);
+        assert_eq!(SafeMode::PasswordWrites.ask(Tag::Local, false, false), Ask::Nothing);
+        assert_eq!(SafeMode::ReadOnly.ask(Tag::Local, false, true), Ask::Refuse);
+    }
+}

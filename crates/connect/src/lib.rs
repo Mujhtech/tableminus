@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context as _, Result, bail};
 use tm_core::{
     ColumnInfo, ConnectionConfig, Database, Dialect, Driver, ForeignKey, IndexInfo, ObjectInfo, QueryResult,
-    TableInfo, TableStats, TableStructure, TriggerInfo, Value,
+    SafeMode, TableInfo, TableStats, TableStructure, TriggerInfo, Value,
 };
 use tm_ssh::Tunnel;
 
@@ -43,9 +43,12 @@ pub fn connect(config: &ConnectionConfig) -> Result<Arc<dyn Database>> {
             (seconds > 0).then(|| KeepAlive::start(&db, sql, Duration::from_secs(seconds)))
         }
     };
-    Ok(match (tunnel, keep_alive) {
-        (None, None) => db,
-        (tunnel, keep_alive) => Arc::new(Held { db, _tunnel: tunnel, _keep_alive: keep_alive }),
+    // Read only: nothing offers to edit (and the app refuses statements
+    // that write).
+    let read_only = SafeMode::of(&config) == SafeMode::ReadOnly;
+    Ok(match (tunnel, keep_alive, read_only) {
+        (None, None, false) => db,
+        (tunnel, keep_alive, read_only) => Arc::new(Held { db, _tunnel: tunnel, _keep_alive: keep_alive, read_only }),
     })
 }
 
@@ -176,6 +179,7 @@ struct Held {
     db: Arc<dyn Database>,
     _tunnel: Option<Tunnel>,
     _keep_alive: Option<KeepAlive>,
+    read_only: bool,
 }
 
 impl Database for Held {
@@ -237,7 +241,7 @@ impl Database for Held {
         self.db.execute_in_transaction(statements)
     }
     fn can_edit(&self) -> bool {
-        self.db.can_edit()
+        !self.read_only && self.db.can_edit()
     }
     fn cancel(&self) -> Result<()> {
         self.db.cancel()

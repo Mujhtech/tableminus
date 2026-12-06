@@ -16,6 +16,7 @@ mod export;
 mod filter_bar;
 mod foreign_key;
 mod grid;
+mod guard;
 mod import;
 mod migrate;
 mod name_dialog;

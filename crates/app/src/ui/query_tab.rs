@@ -29,7 +29,7 @@ use gpui_kit::{
     *,
 };
 use super::toast::{Toast, ToastExt as _};
-use tm_core::{ConnectionConfig, Database, Dialect, QueryResult};
+use tm_core::{Ask, ConnectionConfig, Database, Dialect, QueryResult};
 use tm_export::Format;
 use tm_store::{Favorite, HistoryEntry};
 
@@ -38,6 +38,7 @@ use super::{
     completion::{SharedSchema, SqlCompletions},
     export::{self, ExportSource},
     grid::ResultGrid,
+    guard::Guard,
     inspector::{Inspector, Subject},
 };
 use crate::state::AppState;
@@ -114,8 +115,9 @@ impl QueryTab {
         let subscriptions = vec![cx.subscribe_in(
             &editor,
             window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { secondary: true, shift } => this.run(*shift, window, cx),
+            // ⌘↩ and ⇧⌘↩ come as RunCurrent and RunAll: the editor passes
+            // them on as well as saying PressEnter, which would run twice.
+            |this, _, event: &InputEvent, _, cx| match event {
                 InputEvent::Change => {
                     if !this.modified {
                         this.modified = true;
@@ -303,36 +305,20 @@ impl QueryTab {
             return;
         }
 
-        let guarded = self.config.tag.is_guarded() || AppState::settings(cx).always_confirm;
-        if guarded && !tm_sql::is_read_only(&sql, dialect) {
-            let weak = cx.entity().downgrade();
-            let sql = Rc::new(sql);
-            let production = self.config.tag.is_guarded();
-            window.open_alert_dialog(cx, move |alert, _, _| {
-                let weak = weak.clone();
-                let sql = sql.clone();
-                alert
-                    .confirm()
-                    .title(if production { "Run on production?" } else { "Run this?" })
-                    .description(format!(
-                        "{}\n\n{}",
-                        if production {
-                            "This connection is tagged Production and the query changes data:"
-                        } else {
-                            "The query changes data:"
-                        },
-                        truncate(&sql, 600)
-                    ))
-                    .ok_text("Run")
-                    .on_ok(move |_, window, cx| {
-                        let sql = (*sql).clone();
-                        weak.update(cx, |tab, cx| tab.execute(sql, window, cx)).ok();
-                        true
-                    })
-            });
-            return;
+        // As the connection's safe mode asks: a confirmation, its password,
+        // or (read only) a refusal of statements that write.
+        let guard = Guard::new(&self.config);
+        let writes = !tm_sql::is_read_only(&sql, dialect);
+        if guard.ask(writes, cx) == Ask::Nothing {
+            return self.execute(sql, window, cx);
         }
-        self.execute(sql, window, cx);
+        let weak = cx.entity().downgrade();
+        let statements = vec![sql];
+        let to_run = statements[0].clone();
+        guard.run(&statements, dialect, writes, "Run", window, cx, move |window, cx| {
+            let sql = to_run.clone();
+            weak.update(cx, |tab, cx| tab.execute(sql, window, cx)).ok();
+        });
     }
 
     fn execute(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {

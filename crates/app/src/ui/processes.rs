@@ -192,6 +192,8 @@ impl Render for ProcessesTab {
         self.drawn = Instant::now();
         let dialect = self.db.dialect();
         let chosen = self.selected(cx).is_some();
+        // Read only (safe mode): the list, without its buttons.
+        let writable = self.db.can_edit();
         let status = match &self.error {
             Some(error) => error.clone(),
             None => {
@@ -249,7 +251,7 @@ impl Render for ProcessesTab {
                             .text_ellipsis()
                             .child(status),
                     )
-                    .when(tm_schema::cancels_queries(dialect), |d| {
+                    .when(writable && tm_schema::cancels_queries(dialect), |d| {
                         d.child(
                             Button::new("cancel-query")
                                 .small()
@@ -258,7 +260,7 @@ impl Render for ProcessesTab {
                                 .on_click(cx.listener(|this, _, window, cx| this.kill(false, window, cx))),
                         )
                     })
-                    .when(tm_schema::ends_sessions(dialect), |d| {
+                    .when(writable && tm_schema::ends_sessions(dialect), |d| {
                         d.child(
                             Button::new("kill-process")
                                 .small()

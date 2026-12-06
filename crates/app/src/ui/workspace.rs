@@ -21,7 +21,9 @@ use gpui_kit::{
     *,
 };
 use super::toast::{Toast, ToastExt as _};
-use tm_core::{Console, ConnectionConfig, Database, Driver, Logged, ObjectInfo, ObjectKind, TableInfo, TableKind, Tag};
+use tm_core::{
+    Ask, Console, ConnectionConfig, Database, Driver, Logged, ObjectInfo, ObjectKind, TableInfo, TableKind, Tag,
+};
 use tm_sql::SchemaTable;
 use tm_store::{Favorite, HistoryEntry, OpenTabs, SavedTab, UiState};
 
@@ -33,6 +35,7 @@ use super::{
     console::ConsolePanel,
     diagram::{DiagramEvent, DiagramTab},
     export,
+    guard::{self, Guard},
     migrate::MigrateTab,
     processes::ProcessesTab,
     users::UsersTab,
@@ -525,6 +528,10 @@ impl Workspace {
     /// ⌘K's extras: a name typed makes a database or a schema, and a
     /// database other than this one can be dropped.
     fn database_options(&self, databases: Vec<String>, cx: &mut Context<Self>) -> picker::Options {
+        // A read-only connection creates and drops nothing.
+        if !self.db.can_edit() {
+            return picker::Options::default();
+        }
         let dialect = self.db.dialect();
         let weak = cx.entity().downgrade();
         let mut creates = Vec::new();
@@ -869,8 +876,29 @@ impl Workspace {
 
     /// Restore from `path`, or from a file the user picks.
     fn restore_from(&mut self, path: Option<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        // A restore writes: safe mode's password comes before it.
+        let guard = Guard::new(&self.config);
+        match guard.ask(true, cx) {
+            Ask::Refuse => return guard::refuse(window, cx),
+            Ask::Password => {
+                let weak = cx.entity().downgrade();
+                guard.unlock(None, "Continue", window, cx, move |window, cx| {
+                    let path = path.clone();
+                    weak.update(cx, |this, cx| this.restore_unlocked(path, true, window, cx)).ok();
+                });
+            }
+            ask => self.restore_unlocked(path, ask == Ask::Confirm, window, cx),
+        }
+    }
+
+    fn restore_unlocked(
+        &mut self,
+        path: Option<std::path::PathBuf>,
+        guarded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let weak = cx.entity().downgrade();
-        let guarded = self.config.tag.is_guarded() || AppState::settings(cx).always_confirm;
         let on_done: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
             weak.update(cx, |this, cx| this.load_tables(cx)).ok();
         });
@@ -885,6 +913,7 @@ impl Workspace {
         weak: WeakEntity<Self>,
         table: TableInfo,
         editable: bool,
+        writable: bool,
         diagram: bool,
         menu: gpui_kit::component::menu::PopupMenu,
     ) -> gpui_kit::component::menu::PopupMenu {
@@ -936,9 +965,11 @@ impl Workspace {
                 })
                 .item(item("Truncate…", |this, table, window, cx| this.destroy(table, false, window, cx)));
         }
-        menu.item(item(if table.kind == TableKind::View { "Drop View…" } else { "Drop Table…" }, |this, table, window, cx| {
-            this.destroy(table, true, window, cx)
-        }))
+        menu.when(writable, |menu| {
+            menu.item(item(if table.kind == TableKind::View { "Drop View…" } else { "Drop Table…" }, |this, table, window, cx| {
+                this.destroy(table, true, window, cx)
+            }))
+        })
     }
 
     /// Fetch every table's columns in the background, for autocomplete.
@@ -1072,8 +1103,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> usize {
         let db = self.db.clone();
-        let tag = self.config.tag;
-        let tab = cx.new(|cx| TableTab::new(db, tag, table, load_now, window, cx));
+        let guard = Guard::new(&self.config);
+        let tab = cx.new(|cx| TableTab::new(db, guard, table, load_now, window, cx));
         // The toolbar counts every table's pending changes; a preview with
         // changes is kept.
         self._subscriptions.push(cx.observe(&tab, |this, tab, cx| {
@@ -1132,6 +1163,10 @@ impl Workspace {
 
     /// The server's users and their privileges, in one tab.
     fn open_users(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.db.can_edit() {
+            window.push_toast(Toast::info("This connection is read only: its safe mode leaves users as they are"), cx);
+            return;
+        }
         if !tm_schema::manages_users(self.db.dialect()) {
             let name = self.config.driver.label();
             window.push_toast(Toast::info(format!("Users are managed here on PostgreSQL and MySQL, not {name}")), cx);
@@ -1331,11 +1366,22 @@ impl Workspace {
         if statements.is_empty() {
             return;
         }
-        let guarded = self.config.tag.is_guarded() || AppState::settings(cx).always_confirm;
         let atomic = self.db.edits_are_atomic();
-        if !guarded && atomic {
-            self.run_commit_all(tabs, statements, window, cx);
-            return;
+        let guard = Guard::new(&self.config);
+        match guard.ask(true, cx) {
+            Ask::Refuse => return guard::refuse(window, cx),
+            Ask::Password => {
+                let weak = cx.entity().downgrade();
+                let to_run = statements.clone();
+                let dialect = self.db.dialect();
+                guard.unlock(Some((&statements, dialect)), "Commit", window, cx, move |window, cx| {
+                    let (tabs, statements) = (tabs.clone(), to_run.clone());
+                    weak.update(cx, |this, cx| this.run_commit_all(tabs, statements, window, cx)).ok();
+                });
+                return;
+            }
+            Ask::Nothing if atomic => return self.run_commit_all(tabs, statements, window, cx),
+            _ => {}
         }
         let title = if self.config.tag.is_guarded() { "Commit to production?" } else { "Commit changes?" };
         let note = (!atomic).then(|| {
@@ -2264,6 +2310,8 @@ impl Workspace {
         let menu_table = table.clone();
         let weak = cx.entity().downgrade();
         let editable = table.kind == TableKind::Table && self.db.can_edit();
+        // Read only (safe mode): nothing to drop either.
+        let writable = self.db.can_edit();
         let diagram = table.kind == TableKind::Table && self.config.driver.has_foreign_keys();
         h_flex()
             .id(("table", ix))
@@ -2304,7 +2352,7 @@ impl Workspace {
                 }
             }))
             .context_menu(move |menu, _, _| {
-                Self::table_menu(weak.clone(), menu_table.clone(), editable, diagram, menu)
+                Self::table_menu(weak.clone(), menu_table.clone(), editable, writable, diagram, menu)
             })
             .into_any_element()
     }

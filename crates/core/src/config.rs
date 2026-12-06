@@ -180,9 +180,15 @@ impl Driver {
     }
 
     /// The inputs the connection form shows, in order: the engine's own,
-    /// then for a server, what to run on connecting and how often to ping.
+    /// how much to ask before running statements, then for a server, what
+    /// to run on connecting and how often to ping.
     pub fn fields(self) -> Vec<FieldSpec> {
         let mut fields = self.engine_fields();
+        fields.push(spec(
+            Field::Option("safe_mode"),
+            "Safe mode",
+            "alert, alert writes, password, password writes, read only or silent",
+        ));
         if !self.is_file_based() && !self.is_cloud_api() {
             fields.push(spec(Field::Option("startup"), "Startup", "Statements run on connecting, as SET …; SET …"));
             // MongoDB's driver keeps its own connections alive.

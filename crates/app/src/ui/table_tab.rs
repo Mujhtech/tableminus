@@ -20,7 +20,7 @@ use gpui_kit::{
     *,
 };
 use super::toast::{Toast, ToastExt as _};
-use tm_core::{ColumnInfo, Database, Dialect, ForeignKey, TableInfo, TableKind, Tag, Value};
+use tm_core::{Ask, ColumnInfo, Database, Dialect, ForeignKey, TableInfo, TableKind, Value};
 use tm_schema::TypeKind;
 use tm_edit::{Cell, ChangeSet, Pending, Target};
 use tm_export::Format;
@@ -34,6 +34,7 @@ use super::{
     export::{self, ExportSource, WholeTable},
     filter_bar::{FilterBar, FilterBarEvent},
     grid::{Choice, ChoicesFn, DataCells as _, FollowHandler, MenuIn, NewRowHandler, ResultGrid, SortHandler},
+    guard::{self, Guard},
     lookup::Lookup,
     inspector::{Inspector, Subject},
     import,
@@ -57,7 +58,8 @@ enum Mode {
 
 pub struct TableTab {
     db: Arc<dyn Database>,
-    tag: Tag,
+    /// The connection's safe mode, for imports.
+    guard: Guard,
     pub table: TableInfo,
     focus_handle: FocusHandle,
     mode: Mode,
@@ -92,7 +94,7 @@ impl TableTab {
     /// false when first shown (a tab reopened behind another).
     pub fn new(
         db: Arc<dyn Database>,
-        tag: Tag,
+        guard: Guard,
         table: TableInfo,
         load_now: bool,
         window: &mut Window,
@@ -175,7 +177,7 @@ impl TableTab {
         ];
         let mut this = Self {
             db,
-            tag,
+            guard,
             table,
             focus_handle: cx.focus_handle(),
             mode: Mode::Data,
@@ -988,23 +990,49 @@ impl TableTab {
         export::save_to(source, format, all, path, window, cx);
     }
 
+    /// Imports write: what safe mode asks comes first. `go` gets whether
+    /// to confirm the rows before they're written.
+    fn guarded(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        go: impl Fn(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        match self.guard.ask(true, cx) {
+            Ask::Refuse => guard::refuse(window, cx),
+            Ask::Password => {
+                let weak = cx.entity().downgrade();
+                self.guard.clone().unlock(None, "Continue", window, cx, move |window, cx| {
+                    weak.update(cx, |tab, cx| go(tab, true, window, cx)).ok();
+                });
+            }
+            ask => go(self, ask == Ask::Confirm, window, cx),
+        }
+    }
+
     /// The import dialog for a file, skipping the file prompt (debug scripts).
     pub(super) fn import_file(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.guarded(window, cx, move |tab, confirm, window, cx| tab.import_file_now(path.clone(), confirm, window, cx));
+    }
+
+    fn import_file_now(&mut self, path: std::path::PathBuf, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.entity().downgrade();
         let on_done: import::Done = Rc::new(move |_, cx| {
             weak.update(cx, |tab, cx| tab.load(false, cx)).ok();
         });
-        let confirm = self.tag.is_guarded() || AppState::settings(cx).always_confirm;
         let (db, table) = (self.db.clone(), self.table.clone());
         import::open_file(db, table, self.columns.clone(), path, confirm, on_done, window, cx);
     }
 
     fn import_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.guarded(window, cx, |tab, confirm, window, cx| tab.import_csv_now(confirm, window, cx));
+    }
+
+    fn import_csv_now(&mut self, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.entity().downgrade();
         let on_done: import::Done = Rc::new(move |_, cx| {
             weak.update(cx, |tab, cx| tab.load(false, cx)).ok();
         });
-        let confirm = self.tag.is_guarded() || AppState::settings(cx).always_confirm;
         let (db, table) = (self.db.clone(), self.table.clone());
         if !self.columns.is_empty() {
             import::open(db, table, self.columns.clone(), confirm, on_done, window, cx);
