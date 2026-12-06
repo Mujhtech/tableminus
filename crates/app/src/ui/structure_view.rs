@@ -21,7 +21,7 @@ use gpui_kit::{
 };
 use super::actions::{Commit, DeleteRows, InsertRow};
 use super::toast::{Toast, ToastExt as _};
-use tm_core::{Database, QueryResult, TableInfo, TableKind, TableStats, TableStructure, Value};
+use tm_core::{Database, Dialect, QueryResult, TableInfo, TableKind, TableStats, TableStructure, Value};
 
 use super::{
     column_editor::ColumnEditor,
@@ -258,6 +258,7 @@ impl StructureView {
         match self.section {
             Section::Columns => self.columns.update(cx, |editor, cx| editor.add_column(window, cx)),
             Section::Indexes => self.new_index(window, cx),
+            Section::ForeignKeys => self.new_foreign_key(window, cx),
             _ => {}
         }
     }
@@ -269,6 +270,7 @@ impl StructureView {
         match self.section {
             Section::Columns => self.columns.update(cx, |editor, cx| editor.delete_selected(cx)),
             Section::Indexes => self.drop_index(window, cx),
+            Section::ForeignKeys => self.drop_foreign_key(window, cx),
             _ => {}
         }
     }
@@ -320,36 +322,49 @@ impl StructureView {
         }
         let dialect = self.db.dialect();
         match tm_schema::alter_table(dialect, &self.table, &changes) {
-            Ok(statements) => self.confirm_and_run("Apply structure changes?", statements, false, window, cx),
+            Ok(statements) => self.confirm_and_run("Apply structure changes?", statements, false, false, window, cx),
             Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
         }
     }
 
+    /// `rebuild`: the statements make a SQLite table again, which runs with
+    /// its foreign keys off.
     fn confirm_and_run(
         &mut self,
         title: &'static str,
         statements: Vec<String>,
         danger: bool,
+        rebuild: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let weak = cx.entity().downgrade();
-        let note = (!statements.is_empty() && !self.db.edits_are_atomic())
-            .then(|| "These run one at a time; if one fails, the ones before it stay applied.".into());
+        let note = if rebuild {
+            Some("SQLite can't change a table's keys: it makes the table again, rows, indexes and triggers included.".into())
+        } else {
+            (!statements.is_empty() && !self.db.edits_are_atomic())
+                .then(|| "These run one at a time; if one fails, the ones before it stay applied.".into())
+        };
         let to_run = statements.clone();
-        // The one dangerous change here is dropping an index: its button says so.
+        // The dangerous changes here drop an index or a key: their buttons say so.
         let ok = if danger { "Drop" } else { "Apply" };
         sql_dialog::confirm(window, cx, title, note, &statements, self.db.dialect(), ok, danger, move |window, cx| {
             let statements = to_run.clone();
-            weak.update(cx, |this, cx| this.run(statements, window, cx)).ok();
+            weak.update(cx, |this, cx| this.run(statements, rebuild, window, cx)).ok();
         });
     }
 
-    fn run(&mut self, statements: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn run(&mut self, statements: Vec<String>, rebuild: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.applying = true;
         cx.notify();
         let db = self.db.clone();
-        let task = cx.background_spawn(async move { sql_dialog::run_batch(db.as_ref(), &statements) });
+        let task = cx.background_spawn(async move {
+            if rebuild {
+                sql_dialog::run_rebuild(db.as_ref(), &statements)
+            } else {
+                sql_dialog::run_batch(db.as_ref(), &statements)
+            }
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
@@ -405,7 +420,7 @@ impl StructureView {
                         Ok(statement) => {
                             window.close_dialog(cx);
                             weak.update(cx, |this, cx| {
-                                this.confirm_and_run("Create index?", vec![statement], false, window, cx)
+                                this.confirm_and_run("Create index?", vec![statement], false, false, window, cx)
                             })
                             .ok();
                         }
@@ -470,7 +485,73 @@ impl StructureView {
             tm_schema::drop_index(self.db.dialect(), &self.table, &index.name)
         };
         match statement {
-            Ok(statement) => self.confirm_and_run("Drop index?", vec![statement], true, window, cx),
+            Ok(statement) => self.confirm_and_run("Drop index?", vec![statement], true, false, window, cx),
+            Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
+        }
+    }
+
+    /// What SQLite makes the table again from: its DDL, columns and triggers.
+    fn rebuild_parts(&self) -> (Option<String>, Vec<String>, Vec<String>) {
+        let s = &self.structure;
+        let columns = s.columns.iter().map(|c| c.name.clone()).collect();
+        let triggers = s.triggers.iter().filter_map(|t| t.definition.clone()).collect();
+        (s.ddl.clone(), columns, triggers)
+    }
+
+    fn new_foreign_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialect = self.db.dialect();
+        if !tm_schema::alters_foreign_keys(dialect) {
+            let reason = match dialect {
+                Dialect::DuckDb => "DuckDB sets foreign keys only as it creates a table",
+                _ => "This database has no foreign keys",
+            };
+            window.push_toast(Toast::info(reason), cx);
+            return;
+        }
+        let columns = self.structure.columns.iter().map(|c| c.name.clone()).collect();
+        let keyed = self.structure.foreign_keys.iter().flat_map(|k| k.columns.clone()).collect();
+        let (weak, table) = (cx.entity().downgrade(), self.table.clone());
+        super::foreign_key::open(
+            self.db.clone(),
+            self.table.clone(),
+            columns,
+            keyed,
+            move |key, window, cx| {
+                weak.update(cx, |this, cx| {
+                    let (ddl, columns, triggers) = this.rebuild_parts();
+                    let rebuild = ddl.as_deref().map(|ddl| tm_schema::Rebuild { ddl, columns: &columns, triggers: &triggers });
+                    match tm_schema::add_foreign_key(dialect, &table, &key, rebuild.as_ref()) {
+                        Ok(statements) => {
+                            let sqlite = dialect == Dialect::Sqlite;
+                            this.confirm_and_run("Add foreign key?", statements, false, sqlite, window, cx)
+                        }
+                        Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
+                    }
+                })
+                .ok();
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn drop_foreign_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.grid.read(cx);
+        let Some(row) = state.selected_row().or_else(|| state.selected_cell().map(|(r, _)| r)) else {
+            window.push_toast(Toast::info("Select a foreign key first"), cx);
+            return;
+        };
+        let Some(key) = self.structure.foreign_keys.get(row).cloned() else {
+            return;
+        };
+        let dialect = self.db.dialect();
+        let (ddl, columns, triggers) = self.rebuild_parts();
+        let rebuild = ddl.as_deref().map(|ddl| tm_schema::Rebuild { ddl, columns: &columns, triggers: &triggers });
+        match tm_schema::drop_foreign_key(dialect, &self.table, &key, rebuild.as_ref()) {
+            Ok(statements) => {
+                let sqlite = dialect == Dialect::Sqlite;
+                self.confirm_and_run("Drop foreign key?", statements, true, sqlite, window, cx)
+            }
             Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
         }
     }
@@ -551,6 +632,29 @@ impl StructureView {
                             .tooltip_with_action("Drop the selected index", &DeleteRows, Some("TableTab"))
                             .disabled(self.structure.indexes.is_empty())
                             .on_click(cx.listener(|this, _, window, cx| this.drop_index(window, cx))),
+                    )
+                    .into_any_element(),
+            ),
+            Section::ForeignKeys if editable && tm_schema::alters_foreign_keys(self.db.dialect()) => Some(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("add-foreign-key")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .label("Foreign Key")
+                            .tooltip_with_action("Add a foreign key", &InsertRow, Some("TableTab"))
+                            .on_click(cx.listener(|this, _, window, cx| this.new_foreign_key(window, cx))),
+                    )
+                    .child(
+                        Button::new("drop-foreign-key")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Minus)
+                            .tooltip_with_action("Drop the selected foreign key", &DeleteRows, Some("TableTab"))
+                            .disabled(self.structure.foreign_keys.is_empty())
+                            .on_click(cx.listener(|this, _, window, cx| this.drop_foreign_key(window, cx))),
                     )
                     .into_any_element(),
             ),

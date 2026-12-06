@@ -14,6 +14,7 @@ mod diagram;
 mod empty;
 mod export;
 mod filter_bar;
+mod foreign_key;
 mod grid;
 mod import;
 mod migrate;

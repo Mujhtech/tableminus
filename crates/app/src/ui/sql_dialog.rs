@@ -116,6 +116,24 @@ pub fn run_batch(db: &dyn Database, statements: &[String]) -> Result<u64> {
     Ok(affected)
 }
 
+/// A SQLite table made again: its `DROP TABLE` mustn't act on the rows that
+/// reference it, so foreign keys are off while it runs (a pragma a
+/// transaction ignores), then as they were.
+pub fn run_rebuild(db: &dyn Database, statements: &[String]) -> Result<u64> {
+    let enforced = db
+        .execute("PRAGMA foreign_keys")
+        .is_ok_and(|result| result.rows.first().and_then(|row| row.first()) == Some(&tm_core::Value::Int(1)));
+    if enforced {
+        db.execute("PRAGMA foreign_keys = OFF")?;
+    }
+    let result = run_batch(db, statements);
+    if enforced {
+        let restored = db.execute("PRAGMA foreign_keys = ON");
+        return result.and_then(|n| restored.map(|_| n));
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::script;
