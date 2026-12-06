@@ -23,7 +23,7 @@ use tm_store::{AgentChanges, AgentSettings};
 
 use super::toast::{Toast, ToastExt as _};
 use crate::{
-    agents::{self, Activity, AgentEntry, CallEntry, CallState},
+    agents::{self, Activity, AgentEntry, CallEntry, CallState, Reply},
     state::AppState,
 };
 
@@ -84,9 +84,9 @@ impl AgentsView {
         window.push_toast(Toast::success(format!("Copied {what}")), cx);
     }
 
-    fn answer(&mut self, call: u64, allow: bool, cx: &mut Context<Self>) {
+    fn answer(&mut self, call: u64, reply: Reply, cx: &mut Context<Self>) {
         self.activity.update(cx, |activity, cx| {
-            activity.answer(call, allow);
+            activity.answer(call, reply);
             cx.notify();
         });
     }
@@ -291,7 +291,29 @@ impl AgentsView {
                                     this.child(div().text_xs().text_color(theme.muted_foreground).child(entry.agent.version.clone()))
                                 }),
                         )
-                        .child(div().text_xs().text_color(color).child(status)),
+                        .child(div().text_xs().text_color(color).child(status))
+                        .when(!entry.allowed.is_empty(), |this| {
+                            let session = entry.agent.session.clone();
+                            this.child(
+                                h_flex()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(theme.warning)
+                                    .child(Icon::new(IconName::Pencil).xsmall())
+                                    .child(div().truncate().child(format!("May change {}", entry.allowed.join(", "))))
+                                    .child(
+                                        Button::new(("agent-revoke", ix))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::X)
+                                            .tooltip("Ask again before its changes")
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                agents::revoke(&session, cx);
+                                            }),
+                                    ),
+                            )
+                        }),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.agent = if this.agent.as_deref() == Some(session.as_str()) { None } else { Some(session.clone()) };
@@ -338,7 +360,7 @@ impl AgentsView {
             .filter(|c| self.agent.as_deref().is_none_or(|s| c.call.session == s))
             .take(SHOWN)
             .collect();
-        let asking: Vec<&CallEntry> = shown.iter().copied().filter(|c| matches!(c.state, CallState::Asking(_))).collect();
+        let asking: Vec<&CallEntry> = shown.iter().copied().filter(|c| matches!(c.state, CallState::Asking { .. })).collect();
         let selected = self.selected.and_then(|id| activity.calls.iter().find(|c| c.call.id == id));
         let empty = activity.calls.is_empty();
         v_flex()
@@ -401,6 +423,8 @@ impl AgentsView {
         let theme = cx.theme();
         let id = entry.call.id;
         let production = entry.call.tag.is_guarded();
+        let for_session = matches!(entry.state, CallState::Asking { for_session: true, .. });
+        let connection = entry.call.connection.clone().unwrap_or_default();
         v_flex()
             .flex_shrink_0()
             .mx_3()
@@ -452,14 +476,24 @@ impl AgentsView {
                             .small()
                             .outline()
                             .label("Decline")
-                            .on_click(cx.listener(move |this, _, _, cx| this.answer(id, false, cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| this.answer(id, Reply::Decline, cx))),
                     )
+                    .when(for_session, |this| {
+                        this.child(
+                            Button::new(("ask-session", id as usize))
+                                .small()
+                                .outline()
+                                .label("Allow for Session")
+                                .tooltip(format!("Allow {}'s changes on {connection} until it disconnects", entry.agent))
+                                .on_click(cx.listener(move |this, _, _, cx| this.answer(id, Reply::ForSession, cx))),
+                        )
+                    })
                     .child(
                         Button::new(("ask-allow", id as usize))
                             .small()
                             .map(|b| if production { b.danger() } else { b.primary() })
                             .label(if production { "Allow on Production" } else { "Allow" })
-                            .on_click(cx.listener(move |this, _, _, cx| this.answer(id, true, cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| this.answer(id, Reply::Allow, cx))),
                     ),
             )
             .into_any_element()
@@ -599,7 +633,7 @@ impl AgentsView {
                     .py_2()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(if matches!(entry.state, CallState::Asking(_)) { "Waiting for you to allow it." } else { "Running…" })
+                    .child(if matches!(entry.state, CallState::Asking { .. }) { "Waiting for you to allow it." } else { "Running…" })
                     .into_any_element(),
                 Some(outcome) if !outcome.ok => div()
                     .id("details-error")
@@ -637,7 +671,7 @@ fn agent_status(activity: &Activity, entry: &AgentEntry, cx: &App) -> (String, H
     if entry.gone {
         return ("Disconnected".into(), theme.muted_foreground);
     }
-    if activity.calls.iter().any(|c| c.call.session == session && matches!(c.state, CallState::Asking(_))) {
+    if activity.calls.iter().any(|c| c.call.session == session && matches!(c.state, CallState::Asking { .. })) {
         return ("Waiting for you".into(), theme.warning);
     }
     if activity.busy(session) {
@@ -665,7 +699,7 @@ fn call_status(entry: &CallEntry, cx: &App) -> AnyElement {
             .child(Spinner::new().xsmall().color(theme.primary))
             .child(format!("{} s", entry.started.elapsed().unwrap_or_default().as_secs()))
             .into_any_element(),
-        CallState::Asking(_) => line(Some(Icon::new(IconName::Hourglass).xsmall()), "Waiting for you".into(), theme.warning),
+        CallState::Asking { .. } => line(Some(Icon::new(IconName::Hourglass).xsmall()), "Waiting for you".into(), theme.warning),
         CallState::Done(Outcome { ok: false, .. }) => {
             line(Some(Icon::new(IconName::CircleX).xsmall()), "Failed".into(), theme.danger)
         }

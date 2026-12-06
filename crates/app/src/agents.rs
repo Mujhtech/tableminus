@@ -4,7 +4,7 @@
 //! Activity window shows as it happens.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, mpsc},
     time::{Duration, SystemTime},
 };
@@ -52,6 +52,8 @@ pub struct AgentEntry {
     pub calls: usize,
     /// It ended its session, or the server stopped.
     pub gone: bool,
+    /// Connections it may change without asking, until it disconnects.
+    pub allowed: Vec<String>,
 }
 
 pub struct CallEntry {
@@ -64,9 +66,20 @@ pub struct CallEntry {
 
 pub enum CallState {
     Running,
-    /// Waiting for the user to allow it.
-    Asking(mpsc::Sender<bool>),
+    /// Waiting for the user to allow it; `for_session` when allowing its
+    /// agent's changes for the rest of the session may be offered.
+    Asking { reply: mpsc::Sender<Reply>, for_session: bool },
     Done(Outcome),
+}
+
+/// The user's answer to a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Decline,
+    Allow,
+    /// This one, and the agent's next changes on the same connection
+    /// until it disconnects.
+    ForSession,
 }
 
 impl CallState {
@@ -78,7 +91,7 @@ impl CallState {
 /// From the server's threads to the app's.
 enum Message {
     Event(Event),
-    Ask { call: u64, reply: mpsc::Sender<bool> },
+    Ask { call: u64, reply: mpsc::Sender<Reply>, for_session: bool },
 }
 
 impl Activity {
@@ -87,11 +100,12 @@ impl Activity {
         match message {
             Message::Event(Event::Connected(agent)) => {
                 self.agents.retain(|a| a.agent.session != agent.session);
-                self.agents.insert(0, AgentEntry { agent, since: now, last: now, calls: 0, gone: false });
+                self.agents.insert(0, AgentEntry { agent, since: now, last: now, calls: 0, gone: false, allowed: Vec::new() });
             }
             Message::Event(Event::Disconnected { session }) => {
                 if let Some(entry) = self.agents.iter_mut().find(|a| a.agent.session == session) {
                     entry.gone = true;
+                    entry.allowed.clear();
                 }
             }
             Message::Event(Event::Started(call)) => {
@@ -113,10 +127,10 @@ impl Activity {
                     entry.state = CallState::Done(outcome);
                 }
             }
-            Message::Ask { call, reply } => match self.call_mut(call) {
-                Some(entry) => entry.state = CallState::Asking(reply),
+            Message::Ask { call, reply, for_session } => match self.call_mut(call) {
+                Some(entry) => entry.state = CallState::Asking { reply, for_session },
                 None => {
-                    reply.send(false).ok();
+                    reply.send(Reply::Decline).ok();
                 }
             },
         }
@@ -127,18 +141,27 @@ impl Activity {
     }
 
     /// Allow or decline a change an agent asked to make.
-    pub fn answer(&mut self, call: u64, allow: bool) {
-        if let Some(entry) = self.call_mut(call)
-            && let CallState::Asking(reply) = &entry.state
+    pub fn answer(&mut self, call: u64, answer: Reply) {
+        let Some(entry) = self.call_mut(call) else {
+            return;
+        };
+        let CallState::Asking { reply, for_session } = &entry.state else {
+            return;
+        };
+        reply.send(answer).ok();
+        let remembered = (answer == Reply::ForSession && *for_session).then(|| entry.call.session.clone()).zip(entry.call.connection.clone());
+        entry.state = CallState::Running;
+        if let Some((session, connection)) = remembered
+            && let Some(agent) = self.agents.iter_mut().find(|a| a.agent.session == session)
+            && !agent.allowed.contains(&connection)
         {
-            reply.send(allow).ok();
-            entry.state = CallState::Running;
+            agent.allowed.push(connection);
         }
     }
 
     /// Calls waiting for the user.
     pub fn asking(&self) -> usize {
-        self.calls.iter().filter(|c| matches!(c.state, CallState::Asking(_))).count()
+        self.calls.iter().filter(|c| matches!(c.state, CallState::Asking { .. })).count()
     }
 
     /// Agents with a session, and whether any is busy.
@@ -168,6 +191,8 @@ struct AppHost {
     /// Connections opened for agents, by connection id.
     own: Mutex<HashMap<u64, Arc<dyn Database>>>,
     changes: Mutex<AgentChanges>,
+    /// Sessions and the connections they may change without asking.
+    allowed: Mutex<HashSet<(String, String)>>,
 }
 
 impl tm_mcp::Host for AppHost {
@@ -220,16 +245,34 @@ impl tm_mcp::Host for AppHost {
             AgentChanges::Allow if ask == tm_core::Ask::Nothing => return Ok(()),
             _ => {}
         }
+        // Allowed for the session: not on Production, nor where safe mode
+        // asks for the password.
+        let key = (call.session.clone(), config.name.clone());
+        let for_session = !config.tag.is_guarded() && ask != tm_core::Ask::Password;
+        if for_session && self.allowed.lock().unwrap().contains(&key) {
+            return Ok(());
+        }
         let (reply, answer) = mpsc::channel();
-        self.messages.try_send(Message::Ask { call: call.id, reply }).map_err(|_| "TableMinus is closing.".to_string())?;
+        self.messages
+            .try_send(Message::Ask { call: call.id, reply, for_session })
+            .map_err(|_| "TableMinus is closing.".to_string())?;
         match answer.recv_timeout(ASK_TIMEOUT) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err("The user declined to run this statement.".into()),
+            Ok(Reply::Allow) => Ok(()),
+            Ok(Reply::ForSession) => {
+                if for_session {
+                    self.allowed.lock().unwrap().insert(key);
+                }
+                Ok(())
+            }
+            Ok(Reply::Decline) => Err("The user declined to run this statement.".into()),
             Err(_) => Err("No one answered in TableMinus within two minutes, so the statement didn't run.".into()),
         }
     }
 
     fn event(&self, event: Event) {
+        if let Event::Disconnected { session } = &event {
+            self.allowed.lock().unwrap().retain(|(s, _)| s != session);
+        }
         self.messages.try_send(Message::Event(event)).ok();
     }
 }
@@ -243,6 +286,7 @@ pub fn init(cx: &mut App) {
         open: Mutex::default(),
         own: Mutex::default(),
         changes: Mutex::new(AppState::settings(cx).agents.changes),
+        allowed: Mutex::default(),
     });
     let activity = cx.new(|_| Activity::default());
     cx.set_global(Agents { activity, host, server: None, next_token: 1 });
@@ -310,6 +354,18 @@ pub fn closed(token: u64, cx: &mut App) {
     cx.global::<Agents>().host.open.lock().unwrap().remove(&token);
 }
 
+/// Ask again before the session's changes: the agent's allowance ends.
+pub fn revoke(session: &str, cx: &mut App) {
+    let agents = cx.global::<Agents>();
+    agents.host.allowed.lock().unwrap().retain(|(s, _)| s != session);
+    agents.activity.clone().update(cx, |activity, cx| {
+        if let Some(agent) = activity.agents.iter_mut().find(|a| a.agent.session == session) {
+            agent.allowed.clear();
+        }
+        cx.notify();
+    });
+}
+
 pub fn activity(cx: &App) -> Entity<Activity> {
     cx.global::<Agents>().activity.clone()
 }
@@ -339,14 +395,22 @@ mod tests {
         activity.receive(Message::Event(Event::Started(call(1, true))));
         assert_eq!((activity.connected(), activity.calls[0].agent.as_str()), ((1, true), "claude-code"));
         let (reply, answer) = mpsc::channel();
-        activity.receive(Message::Ask { call: 1, reply });
+        activity.receive(Message::Ask { call: 1, reply, for_session: true });
         assert_eq!(activity.asking(), 1);
-        activity.answer(1, false);
-        assert_eq!((answer.recv().unwrap(), activity.asking()), (false, 0));
+        activity.answer(1, Reply::Decline);
+        assert_eq!((answer.recv().unwrap(), activity.asking()), (Reply::Decline, 0));
         // Asked about a call it doesn't know: declined at once.
         let (reply, answer) = mpsc::channel();
-        activity.receive(Message::Ask { call: 9, reply });
-        assert!(!answer.recv().unwrap());
+        activity.receive(Message::Ask { call: 9, reply, for_session: true });
+        assert_eq!(answer.recv().unwrap(), Reply::Decline);
+        // Allowed for the session: the agent may change that connection.
+        activity.receive(Message::Event(Event::Started(call(2, true))));
+        let (reply, answer) = mpsc::channel();
+        activity.receive(Message::Ask { call: 2, reply, for_session: true });
+        activity.answer(2, Reply::ForSession);
+        assert_eq!((answer.recv().unwrap(), activity.agents[0].allowed.clone()), (Reply::ForSession, vec!["Shop".to_string()]));
+        let outcome = Outcome { ok: true, summary: "1 row changed".into(), elapsed: Duration::ZERO, preview: None };
+        activity.receive(Message::Event(Event::Finished { call: 2, outcome }));
         let outcome = Outcome { ok: false, summary: "declined".into(), elapsed: Duration::ZERO, preview: None };
         activity.receive(Message::Event(Event::Finished { call: 1, outcome }));
         assert!(!activity.busy("s1"));
