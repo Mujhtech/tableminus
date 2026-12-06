@@ -14,7 +14,7 @@ use gpui_kit::{
         h_flex,
         input::{Input, InputEvent, InputState},
         v_flex,
-        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         table::{Column, DataTable, TableDelegate, TableState},
     },
     prelude::FluentBuilder as _,
@@ -26,7 +26,7 @@ use tm_schema::TypeKind;
 
 use super::actions::{
     CancelCellEdit, NextCell, PrevCell, CopyRowsJson, CopyRowsSql, CopyRowsTsv, DeleteRows, DuplicateRow, SetDefault, SetEmpty,
-    SetNull,
+    SetNull, FilterByValue, FilterContainingValue, FilterExcludingValue,
 };
 
 /// One entry in a cell's menu of values.
@@ -843,6 +843,8 @@ impl TableDelegate for ResultGrid {
             .current(row_ix, col_ix)
             .is_some_and(|v| v.is_numeric());
         div()
+            // Each cell's own, for its menu's state.
+            .id(("cell", row_ix * 10_000 + col_ix))
             .size_full()
             .px_2()
             .flex()
@@ -886,6 +888,22 @@ impl TableDelegate for ResultGrid {
                     div().flex_shrink_0().opacity(0.).group_hover(ROW_GROUP, |s| s.opacity(1.)).child(menu),
                 )
             })
+            // The table's own menu opens only for a row, not a cell, when
+            // cells are selectable: each cell opens it, on itself selected.
+            .context_menu({
+                let state = cx.entity().downgrade();
+                move |menu, window, cx| {
+                    let Some(state) = state.upgrade() else {
+                        return menu;
+                    };
+                    state.update(cx, |state, cx| {
+                        state.set_selected_cell(row_ix, col_ix, cx);
+                        // Its actions go to the grid, wherever focus was.
+                        let menu = menu.action_context(state.focus_handle(cx));
+                        state.delegate_mut().context_menu(row_ix, menu, window, cx)
+                    })
+                }
+            })
             .into_any_element()
     }
 
@@ -903,6 +921,15 @@ impl TableDelegate for ResultGrid {
                 .separator()
                 .menu("Duplicate Row", Box::new(DuplicateRow))
                 .menu("Delete Row", Box::new(DeleteRows))
+                .separator()
+        } else {
+            menu
+        };
+        // Table data, which the server filters (its grid sorts there too).
+        let menu = if self.server_sort.is_some() {
+            menu.menu("Filter by This Value", Box::new(FilterByValue))
+                .menu("Filter Excluding This Value", Box::new(FilterExcludingValue))
+                .menu("Filter Containing This Value", Box::new(FilterContainingValue))
                 .separator()
         } else {
             menu

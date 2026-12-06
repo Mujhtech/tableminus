@@ -23,6 +23,7 @@ use tm_core::{ColumnInfo, Database, Dialect, ForeignKey, TableInfo, TableKind, T
 use tm_schema::TypeKind;
 use tm_edit::{Cell, ChangeSet, Pending, Target};
 use tm_export::Format;
+use tm_sql::Operator;
 
 /// The table's foreign keys, shared with its grid's menus of values.
 type Lookups = Rc<std::cell::RefCell<Vec<ForeignKey>>>;
@@ -399,6 +400,26 @@ impl TableTab {
             table: fk.ref_table.clone(),
             condition: parts.join(" AND "),
         });
+    }
+
+    /// A quick filter on the selected cell (a cell's menu selects it): rows
+    /// with its value (`IS NULL` for NULL), without it, or containing it.
+    fn quick_filter(&mut self, op: Operator, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.data.read(cx);
+        let Some((row, col)) = state.selected_cell() else {
+            return;
+        };
+        let grid = state.delegate();
+        let (Some(column), Some(value)) = (grid.columns.get(col).cloned(), grid.current(row, col)) else {
+            return;
+        };
+        let (op, text) = match (op, &value) {
+            (Operator::Eq, Value::Null) => (Operator::IsNull, String::new()),
+            (_, Value::Null) => (Operator::IsNotNull, String::new()),
+            (op, value) => (op, value.to_string()),
+        };
+        self.filter.update(cx, |bar, cx| bar.add_filter(&column, op, &text, window, cx));
+        self.apply_filter(window, cx);
     }
 
     /// Show the rows matching `condition`, replacing the current filter.
@@ -1053,6 +1074,13 @@ impl Render for TableTab {
                 export::open_dialog(this.export_source(None, cx), window, cx)
             }))
             .on_action(cx.listener(|this, _: &AddFilter, window, cx| this.add_filter(window, cx)))
+            .on_action(cx.listener(|this, _: &FilterByValue, window, cx| this.quick_filter(Operator::Eq, window, cx)))
+            .on_action(cx.listener(|this, _: &FilterExcludingValue, window, cx| {
+                this.quick_filter(Operator::NotEq, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FilterContainingValue, window, cx| {
+                this.quick_filter(Operator::Contains, window, cx)
+            }))
             .when(self.mode == Mode::Data, |d| d.child(self.filter.clone()))
             .child(
                 h_flex()

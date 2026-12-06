@@ -255,6 +255,12 @@ impl AppView {
                         dev::hover(at, window, cx);
                     })
                     .is_ok()
+                } else if let Some(at) = step.strip_prefix("rclick:") {
+                    cx.update(|window, cx| {
+                        dev::draw(window, cx);
+                        dev::right_click(at, window, cx);
+                    })
+                    .is_ok()
                 } else if let Some(at) = step.strip_prefix("dblclick:") {
                     cx.update(|window, cx| {
                         dev::draw(window, cx);

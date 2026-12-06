@@ -91,6 +91,11 @@ actions!(
         ExportData,
         /// Add a column filter row.
         AddFilter,
+        /// Quick filters from a cell's menu: rows with its value, without
+        /// it, or containing it.
+        FilterByValue,
+        FilterExcludingValue,
+        FilterContainingValue,
     ]
 );
 

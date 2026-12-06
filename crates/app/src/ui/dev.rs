@@ -11,7 +11,8 @@
 //!   `type:TEXT` types into what has focus, `key:KEYS` presses keys
 //!   (`key:enter`, `key:cmd-enter`, `key:down down`), and `click:X,Y`
 //!   clicks at a point of the window, in points from its top left
-//!   (`dblclick:X,Y` double-clicks; `click-other:X,Y` clicks in the first
+//!   (`dblclick:X,Y` double-clicks, `rclick:X,Y` right-clicks for a context
+//!   menu; `click-other:X,Y` clicks in the first
 //!   other window, such as Preferences; `hover:X,Y` only moves there, for
 //!   a tooltip; `drag:X,Y,X2,Y2` presses at one point and lets go at the
 //!   other, and `timed-drag:X,Y,X2,Y2` does so drawing a frame per move
@@ -111,12 +112,17 @@ pub fn press(keys: &str, window: &mut Window, cx: &mut App) {
 /// Click at `X,Y`, in points from the window's top left. Only the window
 /// sees it: the pointer does not move.
 pub fn click(at: &str, window: &mut Window, cx: &mut App) {
-    click_times(at, 1, window, cx);
+    click_times(at, 1, MouseButton::Left, window, cx);
+}
+
+/// A right click at a point, for a context menu.
+pub fn right_click(at: &str, window: &mut Window, cx: &mut App) {
+    click_times(at, 1, MouseButton::Right, window, cx);
 }
 
 /// Two clicks at a point, the second counted as a double-click.
 pub fn double_click(at: &str, window: &mut Window, cx: &mut App) {
-    click_times(at, 2, window, cx);
+    click_times(at, 2, MouseButton::Left, window, cx);
 }
 
 /// `X,Y` in points, from the window's top left.
@@ -271,7 +277,7 @@ pub fn scroll(at: &str, platform: bool, window: &mut Window, cx: &mut App) {
     window.dispatch_event(PlatformInput::Scroll(event), cx);
 }
 
-fn click_times(at: &str, times: usize, window: &mut Window, cx: &mut App) {
+fn click_times(at: &str, times: usize, button: MouseButton, window: &mut Window, cx: &mut App) {
     let Some(position) = position(at) else {
         return;
     };
@@ -280,13 +286,13 @@ fn click_times(at: &str, times: usize, window: &mut Window, cx: &mut App) {
     for click_count in 1..=times {
         let events = [
             PlatformInput::MouseDown(MouseDownEvent {
-                button: MouseButton::Left,
+                button,
                 position,
                 modifiers,
                 click_count,
                 first_mouse: false,
             }),
-            PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count }),
+            PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }),
         ];
         for event in events {
             window.dispatch_event(event, cx);

@@ -187,6 +187,17 @@ impl FilterBar {
         cx.notify();
     }
 
+    /// A filter row set to `column`, `op` and `value` (a cell's quick filter).
+    pub fn add_filter(&mut self, column: &str, op: Operator, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_row(Some(column), window, cx);
+        let Some(row) = self.rows.last() else {
+            return;
+        };
+        let op_ix = Operator::ALL.iter().position(|o| *o == op).unwrap_or(0);
+        row.op.update(cx, |select, cx| select.set_selected_index(Some(IndexPath::default().row(op_ix)), window, cx));
+        row.value.update(cx, |input, cx| input.set_value(value.to_string(), window, cx));
+    }
+
     fn remove_row(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.rows.len() {
             self.rows.remove(ix);
