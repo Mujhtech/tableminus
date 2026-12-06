@@ -97,9 +97,10 @@ fn transactional_ddl(dialect: Dialect) -> bool {
 
 /// Run a batch of structure changes: in one transaction where DDL can be
 /// rolled back, otherwise one at a time, saying how far it got on error.
+/// One statement runs alone: some (`CREATE DATABASE`) refuse a transaction.
 /// Blocking; call from a background task.
 pub fn run_batch(db: &dyn Database, statements: &[String]) -> Result<u64> {
-    if transactional_ddl(db.dialect()) {
+    if statements.len() > 1 && transactional_ddl(db.dialect()) {
         return db.execute_in_transaction(statements);
     }
     let mut affected = 0;

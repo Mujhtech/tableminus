@@ -469,11 +469,12 @@ impl Workspace {
     /// ⌘K: list the server's databases and reconnect to the one picked.
     fn database_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let db = self.db.clone();
+        let dialect = db.dialect();
         let task = cx.background_spawn(async move { db.databases() });
         cx.spawn_in(window, async move |this, cx| {
             let databases = task.await;
             this.update_in(cx, |this, window, cx| match databases {
-                Ok(databases) if !databases.is_empty() => {
+                Ok(databases) if !databases.is_empty() || tm_schema::creates_schemas(dialect) => {
                     let current = this.config.current_database().to_string();
                     let items = databases
                         .iter()
@@ -485,13 +486,16 @@ impl Workspace {
                         })
                         .collect();
                     let weak = cx.entity().downgrade();
-                    picker::open(
-                        "Switch to database…",
+                    let options = this.database_options(databases.clone(), cx);
+                    let placeholder = if databases.is_empty() { "New schema…" } else { "Switch to database…" };
+                    picker::open_with(
+                        placeholder,
                         items,
                         Rc::new(move |ix, window, cx| {
                             let name = databases[ix].clone();
                             weak.update(cx, |this, cx| this.switch_database(name, window, cx)).ok();
                         }),
+                        options,
                         window,
                         cx,
                     );
@@ -505,6 +509,109 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    /// ⌘K's extras: a name typed makes a database or a schema, and a
+    /// database other than this one can be dropped.
+    fn database_options(&self, databases: Vec<String>, cx: &mut Context<Self>) -> picker::Options {
+        let dialect = self.db.dialect();
+        let weak = cx.entity().downgrade();
+        let mut creates = Vec::new();
+        if tm_schema::creates_databases(dialect) {
+            let weak = weak.clone();
+            creates.push(picker::Create {
+                label: "New database",
+                icon: IconName::Database,
+                on_create: Rc::new(move |name, window, cx| {
+                    weak.update(cx, |this, cx| this.create_database(name, false, window, cx)).ok();
+                }),
+            });
+        }
+        if tm_schema::creates_schemas(dialect) {
+            let weak = weak.clone();
+            creates.push(picker::Create {
+                label: "New schema",
+                icon: IconName::Folder,
+                on_create: Rc::new(move |name, window, cx| {
+                    weak.update(cx, |this, cx| this.create_database(name, true, window, cx)).ok();
+                }),
+            });
+        }
+        let on_drop: picker::OnPick = Rc::new(move |ix, window, cx| {
+            let name = databases[ix].clone();
+            weak.update(cx, |this, cx| this.drop_database(name, false, window, cx)).ok();
+        });
+        picker::Options {
+            creates,
+            on_drop: tm_schema::creates_databases(dialect).then_some(("Drop database…", on_drop)),
+        }
+    }
+
+    /// Create the database (or schema) `name`, after showing the statement;
+    /// a new database opens, a new schema shows in the sidebar.
+    fn create_database(&mut self, name: String, schema: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let dialect = self.db.dialect();
+        let statement = match schema {
+            true => tm_schema::create_schema(dialect, &name),
+            false => tm_schema::create_database(dialect, &name),
+        };
+        let statement = match statement {
+            Ok(statement) => statement,
+            Err(err) => return window.push_toast(Toast::error(err.to_string()), cx),
+        };
+        let kind = if schema { "schema" } else { "database" };
+        let title = format!("Create the {kind} {name}?");
+        let done = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            window.push_toast(Toast::success(format!("Created {name}")), cx);
+            if !schema {
+                this.switch_database(name.clone(), window, cx);
+            }
+        };
+        self.run_table_change(title, "Create", vec![statement], done, window, cx);
+    }
+
+    /// Drop the database (or schema) `name`, after showing the statement.
+    /// Not the database this window is in: its connection holds it.
+    fn drop_database(&mut self, name: String, schema: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let dialect = self.db.dialect();
+        if !schema && name == self.config.current_database() {
+            window.push_toast(Toast::info("Switch to another database before dropping this one"), cx);
+            return;
+        }
+        let statement = match schema {
+            true => tm_schema::drop_schema(dialect, &name),
+            false => tm_schema::drop_database(dialect, &name),
+        };
+        let statement = match statement {
+            Ok(statement) => statement,
+            Err(err) => return window.push_toast(Toast::error(err.to_string()), cx),
+        };
+        let (weak, db) = (cx.entity().downgrade(), self.db.clone());
+        let note = if schema {
+            "It has to be empty: drop its tables first."
+        } else {
+            "Every table in it, and every row, will be gone."
+        };
+        let statements = vec![statement];
+        let to_run = statements.clone();
+        let title = format!("Drop {name}?");
+        sql_dialog::confirm(window, cx, title, Some(note.into()), &statements, dialect, "Drop", true, move |window, cx| {
+            let (db, statements, weak, name) = (db.clone(), to_run.clone(), weak.clone(), name.clone());
+            let task = cx.background_spawn(async move { sql_dialog::run_batch(db.as_ref(), &statements) });
+            window
+                .spawn(cx, async move |cx| {
+                    let result = task.await;
+                    weak.update_in(cx, |this, window, cx| {
+                        match result {
+                            Ok(_) => window.push_toast(Toast::success(format!("Dropped {name}")), cx),
+                            Err(err) => window.push_toast(Toast::error(super::error_text(&err)), cx),
+                        }
+                        this.load_tables(cx);
+                    })
+                    .ok();
+                })
+                .detach();
+        });
     }
 
     fn switch_database(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1945,8 +2052,9 @@ impl Workspace {
                 let key = format!("schema:{name}");
                 let open = searching || self.is_open(&key, main.as_ref() == Some(name));
                 let count = tables.iter().filter(|(_, t)| &name_of(&t.schema) == name).count();
-                items.push(
-                    self.fold_row(key, 0, open, cx)
+                let schemas_menu = tm_schema::creates_schemas(self.db.dialect()) && self.db.can_edit();
+                let row = self
+                    .fold_row(key, 0, open, cx)
                         .text_sm()
                         .child(
                             Icon::new(if open { IconName::FolderOpen } else { IconName::Folder })
@@ -1956,9 +2064,26 @@ impl Workspace {
                                 .text_color(cx.theme().muted_foreground),
                         )
                         .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone()))
-                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(count.to_string()))
-                        .into_any_element(),
-                );
+                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(count.to_string()));
+                // New schemas are named in ⌘K's picker.
+                items.push(match schemas_menu {
+                    true => {
+                        let (weak, schema) = (cx.entity().downgrade(), name.clone());
+                        row.context_menu(move |menu, _, _| {
+                            let (new, drop) = (weak.clone(), weak.clone());
+                            let schema = schema.clone();
+                            menu.item(PopupMenuItem::new("New Schema…").on_click(move |_, window, cx| {
+                                new.update(cx, |this, cx| this.database_picker(window, cx)).ok();
+                            }))
+                            .item(PopupMenuItem::new("Drop Schema…").on_click(move |_, window, cx| {
+                                let schema = schema.clone();
+                                drop.update(cx, |this, cx| this.drop_database(schema, true, window, cx)).ok();
+                            }))
+                        })
+                        .into_any_element()
+                    }
+                    false => row.into_any_element(),
+                });
                 if !open {
                     continue;
                 }

@@ -1,12 +1,16 @@
 //! A type-to-filter list in a dialog: ⌘P (tables and routines) and ⌘K
-//! (databases). Enter or a click picks; ↑ ↓ move.
+//! (databases). Enter or a click picks; ↑ ↓ move. A name typed that
+//! matches nothing can be created (a database, a schema), and items can
+//! have a drop button.
 
 use std::rc::Rc;
 
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, Sizable as _, WindowExt as _, h_flex,
+        ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
+        button::{Button, ButtonVariants as _},
+        h_flex,
         input::{Input, InputEvent, InputState},
         v_flex,
     },
@@ -35,11 +39,27 @@ pub struct PickItem {
 
 pub type OnPick = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
+/// Something to create under the name typed: "New database".
+pub struct Create {
+    pub label: &'static str,
+    pub icon: IconName,
+    pub on_create: Rc<dyn Fn(String, &mut Window, &mut App)>,
+}
+
+/// What a picker offers besides picking.
+#[derive(Default)]
+pub struct Options {
+    pub creates: Vec<Create>,
+    /// A drop button on the item under the pointer, with its tooltip.
+    pub on_drop: Option<(&'static str, OnPick)>,
+}
+
 pub struct Picker {
     input: Entity<InputState>,
     items: Vec<PickItem>,
     selected: usize,
     on_pick: OnPick,
+    options: Options,
     /// Keeps the selected item in view as ↑ ↓ move it.
     scroll: ScrollHandle,
     _subscription: Subscription,
@@ -54,7 +74,18 @@ pub fn open(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let picker = cx.new(|cx| Picker::new(placeholder, items, on_pick, window, cx));
+    open_with(placeholder, items, on_pick, Options::default(), window, cx);
+}
+
+pub fn open_with(
+    placeholder: &'static str,
+    items: Vec<PickItem>,
+    on_pick: OnPick,
+    options: Options,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let picker = cx.new(|cx| Picker::new(placeholder, items, on_pick, options, window, cx));
     let focus = std::cell::Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
         if focus.replace(false) {
@@ -75,6 +106,7 @@ impl Picker {
         placeholder: &'static str,
         items: Vec<PickItem>,
         on_pick: OnPick,
+        options: Options,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -93,6 +125,7 @@ impl Picker {
             items,
             selected: 0,
             on_pick,
+            options,
             scroll: ScrollHandle::new(),
             _subscription: subscription,
         }
@@ -115,10 +148,23 @@ impl Picker {
         scored.into_iter().take(100).map(|(_, ix)| ix).collect()
     }
 
+    /// The name typed, when it names no item and can be created.
+    fn new_name(&self, cx: &App) -> Option<String> {
+        let name = self.input.read(cx).value().trim().to_string();
+        let taken = self.items.iter().any(|item| item.label.eq_ignore_ascii_case(&name));
+        (!name.is_empty() && !taken && !self.options.creates.is_empty()).then_some(name)
+    }
+
     fn pick(&mut self, position: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(&ix) = self.matches(cx).get(position) {
+        let matches = self.matches(cx);
+        if let Some(&ix) = matches.get(position) {
             window.close_dialog(cx);
             (self.on_pick)(ix, window, cx);
+        } else if let Some(name) = self.new_name(cx)
+            && let Some(create) = self.options.creates.get(position - matches.len())
+        {
+            window.close_dialog(cx);
+            (create.on_create)(name, window, cx);
         }
     }
 }
@@ -173,7 +219,10 @@ impl Render for Picker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let matches = self.matches(cx);
         let query = self.input.read(cx).value().to_lowercase();
-        let count = matches.len();
+        let new_name = self.new_name(cx);
+        let creates = if new_name.is_some() { self.options.creates.len() } else { 0 };
+        let first_create = matches.len();
+        let count = matches.len() + creates;
         let selected = self.selected.min(count.saturating_sub(1));
         v_flex()
             .key_context("Picker")
@@ -204,7 +253,7 @@ impl Render for Picker {
                     .p_1()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .when(matches.is_empty(), |d| {
+                    .when(count == 0, |d| {
                         d.child(div().p_2().text_sm().text_color(cx.theme().muted_foreground).child("No matches"))
                     })
                     .children(matches.into_iter().enumerate().map(|(position, ix)| {
@@ -249,6 +298,43 @@ impl Render for Picker {
                                         .child(hint),
                                 )
                             })
+                            .when_some(self.options.on_drop.clone(), |d, (tooltip, on_drop)| {
+                                // On the row under the pointer, as Zed's
+                                // recent projects show their ×.
+                                let group: SharedString = format!("pick-{position}").into();
+                                d.group(group.clone()).child(
+                                    Button::new(("drop", position))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Trash)
+                                        .tooltip(tooltip)
+                                        .opacity(0.)
+                                        .group_hover(group, |s| s.opacity(1.))
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            window.close_dialog(cx);
+                                            on_drop(ix, window, cx);
+                                        }),
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| this.pick(position, window, cx)))
+                    }))
+                    .children(new_name.into_iter().flat_map(|name| {
+                        self.options.creates.iter().enumerate().map(move |(k, create)| (k, create, name.clone()))
+                    }).map(|(k, create, name)| {
+                        let position = first_create + k;
+                        h_flex()
+                            .id(("create", k))
+                            .px_2()
+                            .h(px(30.))
+                            .gap_2()
+                            .rounded(px(5.))
+                            .text_sm()
+                            .cursor_pointer()
+                            .when(position == selected, |d| d.bg(cx.theme().accent))
+                            .hover(|d| d.bg(cx.theme().list_hover))
+                            .child(Icon::new(create.icon).small().text_color(cx.theme().muted_foreground))
+                            .child(format!("{} “{name}”", create.label))
                             .on_click(cx.listener(move |this, _, window, cx| this.pick(position, window, cx)))
                     })),
             )

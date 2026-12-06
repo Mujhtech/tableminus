@@ -10,10 +10,12 @@ use std::fmt;
 
 use tm_core::{ColumnInfo, Dialect, TableInfo, TableKind};
 
+mod databases;
 mod ddl;
 mod foreign;
 mod tables;
 mod types;
+pub use databases::{create_database, create_schema, creates_databases, creates_schemas, drop_database, drop_schema};
 pub use foreign::{Rebuild, add_foreign_key, alters_foreign_keys, drop_foreign_key, foreign_key_actions, has_on_update};
 pub use tables::{duplicate_table, rename_table};
 pub use types::{TypeKind, column_types, default_suggestions, type_kind};
