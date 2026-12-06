@@ -46,6 +46,8 @@ pub enum TableTabEvent {
     /// Open `table` showing the rows matching `condition` (following a
     /// foreign key).
     OpenFiltered { table: TableInfo, condition: String },
+    /// Ask the assistant about the table, shown where `condition`.
+    Ask { table: TableInfo, condition: Option<String> },
 }
 
 impl EventEmitter<TableTabEvent> for TableTab {}
@@ -921,6 +923,17 @@ impl TableTab {
                 )
             })
             .when(self.mode == Mode::Data, |d| d.child(self.columns_button(cx)))
+            .child(
+                Button::new("ask")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Sparkles)
+                    .tooltip("Ask AI about this table")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let condition = this.condition(cx);
+                        cx.emit(TableTabEvent::Ask { table: this.table.clone(), condition });
+                    })),
+            )
             .child(div().flex_1())
             .map(|d| match self.error.clone() {
                 Some(error) => d.child(
@@ -988,6 +1001,11 @@ impl TableTab {
     pub(super) fn export_to(&mut self, format: Format, all: bool, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let source = Rc::new(self.export_source(None, cx));
         export::save_to(source, format, all, path, window, cx);
+    }
+
+    /// The filter shown, as a `WHERE` condition.
+    pub fn condition(&self, cx: &App) -> Option<String> {
+        self.filter.read(cx).condition(cx)
     }
 
     /// Imports write: what safe mode asks comes first. `go` gets whether

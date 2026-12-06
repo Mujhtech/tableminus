@@ -36,6 +36,7 @@
 //!   tabs and newlines, without the clipboard), `panel`, `console`, `find` (⌘P),
 //!   `fold:schema:NAME`, `follow:ROW,COLUMN` (a foreign key's arrow),
 //!   `assistant` (its panel), `ask:TEXT` (a message to it),
+//!   `ask-table[:TABLE]` (it asked about TABLE, or the table tab shown),
 //!   `diagram[:TABLE]` (the ER diagram, at TABLE if given),
 //!   `diagram-export:PATH` (it saved as PATH, .png or .svg),
 //!   `migrate[:TARGET]` (Migrate to PostgreSQL, into the saved connection

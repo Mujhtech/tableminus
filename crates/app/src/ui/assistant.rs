@@ -1,9 +1,10 @@
 //! The assistant (⌘⇧A): a chat about the connection, in the right panel
 //! beside Details, as Zed keeps its agent beside the editor. It knows the
 //! schema (names and types, never rows). A query tab sends it a failed
-//! query to fix or a query to explain, with its plan. Queries in answers
-//! go into the editor only when asked, through Insert or Replace, and run
-//! only when run.
+//! query to fix or a query to explain, with its plan; a table tab, the
+//! table's structure and filter. Queries in answers go into the editor
+//! only when asked, through Insert or Replace, and run only when run.
+//! Chats are kept for each connection, the latest reopened.
 
 use std::sync::{
     Arc, Mutex,
@@ -16,6 +17,7 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
+        menu::{DropdownMenu as _, PopupMenuItem},
         input::{InputEvent, Textarea, TextareaState},
         text::TextView,
         v_flex,
@@ -24,7 +26,8 @@ use gpui_kit::{
     *,
 };
 use tm_ai::{Client, Finish, Message, Provider, Role, prompt};
-use tm_core::{Dialect, Driver};
+use tm_core::{Dialect, Driver, TableStructure};
+use tm_store::{Chat, ChatTurn};
 
 use super::{actions::OpenSettings, completion::SharedSchema, query_tab::QueryTab};
 use crate::state::AppState;
@@ -36,6 +39,51 @@ pub enum Ask {
     Fix { query: String, error: String },
     /// What a query does; with its plan, how it runs.
     Explain { query: String, plan: Option<String> },
+    /// About a table: its structure ([`describe`]) and the filter shown.
+    Table { name: String, structure: String, filter: Option<String> },
+}
+
+/// A table's structure as the assistant reads it: columns, indexes and
+/// foreign keys, no rows.
+pub fn describe(structure: &TableStructure) -> String {
+    let mut out = String::from("Columns:\n");
+    for c in &structure.columns {
+        let mut line = format!("  {} {}", c.name, c.data_type);
+        if c.primary_key {
+            line.push_str(", primary key");
+        } else {
+            line.push_str(if c.nullable { ", null" } else { ", not null" });
+        }
+        if let Some(default) = &c.default {
+            line.push_str(&format!(", default {default}"));
+        }
+        if let Some(comment) = &c.comment {
+            line.push_str(&format!(" -- {comment}"));
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    let indexes: Vec<_> = structure.indexes.iter().filter(|i| !i.primary).collect();
+    if !indexes.is_empty() {
+        out.push_str("Indexes:\n");
+        for index in indexes {
+            let unique = if index.unique { " unique" } else { "" };
+            out.push_str(&format!("  {} ({}){unique}\n", index.name, index.columns.join(", ")));
+        }
+    }
+    if !structure.foreign_keys.is_empty() {
+        out.push_str("Foreign keys:\n");
+        for fk in &structure.foreign_keys {
+            let on_delete = fk.on_delete.as_deref().map(|a| format!(" on delete {}", a.to_lowercase())).unwrap_or_default();
+            out.push_str(&format!(
+                "  ({}) references {}({}){on_delete}\n",
+                fk.columns.join(", "),
+                fk.ref_table.display_name(),
+                fk.ref_columns.join(", ")
+            ));
+        }
+    }
+    out
 }
 
 /// Where the queries of an answer go: the tab the request came from, and
@@ -58,6 +106,8 @@ impl EventEmitter<AssistantEvent> for AssistantPanel {}
 pub struct Connection {
     /// As the connection is saved, or the file's name.
     pub name: String,
+    /// Where its chats are kept ([`chat_key`]).
+    pub key: String,
     pub driver: Driver,
     pub dialect: Dialect,
     pub database: String,
@@ -82,8 +132,17 @@ struct Live {
     _poll: Task<()>,
 }
 
+/// Where a connection's chats are kept: its id, or a file's path.
+pub fn chat_key(config: &tm_core::ConnectionConfig) -> String {
+    if config.id != 0 { config.id.to_string() } else { format!("file:{}", config.path) }
+}
+
 pub struct AssistantPanel {
     connection: Connection,
+    /// The chat shown, as it's kept.
+    chat_id: u64,
+    /// The connection's chats, the latest first.
+    history: Vec<Chat>,
     turns: Vec<Turn>,
     live: Option<Live>,
     /// The last request failed: why, and whether Preferences can fix it.
@@ -114,9 +173,17 @@ impl AssistantPanel {
                 this.send_input(window, cx);
             }
         })];
+        // The latest chat comes back as it was left.
+        let history = AppState::store(cx).chats(&connection.key);
+        let (chat_id, turns) = match history.first() {
+            Some(chat) => (chat.id, chat.turns.iter().map(Turn::from).collect()),
+            None => (tm_store::new_id(), Vec::new()),
+        };
         Self {
             connection,
-            turns: Vec::new(),
+            chat_id,
+            history,
+            turns,
             live: None,
             error: None,
             input,
@@ -146,8 +213,9 @@ impl AssistantPanel {
         (language, fence)
     }
 
-    /// A query tab's request, as the next message.
-    pub fn ask(&mut self, ask: Ask, tab: WeakEntity<QueryTab>, window: &mut Window, cx: &mut Context<Self>) {
+    /// A tab's request, as the next message; answers' queries go back to
+    /// `tab`, a query tab's.
+    pub fn ask(&mut self, ask: Ask, tab: Option<WeakEntity<QueryTab>>, window: &mut Window, cx: &mut Context<Self>) {
         let (language, fence) = self.engine();
         let name = self.connection.driver.label();
         let engine = prompt::Engine { name, language: &language, fence };
@@ -166,8 +234,16 @@ impl AssistantPanel {
                 prompt::explain(&engine, &query, plan.as_deref()),
                 None,
             ),
+            Ask::Table { name, structure, filter } => (
+                match &filter {
+                    Some(filter) => format!("**About the table `{name}`**, where\n\n```{fence}\n{}\n```", filter.trim()),
+                    None => format!("**About the table `{name}`**"),
+                },
+                prompt::table(&engine, &name, &structure, filter.as_deref(), None),
+                None,
+            ),
         };
-        let origin = Some(Origin { tab, replaces });
+        let origin = tab.map(|tab| Origin { tab, replaces });
         self.send(Turn { role: Role::User, text, shown: Some(shown), origin, note: None }, window, cx);
     }
 
@@ -189,7 +265,57 @@ impl AssistantPanel {
     fn send(&mut self, turn: Turn, window: &mut Window, cx: &mut Context<Self>) {
         self.stop(cx);
         self.turns.push(turn);
+        self.save(cx);
         self.request(window, cx);
+    }
+
+    /// Keep the chat as it stands (an answer on its way, as far as it got).
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let turns: Vec<ChatTurn> = self
+            .turns
+            .iter()
+            .filter(|t| !(t.role == Role::Assistant && t.text.trim().is_empty()))
+            .map(|t| ChatTurn {
+                role: t.role,
+                text: t.text.clone(),
+                shown: t.shown.clone(),
+                note: t.note.as_ref().map(|n| n.to_string()),
+            })
+            .collect();
+        let updated = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let chat = Chat { id: self.chat_id, updated, turns };
+        let store = AppState::store(cx);
+        if let Err(err) = store.save_chat(&self.connection.key, &chat) {
+            eprintln!("keeping the chat: {err:#}");
+        }
+        self.history = store.chats(&self.connection.key);
+    }
+
+    /// Show a kept chat in place of this one.
+    fn open_chat(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat) = self.history.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        self.stop(cx);
+        self.turns = chat.turns.iter().map(Turn::from).collect();
+        self.chat_id = id;
+        self.error = None;
+        self.chat += 1;
+        self.scroll.scroll_to_bottom();
+        self.focus_input(window, cx);
+        cx.notify();
+    }
+
+    /// Forget the chat shown, and start a new one.
+    fn delete_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop(cx);
+        let store = AppState::store(cx);
+        if let Err(err) = store.delete_chat(&self.connection.key, self.chat_id) {
+            eprintln!("deleting the chat: {err:#}");
+        }
+        self.history = store.chats(&self.connection.key);
+        self.turns.clear();
+        self.new_chat(window, cx);
     }
 
     /// Ask for an answer to the conversation as it stands.
@@ -296,6 +422,7 @@ impl AssistantPanel {
                 self.error = Some((message.into(), false));
             }
         }
+        self.save(cx);
         cx.notify();
     }
 
@@ -313,6 +440,7 @@ impl AssistantPanel {
                 turn.note = Some("Stopped.".into());
             }
         }
+        self.save(cx);
         cx.notify();
     }
 
@@ -329,6 +457,7 @@ impl AssistantPanel {
     fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop(cx);
         self.turns.clear();
+        self.chat_id = tm_store::new_id();
         self.error = None;
         self.chat += 1;
         self.focus_input(window, cx);
@@ -591,6 +720,28 @@ impl Render for AssistantPanel {
                         model => format!("{model} · {}", label(provider)),
                     }),
             )
+            .child({
+                let (view, current) = (cx.entity().downgrade(), self.chat_id);
+                let chats: Vec<(u64, String)> = self.history.iter().map(|c| (c.id, c.title())).collect();
+                Button::new("assistant-history")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ListClock)
+                    .tooltip("Recent chats")
+                    .disabled(self.history.is_empty())
+                    .dropdown_menu(move |menu, _, _| {
+                        let menu = chats.iter().fold(menu, |menu, (id, title)| {
+                            let (view, id) = (view.clone(), *id);
+                            menu.item(PopupMenuItem::new(title.clone()).checked(id == current).on_click(move |_, window, cx| {
+                                view.update(cx, |this, cx| this.open_chat(id, window, cx)).ok();
+                            }))
+                        });
+                        let view = view.clone();
+                        menu.separator().item(PopupMenuItem::new("Delete This Chat").on_click(move |_, window, cx| {
+                            view.update(cx, |this, cx| this.delete_chat(window, cx)).ok();
+                        }))
+                    })
+            })
             .child(
                 Button::new("assistant-new")
                     .ghost()
@@ -658,6 +809,18 @@ impl Render for AssistantPanel {
         // A flex child of the panel, so the conversation scrolls in what is
         // left above the composer.
         v_flex().flex_1().min_h_0().w_full().child(header).child(body).child(composer)
+    }
+}
+
+impl From<&ChatTurn> for Turn {
+    fn from(turn: &ChatTurn) -> Self {
+        Turn {
+            role: turn.role,
+            text: turn.text.clone(),
+            shown: turn.shown.clone(),
+            origin: None,
+            note: turn.note.clone().map(SharedString::from),
+        }
     }
 }
 

@@ -144,6 +144,24 @@ rewrite), with the statements for that.",
     }
 }
 
+/// Ask about a table, from its tab: its structure (never its rows), the
+/// filter shown, and the question, if any.
+pub fn table(engine: &Engine, name: &str, structure: &str, filter: Option<&str>, question: Option<&str>) -> String {
+    let fence = engine.fence;
+    let filter = filter
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .map(|f| format!("\n\nThe tab shows its rows where:\n\n```{fence}\n{}\n```", part(f)))
+        .unwrap_or_default();
+    let ask = match question.map(str::trim).filter(|q| !q.is_empty()) {
+        Some(question) => format!("About this table: {question}"),
+        None => "Say in a few sentences what this table likely holds and how it relates to the other tables. Then give \
+                 two or three queries on it that would be useful, each with a line on what it shows."
+            .to_string(),
+    };
+    format!("{ask}\n\nThe table `{name}`:\n\n```\n{}\n```{filter}", part(structure.trim()))
+}
+
 /// `text` within the budget for one part of a request, cut at a line.
 fn part(text: &str) -> String {
     if text.len() <= PART_BUDGET {
@@ -196,6 +214,11 @@ mod tests {
         assert!(fix.contains("syntax error at or near \"SELEC\""));
 
         assert!(explain(&PG, "SELECT 1", None).contains("step by step"));
+        let about = super::table(&PG, "orders", "id integer, primary key", Some("total > 10"), None);
+        assert!(about.starts_with("Say in a few sentences what this table likely holds"));
+        assert!(about.contains("The table `orders`:\n\n```\nid integer, primary key\n```"));
+        assert!(about.ends_with("The tab shows its rows where:\n\n```sql\ntotal > 10\n```"));
+        assert!(super::table(&PG, "orders", "id", None, Some("Which rows are late?")).starts_with("About this table: Which rows are late?"));
         let with_plan = explain(&PG, "SELECT 1", Some("Seq Scan on orders"));
         assert!(with_plan.contains("```\nSeq Scan on orders\n```"));
     }

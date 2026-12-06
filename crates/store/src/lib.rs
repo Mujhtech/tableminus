@@ -14,7 +14,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
-use tm_ai::{AiSettings, Provider};
+use tm_ai::{AiSettings, Provider, Role};
 use tm_core::ConnectionConfig;
 
 pub use secrets::{Keychain, MemorySecrets, Secrets};
@@ -26,6 +26,9 @@ const SETTINGS: &str = "settings.json";
 const UI: &str = "ui.json";
 /// A folder of migration checkpoints, one file each.
 const MIGRATIONS: &str = "migrations";
+const CHATS: &str = "chats";
+/// Chats kept for each connection.
+pub const CHAT_LIMIT: usize = 20;
 /// History is trimmed back to this many entries when it grows past twice that.
 const HISTORY_LIMIT: usize = 5_000;
 
@@ -488,12 +491,43 @@ impl Store {
             _ => Ok(()),
         }
     }
+
+    /// The assistant's chats about the connection `key`, the latest first.
+    pub fn chats(&self, key: &str) -> Vec<Chat> {
+        self.read_json(&keyed_file(CHATS, key))
+    }
+
+    /// Keep `chat` (an empty one goes), the latest [`CHAT_LIMIT`].
+    pub fn save_chat(&self, key: &str, chat: &Chat) -> Result<()> {
+        let mut chats: Vec<Chat> = self.chats(key).into_iter().filter(|c| c.id != chat.id).collect();
+        if !chat.turns.is_empty() {
+            chats.push(chat.clone());
+        }
+        self.write_chats(key, chats)
+    }
+
+    pub fn delete_chat(&self, key: &str, id: u64) -> Result<()> {
+        let chats = self.chats(key).into_iter().filter(|c| c.id != id).collect();
+        self.write_chats(key, chats)
+    }
+
+    fn write_chats(&self, key: &str, mut chats: Vec<Chat>) -> Result<()> {
+        chats.sort_by(|a, b| b.updated.cmp(&a.updated));
+        chats.truncate(CHAT_LIMIT);
+        fs::create_dir_all(self.path(CHATS))?;
+        self.write_json(&keyed_file(CHATS, key), &chats)
+    }
 }
 
 /// `key` as a file name: anything but letters, digits, `-` and `_`
 /// percent-encoded, so different keys never share a file.
 fn migration_file(key: &str) -> String {
-    let mut name = String::from(MIGRATIONS);
+    keyed_file(MIGRATIONS, key)
+}
+
+/// `key`'s file in the folder `dir`.
+fn keyed_file(dir: &str, key: &str) -> String {
+    let mut name = String::from(dir);
     name.push('/');
     for byte in key.bytes() {
         match byte {
@@ -503,6 +537,43 @@ fn migration_file(key: &str) -> String {
     }
     name.push_str(".json");
     name
+}
+
+/// A chat with the assistant, kept between launches.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Chat {
+    pub id: u64,
+    /// When its last message was, in seconds since the epoch.
+    pub updated: u64,
+    pub turns: Vec<ChatTurn>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChatTurn {
+    pub role: Role,
+    /// What was sent, or what came back.
+    pub text: String,
+    /// What showed instead, for a prepared request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<String>,
+    /// How an answer ended, when not plainly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl Chat {
+    /// Its first request, in a line.
+    pub fn title(&self) -> String {
+        let first = self.turns.iter().find(|t| t.role == Role::User);
+        let text = first.map(|t| t.shown.as_deref().unwrap_or(&t.text)).unwrap_or_default();
+        let line = text.lines().map(|l| l.replace(['*', '`'], "").trim().to_string()).find(|l| !l.is_empty());
+        let line = line.as_deref().unwrap_or("New chat");
+        match line.char_indices().nth(60) {
+            Some((at, _)) => format!("{}…", line[..at].trim_end()),
+            None => line.to_string(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -559,6 +630,25 @@ mod tests {
         store.clear_migration("1/shop").unwrap();
         assert_eq!(store.migration("1/shop"), None);
         assert_eq!(migration_file("a b/é"), "migrations/a%20b%2F%C3%A9.json");
+    }
+
+    #[test]
+    fn keeps_the_latest_chats() {
+        let (_dir, store) = store();
+        let turn = |role, text: &str| ChatTurn { role, text: text.into(), shown: None, note: None };
+        let chat = |id: u64| Chat { id, updated: id, turns: vec![turn(Role::User, &format!("question {id}")), turn(Role::Assistant, "answer")] };
+        for id in 1..=CHAT_LIMIT as u64 + 2 {
+            store.save_chat("7", &chat(id)).unwrap();
+        }
+        let chats = store.chats("7");
+        assert_eq!(chats.len(), CHAT_LIMIT);
+        assert_eq!((chats[0].id, chats[0].title()), (CHAT_LIMIT as u64 + 2, "question 22".to_string()), "the latest first");
+        assert!(store.chats("8").is_empty(), "each connection its own");
+        store.save_chat("7", &Chat { id: 22, ..Chat::default() }).unwrap();
+        store.delete_chat("7", 21).unwrap();
+        assert_eq!(store.chats("7")[0].id, 20, "an emptied chat goes, as does a deleted one");
+        let shown = Chat { turns: vec![ChatTurn { shown: Some("**Fix this query**\n\nSELECT".into()), ..turn(Role::User, "…") }], ..Chat::default() };
+        assert_eq!(shown.title(), "Fix this query");
     }
 
     #[test]

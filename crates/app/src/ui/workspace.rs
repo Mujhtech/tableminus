@@ -215,6 +215,7 @@ impl Workspace {
         let assistant = cx.new(|cx| {
             let connection = super::assistant::Connection {
                 name: config.name.clone(),
+                key: super::assistant::chat_key(&config),
                 driver: config.driver,
                 dialect: db.dialect(),
                 database: config.current_database().to_string(),
@@ -940,6 +941,7 @@ impl Workspace {
             .item(item("Copy Name", |_, table, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(table.name.clone()))
             }))
+            .item(item("Ask AI About Table", |this, table, window, cx| this.ask_about_table(table, None, window, cx)))
             .separator()
             .item(item("Export…", |this, table, window, cx| {
                 this.open_table(table, window, cx);
@@ -1117,9 +1119,38 @@ impl Workspace {
             TableTabEvent::OpenFiltered { table, condition } => {
                 this.open_filtered(table.clone(), condition.clone(), window, cx)
             }
+            TableTabEvent::Ask { table, condition } => this.ask_about_table(table.clone(), condition.clone(), window, cx),
         }));
         self.tabs.push(TabItem::Table(tab));
         self.tabs.len() - 1
+    }
+
+    /// Ask the assistant about `table`, shown where `condition`: its
+    /// structure is read, then sent (never its rows).
+    fn ask_about_table(&mut self, table: TableInfo, condition: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_inspector = true;
+        self.show_assistant = true;
+        cx.notify();
+        let task = cx.background_spawn({
+            let (db, table) = (self.db.clone(), table.clone());
+            async move { db.structure(&table) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let structure = task.await;
+            this.update_in(cx, |this, window, cx| match structure {
+                Ok(structure) => {
+                    let ask = super::assistant::Ask::Table {
+                        name: table.display_name(),
+                        structure: super::assistant::describe(&structure),
+                        filter: condition,
+                    };
+                    this.assistant.update(cx, |assistant, cx| assistant.ask(ask, None, window, cx));
+                }
+                Err(err) => window.push_toast(Toast::error(format!("Couldn't read {}: {}", table.name, super::error_text(&err))), cx),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The ER diagram's tab, opened once; with `table`, that table shown.
@@ -1471,7 +1502,7 @@ impl Workspace {
                 this.show_inspector = true;
                 this.show_assistant = true;
                 let tab = tab.downgrade();
-                this.assistant.update(cx, |assistant, cx| assistant.ask(ask, tab, window, cx));
+                this.assistant.update(cx, |assistant, cx| assistant.ask(ask, Some(tab), window, cx));
                 cx.notify();
             }
         }));
@@ -2805,6 +2836,22 @@ impl Workspace {
                     });
                 }
             }
+            // `ask-table[:TABLE]`: the assistant asked about TABLE, or the
+            // table tab shown with its filter.
+            "ask-table" => match (arg.is_empty(), self.tabs.get(self.active)) {
+                (true, Some(TabItem::Table(tab))) => {
+                    let (table, condition) = {
+                        let tab = tab.read(cx);
+                        (tab.table.clone(), tab.condition(cx))
+                    };
+                    self.ask_about_table(table, condition, window, cx);
+                }
+                _ => {
+                    if let Some(table) = self.tables.iter().find(|t| t.name == arg || t.display_name() == arg).cloned() {
+                        self.ask_about_table(table, None, window, cx);
+                    }
+                }
+            },
             // `diagram-export:PATH`: the diagram shown, saved as .png or .svg.
             "diagram-export" => {
                 if let Some(TabItem::Diagram(tab)) = self.tabs.get(self.active) {
