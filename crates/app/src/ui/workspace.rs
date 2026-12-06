@@ -33,6 +33,7 @@ use super::{
     console::ConsolePanel,
     diagram::{DiagramEvent, DiagramTab},
     migrate::MigrateTab,
+    name_dialog,
     new_table,
     picker::{self, PickItem},
     query_tab::{QueryTab, QueryTabEvent},
@@ -627,6 +628,100 @@ impl Workspace {
         });
     }
 
+    /// Rename `table`, after showing the statement; a tab on it follows.
+    fn rename_table(&mut self, table: TableInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let (weak, dialect) = (cx.entity().downgrade(), self.db.dialect());
+        let initial = table.name.clone();
+        let on_name = move |name: String, _, window: &mut Window, cx: &mut App| {
+            match tm_schema::rename_table(dialect, &table, &name) {
+                Ok(statement) => {
+                    let (old, renamed) = (table.clone(), TableInfo { name, ..table.clone() });
+                    let title = format!("Rename {}?", old.display_name());
+                    let done = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        let open = this.tabs.iter().position(|t| matches!(t, TabItem::Table(tab) if tab.read(cx).table == old));
+                        if let Some(ix) = open {
+                            this.close_tab(ix, window, cx);
+                            this.open_table(renamed.clone(), window, cx);
+                        }
+                    };
+                    weak.update(cx, |this, cx| this.run_table_change(title, "Rename", vec![statement], done, window, cx))
+                        .ok();
+                }
+                Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
+            }
+        };
+        name_dialog::open("Rename table", initial, "Rename…", None, on_name, window, cx);
+    }
+
+    /// Copy `table` under a new name, its rows too if asked, then open it.
+    fn duplicate_table(&mut self, table: TableInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let (weak, db) = (cx.entity().downgrade(), self.db.clone());
+        let initial = format!("{}_copy", table.name);
+        let on_name = move |name: String, rows: bool, window: &mut Window, cx: &mut App| {
+            let (db, table, weak) = (db.clone(), table.clone(), weak.clone());
+            let dialect = db.dialect();
+            let task = cx.background_spawn({
+                let (table, name) = (table.clone(), name.clone());
+                async move {
+                    // SQLite copies its CREATE TABLE.
+                    let ddl = if dialect == tm_core::Dialect::Sqlite { db.ddl(&table)? } else { None };
+                    anyhow::Ok(tm_schema::duplicate_table(dialect, &table, &name, rows, ddl.as_deref())?)
+                }
+            });
+            window
+                .spawn(cx, async move |cx| {
+                    let result = task.await;
+                    weak.update_in(cx, |this, window, cx| match result {
+                        Ok(statements) => {
+                            let copy = TableInfo { schema: table.schema.clone(), name, kind: TableKind::Table };
+                            let title = format!("Duplicate {}?", table.display_name());
+                            let done = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                                this.open_table(copy.clone(), window, cx)
+                            };
+                            this.run_table_change(title, "Duplicate", statements, done, window, cx)
+                        }
+                        Err(err) => window.push_toast(Toast::error(super::error_text(&err)), cx),
+                    })
+                    .ok();
+                })
+                .detach();
+        };
+        name_dialog::open("Duplicate table", initial, "Duplicate…", Some(true), on_name, window, cx);
+    }
+
+    /// Show `statements`, run them once confirmed, then reload the sidebar
+    /// and call `done`.
+    fn run_table_change(
+        &mut self,
+        title: String,
+        ok: &'static str,
+        statements: Vec<String>,
+        done: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (weak, db, dialect) = (cx.entity().downgrade(), self.db.clone(), self.db.dialect());
+        let done = Rc::new(done);
+        let to_run = statements.clone();
+        sql_dialog::confirm(window, cx, title, None, &statements, dialect, ok, false, move |window, cx| {
+            let (db, statements, weak, done) = (db.clone(), to_run.clone(), weak.clone(), done.clone());
+            let task = cx.background_spawn(async move { sql_dialog::run_batch(db.as_ref(), &statements) });
+            window
+                .spawn(cx, async move |cx| {
+                    let result = task.await;
+                    weak.update_in(cx, |this, window, cx| {
+                        match result {
+                            Ok(_) => done(this, window, cx),
+                            Err(err) => window.push_toast(Toast::error(super::error_text(&err)), cx),
+                        }
+                        this.load_tables(cx);
+                    })
+                    .ok();
+                })
+                .detach();
+        });
+    }
+
     fn backup(&mut self, tables: Option<Vec<TableInfo>>, window: &mut Window, cx: &mut Context<Self>) {
         let tables = tables.unwrap_or_else(|| self.tables.clone());
         backup::open_backup(self.config.clone(), self.db.clone(), tables, window, cx);
@@ -698,6 +793,10 @@ impl Workspace {
                 }))
                 .separator()
                 .item(item("New Table…", |this, _, window, cx| this.new_table(window, cx)))
+                .when(table.kind == TableKind::Table, |menu| {
+                    menu.item(item("Rename…", |this, table, window, cx| this.rename_table(table, window, cx)))
+                        .item(item("Duplicate…", |this, table, window, cx| this.duplicate_table(table, window, cx)))
+                })
                 .item(item("Truncate…", |this, table, window, cx| this.destroy(table, false, window, cx)));
         }
         menu.item(item(if table.kind == TableKind::View { "Drop View…" } else { "Drop Table…" }, |this, table, window, cx| {

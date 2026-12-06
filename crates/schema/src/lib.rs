@@ -1,6 +1,6 @@
 //! Structure editing: the statements that add, rename, change and drop
-//! columns, create and drop tables, indexes and foreign keys, and empty
-//! tables, spelled for each engine.
+//! columns, create, rename, copy and drop tables, indexes and foreign
+//! keys, and empty tables, spelled for each engine.
 //!
 //! The Structure view keeps a [`ColumnEdit`] per row (what it was, what it
 //! is now); [`changes`] turns those into [`Change`]s and [`alter_table`]
@@ -10,9 +10,12 @@ use std::fmt;
 
 use tm_core::{ColumnInfo, Dialect, TableInfo, TableKind};
 
+mod ddl;
 mod foreign;
+mod tables;
 mod types;
 pub use foreign::{Rebuild, add_foreign_key, alters_foreign_keys, drop_foreign_key, foreign_key_actions, has_on_update};
+pub use tables::{duplicate_table, rename_table};
 pub use types::{TypeKind, column_types, default_suggestions, type_kind};
 
 /// A column as the editor holds it. `default` is an SQL expression, written

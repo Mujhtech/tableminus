@@ -18,6 +18,7 @@ mod foreign_key;
 mod grid;
 mod import;
 mod migrate;
+mod name_dialog;
 mod inspector;
 mod lookup;
 mod new_table;
