@@ -51,6 +51,35 @@ pub struct UiState {
     /// Where cards were dragged in the ER diagram, per place: table (with
     /// its schema) to its top left, in points.
     pub diagram_positions: BTreeMap<String, BTreeMap<String, (i32, i32)>>,
+    /// The tabs left open, per place, opened again on connecting.
+    pub open_tabs: BTreeMap<String, OpenTabs>,
+}
+
+/// One database's tabs, as they were left.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenTabs {
+    pub tabs: Vec<SavedTab>,
+    /// The one in front.
+    pub active: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum SavedTab {
+    Table {
+        schema: Option<String>,
+        name: String,
+        view: bool,
+    },
+    /// A query, unsaved text and all; with its file when it has one.
+    Query {
+        title: String,
+        text: String,
+        path: Option<std::path::PathBuf>,
+        modified: bool,
+    },
+    Diagram,
 }
 
 impl UiState {

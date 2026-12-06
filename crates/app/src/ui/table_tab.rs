@@ -74,14 +74,19 @@ pub struct TableTab {
     page_size: usize,
     /// Bumped by every load, so a slower, older load can't overwrite a newer one.
     load_seq: u64,
+    /// Not read yet: it reads its first page when first shown.
+    unloaded: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl TableTab {
+    /// A tab on `table`; it reads its first page now, or with `load_now`
+    /// false when first shown (a tab reopened behind another).
     pub fn new(
         db: Arc<dyn Database>,
         tag: Tag,
         table: TableInfo,
+        load_now: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -170,9 +175,12 @@ impl TableTab {
             inspector: Inspector::default(),
             page_size: AppState::settings(cx).page_size,
             load_seq: 0,
+            unloaded: !load_now,
             _subscriptions: subscriptions,
         };
-        this.load(true, cx);
+        if load_now {
+            this.load(true, cx);
+        }
         this
     }
 
@@ -986,6 +994,9 @@ impl Focusable for TableTab {
 
 impl Render for TableTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.unloaded) {
+            self.load(true, cx);
+        }
         v_flex()
             .key_context("TableTab")
             .track_focus(&self.focus_handle)

@@ -23,7 +23,7 @@ use gpui_kit::{
 use super::toast::{Toast, ToastExt as _};
 use tm_core::{Console, ConnectionConfig, Database, Driver, Logged, ObjectInfo, ObjectKind, TableInfo, TableKind, Tag};
 use tm_sql::SchemaTable;
-use tm_store::{Favorite, HistoryEntry, UiState};
+use tm_store::{Favorite, HistoryEntry, OpenTabs, SavedTab, UiState};
 
 use super::{
     actions::*,
@@ -173,6 +173,8 @@ pub struct Workspace {
     committing: bool,
     /// The window's open connections, as tabs under the toolbar.
     sessions: Option<Entity<super::sessions::SessionTabs>>,
+    /// Writes the open tabs a moment after they last changed.
+    _save_tabs: Task<()>,
     _watch_busy: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -238,13 +240,123 @@ impl Workspace {
             busy: false,
             committing: false,
             sessions: None,
+            _save_tabs: Task::ready(()),
             _watch_busy: Task::ready(()),
             _subscriptions: subscriptions,
         };
         this._watch_busy = this.watch_busy(cx);
         this.load_tables(cx);
         this.load_saved(cx);
+        this.restore_tabs(window, cx);
+        // The tabs are remembered as they're left, when the connection
+        // closes or the app quits.
+        this._subscriptions.push(cx.on_release(|this, cx| this.save_tabs(cx)));
+        this._subscriptions.push(cx.on_app_quit(|this, cx| {
+            this.save_tabs(cx);
+            async {}
+        }));
         this
+    }
+
+    /// Where this database's tabs are remembered.
+    fn place(&self) -> String {
+        UiState::place(self.config.id, self.config.current_database())
+    }
+
+    /// The open tabs, to remember (the migration's isn't).
+    fn saved_tabs(&self, cx: &App) -> OpenTabs {
+        let mut active = 0;
+        let mut tabs = Vec::new();
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            let saved = match tab {
+                TabItem::Table(tab) => {
+                    let table = &tab.read(cx).table;
+                    SavedTab::Table {
+                        schema: table.schema.clone(),
+                        name: table.name.clone(),
+                        view: table.kind == TableKind::View,
+                    }
+                }
+                TabItem::Query(tab) => {
+                    let tab = tab.read(cx);
+                    SavedTab::Query {
+                        title: tab.title.to_string(),
+                        text: tab.editor.read(cx).value().to_string(),
+                        path: tab.path.clone(),
+                        modified: tab.modified,
+                    }
+                }
+                TabItem::Diagram(_) => SavedTab::Diagram,
+                TabItem::Migrate(_) => continue,
+            };
+            if ix <= self.active {
+                active = tabs.len();
+            }
+            tabs.push(saved);
+        }
+        OpenTabs { tabs, active }
+    }
+
+    fn save_tabs(&self, cx: &App) {
+        let store = AppState::store(cx);
+        let mut state = store.ui_state();
+        let tabs = self.saved_tabs(cx);
+        let place = self.place();
+        if tabs.tabs.is_empty() {
+            state.open_tabs.remove(&place);
+        } else {
+            state.open_tabs.insert(place, tabs);
+        }
+        store.save_ui_state(&state).ok();
+    }
+
+    /// Remember the tabs shortly: typing in a query doesn't write each key.
+    fn tabs_changed(&mut self, cx: &mut Context<Self>) {
+        self._save_tabs = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(600)).await;
+            this.update(cx, |this, cx| this.save_tabs(cx)).ok();
+        });
+    }
+
+    /// Open the tabs this database had when last left, the one in front
+    /// read now, the others when first shown. Scripted debug runs start
+    /// without them unless `TM_RESTORE` is set.
+    fn restore_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if super::dev::script().is_some() && std::env::var_os("TM_RESTORE").is_none() {
+            return;
+        }
+        let Some(saved) = AppState::store(cx).ui_state().open_tabs.remove(&self.place()) else {
+            return;
+        };
+        for (ix, tab) in saved.tabs.into_iter().enumerate() {
+            match tab {
+                SavedTab::Table { schema, name, view } => {
+                    let kind = if view { TableKind::View } else { TableKind::Table };
+                    self.add_table_tab(TableInfo { schema, name, kind }, ix == saved.active, window, cx);
+                }
+                SavedTab::Query { title, text, path, modified } => {
+                    // An unchanged file is read again: it may have changed.
+                    let path = path.filter(|path| path.exists());
+                    let text = match &path {
+                        Some(path) if !modified => std::fs::read_to_string(path).unwrap_or(text),
+                        _ => text,
+                    };
+                    if let Some(n) = title.strip_prefix("Query ").and_then(|n| n.parse::<usize>().ok()) {
+                        self.query_counter = self.query_counter.max(n);
+                    }
+                    let tab = self.open_query(title, &text, window, cx);
+                    if let Some(path) = path {
+                        tab.update(cx, |tab, cx| {
+                            tab.set_file(path, cx);
+                            tab.modified = modified;
+                        });
+                    }
+                }
+                SavedTab::Diagram => self.open_diagram(None, window, cx),
+            }
+        }
+        let active = saved.active.min(self.tabs.len().saturating_sub(1));
+        self.activate(active, window, cx);
     }
 
     /// Every request goes through the console (tabs, dialogs, the sidebar),
@@ -406,6 +518,8 @@ impl Workspace {
                 this.switching = false;
                 match result {
                     Ok(db) => {
+                        // Each database keeps its own tabs.
+                        this.save_tabs(cx);
                         this.db = Arc::new(Logged::new(db, this.console.clone()));
                         this.toggled = folds(&config, cx);
                         this.config = config;
@@ -415,6 +529,7 @@ impl Workspace {
                         this.objects.clear();
                         this.load_tables(cx);
                         this.focus_handle.focus(window, cx);
+                        this.restore_tabs(window, cx);
                         window.set_window_title(&format!("{} — {} — TableMinus", name, this.config.name));
                     }
                     Err(err) => window.push_toast(Toast::error(format!("{}", super::error_text(&err))), cx),
@@ -645,6 +760,7 @@ impl Workspace {
         if let Some(tab) = self.tabs.get(ix) {
             self.active = ix;
             tab.focus_handle(cx).focus(window, cx);
+            self.tabs_changed(cx);
             cx.notify();
         }
     }
@@ -654,28 +770,30 @@ impl Workspace {
             TabItem::Table(t) => t.read(cx).table == table,
             _ => false,
         });
-        let ix = match existing {
-            Some(ix) => ix,
-            None => {
-                let db = self.db.clone();
-                let tag = self.config.tag;
-                let tab = cx.new(|cx| TableTab::new(db, tag, table, window, cx));
-                // The toolbar counts every table's pending changes.
-                self._subscriptions.push(cx.observe(&tab, |_, _, cx| cx.notify()));
-                self._subscriptions.push(cx.subscribe_in(
-                    &tab,
-                    window,
-                    |this, _, event: &TableTabEvent, window, cx| match event {
-                        TableTabEvent::OpenFiltered { table, condition } => {
-                            this.open_filtered(table.clone(), condition.clone(), window, cx)
-                        }
-                    },
-                ));
-                self.tabs.push(TabItem::Table(tab));
-                self.tabs.len() - 1
-            }
-        };
+        let ix = existing.unwrap_or_else(|| self.add_table_tab(table, true, window, cx));
         self.activate(ix, window, cx);
+    }
+
+    /// A new tab on `table`, at the end; returns where.
+    fn add_table_tab(
+        &mut self,
+        table: TableInfo,
+        load_now: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let db = self.db.clone();
+        let tag = self.config.tag;
+        let tab = cx.new(|cx| TableTab::new(db, tag, table, load_now, window, cx));
+        // The toolbar counts every table's pending changes.
+        self._subscriptions.push(cx.observe(&tab, |_, _, cx| cx.notify()));
+        self._subscriptions.push(cx.subscribe_in(&tab, window, |this, _, event: &TableTabEvent, window, cx| match event {
+            TableTabEvent::OpenFiltered { table, condition } => {
+                this.open_filtered(table.clone(), condition.clone(), window, cx)
+            }
+        }));
+        self.tabs.push(TabItem::Table(tab));
+        self.tabs.len() - 1
     }
 
     /// The ER diagram's tab, opened once; with `table`, that table shown.
@@ -964,6 +1082,7 @@ impl Workspace {
         self._subscriptions.push(cx.observe(&tab, |_, _, cx| cx.notify()));
         self._subscriptions.push(cx.subscribe_in(&tab, window, |this, tab, event, window, cx| match event {
             QueryTabEvent::Saved => this.load_saved(cx),
+            QueryTabEvent::Edited => this.tabs_changed(cx),
             QueryTabEvent::Ask(ask) => {
                 let ask = ask.clone();
                 this.show_inspector = true;
@@ -1142,6 +1261,7 @@ impl Workspace {
             return;
         }
         self.tabs.remove(ix);
+        self.tabs_changed(cx);
         if self.active > ix || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }

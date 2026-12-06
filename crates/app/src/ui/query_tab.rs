@@ -47,6 +47,8 @@ pub enum QueryTabEvent {
     Saved,
     /// Fix with AI, or Explain with AI.
     Ask(super::assistant::Ask),
+    /// The text changed (the open tabs are remembered with it).
+    Edited,
 }
 
 impl EventEmitter<QueryTabEvent> for QueryTab {}
@@ -114,9 +116,12 @@ impl QueryTab {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { secondary: true, shift } => this.run(*shift, window, cx),
-                InputEvent::Change if !this.modified => {
-                    this.modified = true;
-                    cx.notify();
+                InputEvent::Change => {
+                    if !this.modified {
+                        this.modified = true;
+                        cx.notify();
+                    }
+                    cx.emit(QueryTabEvent::Edited);
                 }
                 _ => {}
             },
