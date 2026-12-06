@@ -59,6 +59,19 @@ fn field_menu(
         });
     };
     let menu = super::grid::choices_menu(choices, delegate.current(row, col), move |choice, window, cx| {
+        if let Choice::Lookup(lookup) = choice {
+            let (grid, input) = (grid.clone(), input.clone());
+            let pick = move |value: Value, window: &mut Window, cx: &mut App| {
+                grid.update(cx, |state, cx| {
+                    state.delegate_mut().set_cell(row, col, tm_edit::Cell::Value(value));
+                    state.refresh(cx);
+                    cx.notify();
+                });
+                show(&grid, &input, window, cx);
+            };
+            super::lookup::open(lookup.clone(), pick, window, cx);
+            return;
+        }
         if let Choice::Calendar(kind) = *choice {
             let current = grid.read(cx).delegate().current(row, col).filter(|v| !v.is_null());
             let (grid, input) = (grid.clone(), input.clone());

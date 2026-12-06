@@ -24,11 +24,15 @@ use tm_schema::TypeKind;
 use tm_edit::{Cell, ChangeSet, Pending, Target};
 use tm_export::Format;
 
+/// The table's foreign keys, shared with its grid's menus of values.
+type Lookups = Rc<std::cell::RefCell<Vec<ForeignKey>>>;
+
 use super::{
     actions::*,
     export::{self, ExportSource, WholeTable},
     filter_bar::{FilterBar, FilterBarEvent},
-    grid::{ChoicesFn, FollowHandler, MenuIn, NewRowHandler, ResultGrid, SortHandler},
+    grid::{Choice, ChoicesFn, FollowHandler, MenuIn, NewRowHandler, ResultGrid, SortHandler},
+    lookup::Lookup,
     inspector::{Inspector, Subject},
     import,
     structure_view::{StructureEvent, StructureView},
@@ -59,6 +63,8 @@ pub struct TableTab {
     structure: Entity<StructureView>,
     columns: Vec<ColumnInfo>,
     foreign_keys: Vec<ForeignKey>,
+    /// The foreign keys again, for the grid's menus of values.
+    lookups: Lookups,
     filter: Entity<FilterBar>,
     applied_filter: Option<String>,
     order: Option<(String, bool)>,
@@ -99,13 +105,24 @@ impl TableTab {
             weak.update(cx, |tab, cx| tab.follow(row, col, window, cx)).ok();
         });
         // Every field of the details panel has a menu of values; in the grid,
-        // as in TablePlus, only booleans, dates and times show chevrons.
+        // as in TablePlus, only booleans, dates and times show chevrons, and
+        // foreign keys, whose menu picks a row of the table they reference.
         let dialect = db.dialect();
-        let menus: ChoicesFn = Rc::new(move |grid: &ResultGrid, row, col, place| {
-            let kind = super::grid::value_kind(dialect, grid.type_of(col), grid.original(row, col));
-            match (place, kind) {
-                (MenuIn::Grid, None | Some(TypeKind::Text)) => vec![],
-                _ => super::grid::value_choices(dialect, kind),
+        let lookups: Lookups = Default::default();
+        let menus: ChoicesFn = Rc::new({
+            let (db, lookups) = (db.clone(), lookups.clone());
+            move |grid: &ResultGrid, row, col, place| {
+                let kind = super::grid::value_kind(dialect, grid.type_of(col), grid.original(row, col));
+                let lookup = grid.columns.get(col).and_then(|name| {
+                    let fk = lookups.borrow().iter().find(|fk| fk.columns.len() == 1 && fk.columns[0] == *name).cloned()?;
+                    let lookup = Lookup { db: db.clone(), table: fk.ref_table, column: fk.ref_columns.first()?.clone() };
+                    Some(vec![Choice::Lookup(Rc::new(lookup)), Choice::Separator])
+                });
+                match (place, kind, lookup) {
+                    (_, _, Some(lookup)) => [lookup, super::grid::value_choices(dialect, kind)].concat(),
+                    (MenuIn::Grid, None | Some(TypeKind::Text), None) => vec![],
+                    _ => super::grid::value_choices(dialect, kind),
+                }
             }
         });
         let weak = cx.entity().downgrade();
@@ -163,6 +180,7 @@ impl TableTab {
             structure,
             columns: vec![],
             foreign_keys: vec![],
+            lookups,
             filter,
             applied_filter: None,
             order: None,
@@ -303,6 +321,7 @@ impl TableTab {
                         if let Some(structure) = structure {
                             this.columns = structure.columns.clone();
                             this.foreign_keys = structure.foreign_keys.clone();
+                            *this.lookups.borrow_mut() = structure.foreign_keys.clone();
                             let names = this.columns.iter().map(|c| c.name.clone()).collect();
                             this.filter.update(cx, |bar, cx| bar.set_columns(names, cx));
                             this.structure

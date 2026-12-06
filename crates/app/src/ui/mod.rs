@@ -18,6 +18,7 @@ mod grid;
 mod import;
 mod migrate;
 mod inspector;
+mod lookup;
 mod new_table;
 pub mod picker;
 mod query_tab;

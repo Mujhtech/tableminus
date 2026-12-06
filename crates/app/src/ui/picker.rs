@@ -105,7 +105,11 @@ impl Picker {
             .items
             .iter()
             .enumerate()
-            .filter_map(|(ix, item)| fuzzy_score(&item.label.to_lowercase(), &query).map(|score| (score, ix)))
+            .filter_map(|(ix, item)| {
+                // The detail matches too, after any label that does.
+                let detail = || item.detail.as_ref().and_then(|d| fuzzy_score(&d.to_lowercase(), &query)).map(|s| s + 1000);
+                fuzzy_score(&item.label.to_lowercase(), &query).or_else(detail).map(|score| (score, ix))
+            })
             .collect();
         scored.sort_by_key(|(score, ix)| (*score, self.items[*ix].label.len()));
         scored.into_iter().take(100).map(|(_, ix)| ix).collect()

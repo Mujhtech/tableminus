@@ -45,6 +45,8 @@ pub enum Choice {
     Calendar(TypeKind),
     /// Type the value in the cell.
     Manual,
+    /// A foreign key: pick a row of the table it references.
+    Lookup(Rc<super::lookup::Lookup>),
     Separator,
 }
 
@@ -59,6 +61,7 @@ impl Choice {
             Choice::Now(_) => "NOW()".into(),
             Choice::Calendar(_) => "Date Picker…".into(),
             Choice::Manual => "Manual input…".into(),
+            Choice::Lookup(lookup) => format!("Choose from {}…", lookup.table.display_name()).into(),
             Choice::Separator => "".into(),
         }
     }
@@ -311,7 +314,7 @@ impl ResultGrid {
             Choice::Null => Cell::Value(Value::Null),
             Choice::Default => Cell::Default,
             Choice::Now(kind) => Cell::Value(Value::Text(now_text(*kind))),
-            Choice::Calendar(_) | Choice::Manual | Choice::Separator => return,
+            Choice::Calendar(_) | Choice::Manual | Choice::Lookup(_) | Choice::Separator => return,
         };
         self.set_cell(row, col, cell);
     }
@@ -344,6 +347,19 @@ impl ResultGrid {
                     window,
                     cx,
                 );
+                return;
+            }
+            if let Choice::Lookup(lookup) = choice {
+                let grid = grid.downgrade();
+                let pick = move |value: Value, _: &mut Window, cx: &mut App| {
+                    grid.update(cx, |state, cx| {
+                        state.set_selected_cell(row, col, cx);
+                        state.delegate_mut().set_cell(row, col, Cell::Value(value));
+                        cx.notify();
+                    })
+                    .ok();
+                };
+                super::lookup::open(lookup.clone(), pick, window, cx);
                 return;
             }
             if *choice == Choice::Manual {
