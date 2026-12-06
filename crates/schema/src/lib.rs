@@ -14,9 +14,14 @@ mod databases;
 mod ddl;
 mod foreign;
 mod processes;
+mod users;
 mod tables;
 mod types;
 pub use databases::{create_database, create_schema, creates_databases, creates_schemas, drop_database, drop_schema};
+pub use users::{
+    Account, Privileges, Scope, create_account, drop_account, grant_changes, list_accounts, manages_users, new_account,
+    privileges_of, read_privileges, rename_account, scopes as privilege_scopes, set_password,
+};
 pub use processes::{cancels_queries, ends_sessions, kill_process, process_list};
 pub use foreign::{Rebuild, add_foreign_key, alters_foreign_keys, drop_foreign_key, foreign_key_actions, has_on_update};
 pub use tables::{duplicate_table, rename_table};

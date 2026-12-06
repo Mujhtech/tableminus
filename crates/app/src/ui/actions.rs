@@ -34,6 +34,8 @@ actions!(
         MigrateToPostgres,
         /// The server's sessions, to cancel a query or kill a process.
         ShowProcesses,
+        /// The server's users and their privileges.
+        ShowUsers,
         /// Open `.sql` files in query tabs.
         OpenSqlFile,
     ]

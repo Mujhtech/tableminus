@@ -30,6 +30,7 @@ mod sessions;
 pub mod settings;
 mod sql_dialog;
 mod toast;
+mod users;
 mod structure_view;
 mod table_tab;
 mod workspace;

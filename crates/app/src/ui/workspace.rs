@@ -34,6 +34,7 @@ use super::{
     diagram::{DiagramEvent, DiagramTab},
     migrate::MigrateTab,
     processes::ProcessesTab,
+    users::UsersTab,
     name_dialog,
     new_table,
     picker::{self, PickItem},
@@ -58,6 +59,7 @@ enum TabItem {
     Diagram(Entity<DiagramTab>),
     Migrate(Entity<MigrateTab>),
     Processes(Entity<ProcessesTab>),
+    Users(Entity<UsersTab>),
 }
 
 impl TabItem {
@@ -68,6 +70,7 @@ impl TabItem {
             TabItem::Diagram(_) => "ER Diagram".into(),
             TabItem::Migrate(_) => "Migrate to PostgreSQL".into(),
             TabItem::Processes(_) => "Process List".into(),
+            TabItem::Users(_) => "Users".into(),
         }
     }
 
@@ -80,6 +83,7 @@ impl TabItem {
             TabItem::Diagram(_) => IconName::Network,
             TabItem::Migrate(_) => IconName::ArrowRightLeft,
             TabItem::Processes(_) => IconName::Activity,
+            TabItem::Users(_) => IconName::Users,
         }
     }
 
@@ -90,6 +94,7 @@ impl TabItem {
             TabItem::Diagram(tab) => tab.read(cx).focus_handle(cx),
             TabItem::Migrate(tab) => tab.read(cx).focus_handle(cx),
             TabItem::Processes(tab) => tab.read(cx).focus_handle(cx),
+            TabItem::Users(tab) => tab.read(cx).focus_handle(cx),
         }
     }
 }
@@ -298,7 +303,7 @@ impl Workspace {
                     }
                 }
                 TabItem::Diagram(_) => SavedTab::Diagram,
-                TabItem::Migrate(_) | TabItem::Processes(_) => continue,
+                TabItem::Migrate(_) | TabItem::Processes(_) | TabItem::Users(_) => continue,
             };
             if ix <= self.active {
                 active = tabs.len();
@@ -1105,6 +1110,25 @@ impl Workspace {
         }
     }
 
+    /// The server's users and their privileges, in one tab.
+    fn open_users(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !tm_schema::manages_users(self.db.dialect()) {
+            let name = self.config.driver.label();
+            window.push_toast(Toast::info(format!("Users are managed here on PostgreSQL and MySQL, not {name}")), cx);
+            return;
+        }
+        let ix = match self.tabs.iter().position(|tab| matches!(tab, TabItem::Users(_))) {
+            Some(ix) => ix,
+            None => {
+                let db = self.db.clone();
+                let tab = cx.new(|cx| UsersTab::new(db, window, cx));
+                self.tabs.push(TabItem::Users(tab));
+                self.tabs.len() - 1
+            }
+        };
+        self.activate(ix, window, cx);
+    }
+
     /// The server's process list, in one tab.
     fn open_processes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if tm_schema::process_list(self.db.dialect()).is_none() {
@@ -1185,7 +1209,11 @@ impl Workspace {
             .iter()
             .filter_map(|tab| match tab {
                 TabItem::Table(tab) => Some(tab.clone()),
-                TabItem::Query(_) | TabItem::Diagram(_) | TabItem::Migrate(_) | TabItem::Processes(_) => None,
+                TabItem::Query(_)
+                | TabItem::Diagram(_)
+                | TabItem::Migrate(_)
+                | TabItem::Processes(_)
+                | TabItem::Users(_) => None,
             })
             .collect()
     }
@@ -1577,6 +1605,7 @@ impl Workspace {
                 tab.update(cx, |tab, cx| tab.set_tables(&tables, cx));
             }
             Some(TabItem::Processes(tab)) => tab.update(cx, |tab, cx| tab.load(cx)),
+            Some(TabItem::Users(tab)) => tab.update(cx, |tab, cx| tab.load(None, window, cx)),
             _ => {}
         }
     }
@@ -2487,7 +2516,7 @@ impl Workspace {
             Some(TabItem::Table(tab)) => tab.update(cx, |tab, cx| tab.render_inspector(window, cx)),
             Some(TabItem::Query(tab)) => tab.update(cx, |tab, cx| tab.render_inspector(window, cx)),
             Some(TabItem::Diagram(tab)) => tab.read(cx).render_inspector(cx),
-            Some(TabItem::Migrate(_)) | Some(TabItem::Processes(_)) | None => div()
+            Some(TabItem::Migrate(_)) | Some(TabItem::Processes(_)) | Some(TabItem::Users(_)) | None => div()
                 .pt_8()
                 .text_sm()
                 .text_center()
@@ -2601,6 +2630,7 @@ impl Workspace {
             TabItem::Diagram(tab) => tab.clone().into_any_element(),
             TabItem::Migrate(tab) => tab.clone().into_any_element(),
             TabItem::Processes(tab) => tab.clone().into_any_element(),
+            TabItem::Users(tab) => tab.clone().into_any_element(),
         };
 
         v_flex()
@@ -2683,6 +2713,7 @@ impl Workspace {
             // `migrate-run`, `migrate-view:tables|issues|log|sql` and
             // `migrate-expand:TABLE`.
             "processes" => self.open_processes(window, cx),
+            "users" => self.open_users(window, cx),
             "migrate" => {
                 self.open_migrate(window, cx);
                 if let Some(TabItem::Migrate(tab)) = self.tabs.get(self.active).filter(|_| !arg.is_empty()) {
@@ -2829,6 +2860,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ShowDiagram, window, cx| this.open_diagram(None, window, cx)))
             .on_action(cx.listener(|this, _: &MigrateToPostgres, window, cx| this.open_migrate(window, cx)))
             .on_action(cx.listener(|this, _: &ShowProcesses, window, cx| this.open_processes(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowUsers, window, cx| this.open_users(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.sidebar_visible = !this.sidebar_visible;
                 cx.notify();
