@@ -3,6 +3,10 @@
 //! read their schemas and run SQL through TableMinus, which keeps the
 //! passwords to itself.
 //!
+//! Beside its tools it offers resources (the connections, a connection's
+//! schema, a table's structure), prompts (tasks such as exploring a
+//! database) and completions of connection names.
+//!
 //! It speaks MCP's Streamable HTTP transport on 127.0.0.1 and answers each
 //! request with one JSON response. Requests from web pages are turned away:
 //! the `Host` must be the loopback address and an `Origin`, when there is
@@ -10,6 +14,8 @@
 //! reported to the app as an [`Event`].
 
 mod http;
+mod prompts;
+mod resources;
 mod tools;
 
 use std::{sync::Arc, time::Duration};

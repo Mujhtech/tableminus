@@ -16,7 +16,7 @@ use std::{
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
-use crate::{Agent, Event, Host, PROTOCOL_VERSIONS, tools};
+use crate::{Agent, Event, Host, PROTOCOL_VERSIONS, prompts, resources, tools};
 
 /// The endpoint agents are given.
 const PATH: &str = "/mcp";
@@ -27,7 +27,8 @@ const LOOPBACK: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
 
 const INSTRUCTIONS: &str = "TableMinus is a database client; these tools reach the databases saved in it. \
 Call list_connections first, then list_tables and describe_table to learn a schema, then run_query to run \
-SQL in that connection's dialect (add a LIMIT to big reads). The user sees each call in TableMinus. \
+SQL in that connection's dialect (add a LIMIT to big reads). A connection's whole schema, a line per table, \
+is also the resource tableminus://connection/{name}/schema. The user sees each call in TableMinus. \
 Statements that change data run only if the user allows it there; if one is declined, don't retry it.";
 
 /// The server, listening until it is dropped.
@@ -211,6 +212,12 @@ fn handle(state: &State, session: &str, message: &Value) -> Option<Value> {
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools::list() })),
         "tools/call" => tools::call(state, session, params),
+        "resources/list" => Ok(resources::list(state)),
+        "resources/templates/list" => Ok(resources::templates()),
+        "resources/read" => resources::read(state, session, params),
+        "prompts/list" => Ok(prompts::list()),
+        "prompts/get" => prompts::get(state, params),
+        "completion/complete" => Ok(prompts::complete(state, params)),
         "initialize" => Err((-32600, "Already initialized".to_string())),
         _ => Err((-32601, format!("Method not found: {method}"))),
     };
@@ -238,7 +245,12 @@ fn initialize(state: &State, params: &Value) -> (String, Value) {
     state.host.event(Event::Connected(agent));
     let result = json!({
         "protocolVersion": protocol,
-        "capabilities": { "tools": { "listChanged": false } },
+        "capabilities": {
+            "tools": { "listChanged": false },
+            "resources": { "subscribe": false, "listChanged": false },
+            "prompts": { "listChanged": false },
+            "completions": {},
+        },
         "serverInfo": { "name": "tableminus", "title": "TableMinus", "version": env!("CARGO_PKG_VERSION") },
         "instructions": INSTRUCTIONS,
     });

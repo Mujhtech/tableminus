@@ -188,6 +188,57 @@ fn an_agent_reads_a_database() {
     assert_eq!(preview.unwrap().rows[1], ["2", "NULL"]);
 }
 
+fn rpc(port: u16, session: &str, method: &str, params: Value) -> Value {
+    let response = post(port, Some(session), json!({ "jsonrpc": "2.0", "id": 5, "method": method, "params": params }));
+    assert_eq!(response.status, 200, "{}", response.body);
+    response.json()
+}
+
+#[test]
+fn resources_prompts_and_completions() {
+    let (server, host) = start(false);
+    let port = server.port();
+    let session = initialize(port);
+    let list = rpc(port, &session, "resources/list", json!({}))["result"]["resources"].clone();
+    let uris: Vec<&str> = list.as_array().unwrap().iter().map(|r| r["uri"].as_str().unwrap()).collect();
+    assert_eq!(uris, ["tableminus://connections", "tableminus://connection/Shop/schema"]);
+    let templates = rpc(port, &session, "resources/templates/list", json!({}));
+    assert_eq!(templates["result"]["resourceTemplates"].as_array().unwrap().len(), 2);
+
+    // A schema is a line per table; a read is reported like a call.
+    let read = |uri: &str| rpc(port, &session, "resources/read", json!({ "uri": uri }));
+    let schema = read("tableminus://connection/Shop/schema");
+    let content = &schema["result"]["contents"][0];
+    assert_eq!(content["mimeType"], "text/plain");
+    assert!(content["text"].as_str().unwrap().contains("orders(id INTEGER primary key, total REAL not null, note TEXT)"));
+    assert!(host.events.lock().unwrap().iter().any(|e| matches!(e, Event::Started(call) if call.tool == "read_schema")));
+    let table = read("tableminus://connection/shop/table/orders");
+    let structure: Value = serde_json::from_str(table["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(structure["columns"].as_array().unwrap().len(), 3);
+    assert_eq!(read("tableminus://connection/Nope/schema")["error"]["code"], -32002);
+    assert_eq!(read("tableminus://connection/Shop/rows")["error"]["code"], -32002);
+    let connections = read("tableminus://connections");
+    assert!(connections["result"]["contents"][0]["text"].as_str().unwrap().contains("\"Shop\""));
+
+    // Prompts name the connection as it's saved.
+    let prompts = rpc(port, &session, "prompts/list", json!({}))["result"]["prompts"].clone();
+    assert_eq!(prompts.as_array().unwrap().len(), 3);
+    let args = json!({ "connection": "shop", "question": "Which order is biggest?" });
+    let prompt = rpc(port, &session, "prompts/get", json!({ "name": "answer_question", "arguments": args }));
+    let text = prompt["result"]["messages"][0]["content"]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("\"Shop\" database (SQLite)") && text.contains("Which order is biggest?"), "{text}");
+    let missing = rpc(port, &session, "prompts/get", json!({ "name": "answer_question", "arguments": { "connection": "Shop" } }));
+    assert_eq!(missing["error"]["code"], -32602);
+
+    let complete = rpc(
+        port,
+        &session,
+        "completion/complete",
+        json!({ "ref": { "type": "ref/prompt", "name": "explore_database" }, "argument": { "name": "connection", "value": "sh" } }),
+    );
+    assert_eq!(complete["result"]["completion"]["values"], json!(["Shop"]));
+}
+
 #[test]
 fn changes_wait_for_the_user() {
     let (server, host) = start(false);
@@ -230,7 +281,7 @@ fn the_transport_turns_away_what_it_should() {
     assert_eq!(request(port, "POST", &[("Content-Type", "text/plain"), ("Mcp-Session-Id", session.as_str())], &ping).status, 415);
     let parse = request(port, "POST", &[json, ("Mcp-Session-Id", session.as_str())], "{nope");
     assert_eq!((parse.status, parse.json()["error"]["code"].clone()), (400, json!(-32700)));
-    let unknown = post(port, Some(&session), json!({ "jsonrpc": "2.0", "id": 4, "method": "resources/list" }));
+    let unknown = post(port, Some(&session), json!({ "jsonrpc": "2.0", "id": 4, "method": "sampling/createMessage" }));
     assert_eq!(unknown.json()["error"]["code"], -32601);
     // Ending the session.
     assert_eq!(request(port, "DELETE", &[("Mcp-Session-Id", session.as_str())], "").status, 200);

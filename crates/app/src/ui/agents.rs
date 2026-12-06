@@ -826,6 +826,7 @@ fn tool_name(tool: &str) -> (&'static str, IconName) {
         "list_tables" => ("List tables", IconName::LayoutGrid),
         "describe_table" => ("Describe", IconName::Table),
         "run_query" => ("Run SQL", IconName::SquareTerminal),
+        "read_schema" => ("Read schema", IconName::Network),
         _ => ("Tool", IconName::Bot),
     }
 }

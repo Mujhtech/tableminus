@@ -1,4 +1,6 @@
 //! The tools agents call: what is saved, what is in it, and running SQL.
+//! Resource reads go through the same steps ([`perform`]), so the app
+//! sees them as calls too.
 
 use std::time::Instant;
 
@@ -13,6 +15,8 @@ const DEFAULT_ROWS: usize = 100;
 const MAX_ROWS: usize = 1000;
 /// About this much JSON of rows in one answer, whatever `max_rows` says.
 const ROWS_BUDGET: usize = 512 * 1024;
+/// About this much text of schema in one read.
+const SCHEMA_BUDGET: usize = 256 * 1024;
 /// Characters of one value sent back.
 const CELL_LIMIT: usize = 10_000;
 /// What the app keeps for a look: the first rows, values cut short.
@@ -85,8 +89,9 @@ pub(crate) fn list() -> Value {
 }
 
 /// What a tool sends back, and what the app is told.
-struct Answer {
-    payload: Value,
+pub(crate) struct Answer {
+    /// JSON, or text (a schema) as a JSON string.
+    pub(crate) payload: Value,
     summary: String,
     preview: Option<Preview>,
 }
@@ -100,6 +105,15 @@ pub(crate) fn call(state: &State, session: &str, params: &Value) -> Result<Value
     }
     let empty = Value::Object(Map::new());
     let args = params.get("arguments").filter(|a| a.is_object()).unwrap_or(&empty);
+    Ok(match perform(state, session, name, args) {
+        Ok(answer) => json!({ "content": [{ "type": "text", "text": answer.payload.to_string() }] }),
+        Err(message) => json!({ "content": [{ "type": "text", "text": message }], "isError": true }),
+    })
+}
+
+/// Do what `name` (a tool, or `read_schema`) asks with `args`, telling
+/// the app when it starts and how it ends.
+pub(crate) fn perform(state: &State, session: &str, name: &str, args: &Value) -> Result<Answer, String> {
     let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
     let host = &*state.host;
     let connections = host.connections();
@@ -133,18 +147,12 @@ pub(crate) fn call(state: &State, session: &str, params: &Value) -> Result<Value
     let mut start = Instant::now();
     let result = run(host, &call, &connections, config, args, &mut start);
     let elapsed = start.elapsed();
-    let (outcome, reply) = match result {
-        Ok(Answer { payload, summary, preview }) => (
-            Outcome { ok: true, summary, elapsed, preview },
-            json!({ "content": [{ "type": "text", "text": payload.to_string() }] }),
-        ),
-        Err(message) => (
-            Outcome { ok: false, summary: message.clone(), elapsed, preview: None },
-            json!({ "content": [{ "type": "text", "text": message }], "isError": true }),
-        ),
+    let outcome = match &result {
+        Ok(answer) => Outcome { ok: true, summary: answer.summary.clone(), elapsed, preview: answer.preview.clone() },
+        Err(message) => Outcome { ok: false, summary: message.clone(), elapsed, preview: None },
     };
     host.event(Event::Finished { call: call.id, outcome });
-    Ok(reply)
+    result
 }
 
 fn run(
@@ -179,8 +187,47 @@ fn run(
     match call.tool.as_str() {
         "list_tables" => list_tables(&*db, args),
         "describe_table" => describe_table(&*db, args),
+        "read_schema" => read_schema(&*db, config),
         _ => run_query(&*db, call.subject.as_deref().unwrap_or_default(), args),
     }
+}
+
+/// Every table and view with its columns, a line each, as far as
+/// [`SCHEMA_BUDGET`] goes.
+fn read_schema(db: &dyn Database, config: &ConnectionConfig) -> Result<Answer, String> {
+    let tables = db.tables().map_err(|err| format!("{err:#}"))?;
+    let mut text = format!("-- {} ({}): each line is a table or view and its columns.\n", config.name, config.driver.label());
+    let mut shown = 0;
+    for table in &tables {
+        if text.len() > SCHEMA_BUDGET {
+            break;
+        }
+        let columns: Vec<String> = match db.columns(table) {
+            Ok(columns) => columns
+                .iter()
+                .map(|c| {
+                    let mut column = c.name.clone();
+                    if !c.data_type.is_empty() {
+                        column = format!("{column} {}", c.data_type);
+                    }
+                    if c.primary_key {
+                        column.push_str(" primary key");
+                    } else if !c.nullable {
+                        column.push_str(" not null");
+                    }
+                    column
+                })
+                .collect(),
+            Err(err) => vec![format!("columns unreadable: {err}")],
+        };
+        let view = if table.kind == TableKind::View { " -- view" } else { "" };
+        text.push_str(&format!("{}({}){view}\n", qualified(table), columns.join(", ")));
+        shown += 1;
+    }
+    if shown < tables.len() {
+        text.push_str(&format!("-- …and {} more; list_tables and describe_table give them.\n", tables.len() - shown));
+    }
+    Ok(Answer { payload: Value::String(text), summary: plural(tables.len(), "table"), preview: None })
 }
 
 fn list_tables(db: &dyn Database, args: &Value) -> Result<Answer, String> {
@@ -297,7 +344,7 @@ fn run_query(db: &dyn Database, sql: &str, args: &Value) -> Result<Answer, Strin
 }
 
 /// By name, then ignoring case, then by id.
-fn find_connection<'a>(connections: &'a [ConnectionConfig], name: &str) -> Option<&'a ConnectionConfig> {
+pub(crate) fn find_connection<'a>(connections: &'a [ConnectionConfig], name: &str) -> Option<&'a ConnectionConfig> {
     let name = name.trim();
     connections
         .iter()
@@ -335,7 +382,7 @@ fn describe_connection(config: &ConnectionConfig) -> Value {
     connection
 }
 
-fn names(connections: &[ConnectionConfig]) -> String {
+pub(crate) fn names(connections: &[ConnectionConfig]) -> String {
     if connections.is_empty() {
         return "none".into();
     }
