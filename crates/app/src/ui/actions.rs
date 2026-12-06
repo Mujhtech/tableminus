@@ -124,6 +124,8 @@ actions!(
         SaveQuery,
         /// Write the query to another `.sql` file.
         SaveQueryAs,
+        /// Comment the selected lines out, or back in.
+        ToggleComment,
         CancelQuery,
         /// Show how the server would run the statement under the cursor.
         Explain,
@@ -198,6 +200,7 @@ pub fn bind_keys(cx: &mut App) {
         // query tab saves its file, as an editor does.
         KeyBinding::new("cmd-s", SaveQuery, Some("QueryTab")),
         KeyBinding::new("cmd-alt-shift-s", SaveQueryAs, Some("QueryTab")),
+        KeyBinding::new("cmd-/", ToggleComment, Some("QueryTab")),
         KeyBinding::new("cmd-.", CancelQuery, Some("QueryTab")),
         KeyBinding::new("cmd-shift-e", Explain, Some("QueryTab")),
         KeyBinding::new("cmd-alt-e", ExplainWithAi, Some("QueryTab")),

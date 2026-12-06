@@ -154,6 +154,35 @@ impl QueryTab {
     }
 
     /// ⌘S: write the query to its file, asking where the first time.
+    /// ⌘/: comment the lines the selection touches (the cursor's line when
+    /// none), or uncomment them, as one edit to undo.
+    fn toggle_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(marker) = tm_sql::line_comment(self.db.dialect()) else {
+            return;
+        };
+        self.editor.update(cx, |editor, cx| {
+            let text = editor.text().to_string();
+            let selected = editor.selected_range();
+            let start = text[..selected.start].rfind('\n').map_or(0, |at| at + 1);
+            // A selection ending at a line's start leaves that line out.
+            let mut end = selected.end;
+            if end > selected.start && text[..end].ends_with('\n') {
+                end -= 1;
+            }
+            let end = text[end..].find('\n').map_or(text.len(), |at| end + at);
+            let lines = tm_sql::toggle_comments(&text[start..end], marker);
+            let grown = lines.len() as isize - (end - start) as isize;
+            editor.set_selected_range(start..end, cx);
+            editor.replace(lines.clone(), window, cx);
+            if selected.is_empty() {
+                let caret = (selected.start as isize + grown).max(start as isize) as usize;
+                editor.set_selected_range(caret..caret, cx);
+            } else {
+                editor.set_selected_range(start..start + lines.len(), cx);
+            }
+        });
+    }
+
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.path.clone() {
             Some(path) => self.write_to(path, window, cx),
@@ -952,6 +981,7 @@ impl Render for QueryTab {
             }))
             .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save(window, cx)))
             .on_action(cx.listener(|this, _: &SaveQueryAs, window, cx| this.save_as(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleComment, window, cx| this.toggle_comment(window, cx)))
             .on_action(cx.listener(|this, _: &CancelQuery, _, cx| this.cancel(cx)))
             .on_action(cx.listener(|this, _: &Explain, window, cx| this.explain(window, cx)))
             .on_action(cx.listener(|this, _: &ExplainWithAi, _, cx| this.ask_explain(cx)))

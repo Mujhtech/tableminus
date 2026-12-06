@@ -130,6 +130,47 @@ pub fn format(sql: &str) -> String {
     sqlformat::format(sql, &sqlformat::QueryParams::None, &options)
 }
 
+/// The line comment `dialect` writes: `--`, or `//` in the MongoDB shell.
+/// Redis commands have none.
+pub fn line_comment(dialect: Dialect) -> Option<&'static str> {
+    match dialect {
+        Dialect::Mongo => Some("//"),
+        Dialect::Redis => None,
+        _ => Some("--"),
+    }
+}
+
+/// `block`'s lines commented with `marker` (`--`), each after the indent
+/// they share; or uncommented, when every line that isn't blank already is.
+pub fn toggle_comments(block: &str, marker: &str) -> String {
+    let lines: Vec<&str> = block.split('\n').collect();
+    let written: Vec<&&str> = lines.iter().filter(|l| !l.trim().is_empty()).collect();
+    let indent_of = |line: &str| line.len() - line.trim_start().len();
+    let commented = !written.is_empty() && written.iter().all(|l| l.trim_start().starts_with(marker));
+    let out: Vec<String> = if commented {
+        lines
+            .iter()
+            .map(|line| {
+                let at = indent_of(line);
+                match line[at..].strip_prefix(marker) {
+                    Some(rest) => format!("{}{}", &line[..at], rest.strip_prefix(' ').unwrap_or(rest)),
+                    None => line.to_string(),
+                }
+            })
+            .collect()
+    } else {
+        let at = written.iter().map(|l| indent_of(l)).min().unwrap_or(0);
+        lines
+            .iter()
+            .map(|line| match line.trim().is_empty() {
+                true => line.to_string(),
+                false => format!("{}{marker} {}", &line[..at], &line[at..]),
+            })
+            .collect()
+    };
+    out.join("\n")
+}
+
 /// True when every statement only reads. Used by safe mode to decide whether
 /// to ask before running on a production connection. Unknown statements
 /// count as writes.
@@ -415,6 +456,18 @@ fn dollar_tag(sql: &str, at: usize) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn comments_toggle_by_the_lines_shared_indent() {
+        use super::toggle_comments;
+        let sql = "  SELECT *\n\n    FROM t";
+        let commented = toggle_comments(sql, "--");
+        assert_eq!(commented, "  -- SELECT *\n\n  --   FROM t");
+        assert_eq!(toggle_comments(&commented, "--"), sql);
+        // Some lines commented: comment them all.
+        assert_eq!(toggle_comments("-- a\nb", "--"), "-- -- a\n-- b");
+        assert_eq!(toggle_comments("--a", "--"), "a");
+    }
+
     use super::*;
 
     fn texts(sql: &str, dialect: Dialect) -> Vec<&str> {

@@ -177,6 +177,7 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Explain with AI", ExplainWithAi),
                 MenuItem::action("Stop", CancelQuery),
                 MenuItem::action("Format SQL", FormatSql),
+                MenuItem::action("Toggle Comment", ToggleComment),
                 MenuItem::action("Save to Favorites", SaveFavorite),
             ],
             disabled: false,
