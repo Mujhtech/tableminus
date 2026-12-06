@@ -179,8 +179,21 @@ impl Driver {
         }
     }
 
-    /// The inputs the connection form shows, in order.
+    /// The inputs the connection form shows, in order: the engine's own,
+    /// then for a server, what to run on connecting and how often to ping.
     pub fn fields(self) -> Vec<FieldSpec> {
+        let mut fields = self.engine_fields();
+        if !self.is_file_based() && !self.is_cloud_api() {
+            fields.push(spec(Field::Option("startup"), "Startup", "Statements run on connecting, as SET …; SET …"));
+            // MongoDB's driver keeps its own connections alive.
+            if self != Driver::Mongo {
+                fields.push(spec(Field::Option("keepalive"), "Keep alive", "Seconds between pings (empty: none)"));
+            }
+        }
+        fields
+    }
+
+    fn engine_fields(self) -> Vec<FieldSpec> {
         use Field::*;
         let server = |db_label: &'static str, db_placeholder: &'static str| {
             vec![
@@ -196,12 +209,14 @@ impl Driver {
             Driver::DuckDb => vec![spec(File, "File", "/path/to/data.duckdb (empty: in memory)")],
             Driver::Postgres | Driver::Cockroach => {
                 let mut fields = server("Database", "Database");
+                fields.push(spec(Option("socket"), "Socket", "/tmp or /var/run/postgresql (instead of the host)"));
                 fields.push(spec(Option("sslmode"), "SSL mode", "prefer, require or disable"));
                 fields.push(spec(Option("sslrootcert"), "CA file", "Optional root certificate (.crt)"));
                 fields
             }
             Driver::Mysql => {
                 let mut fields = server("Database", "Database");
+                fields.push(spec(Option("socket"), "Socket", "/tmp/mysql.sock (instead of host and port)"));
                 fields.push(spec(Option("sslmode"), "SSL mode", "disable (default), prefer, require or verify"));
                 fields.push(spec(Option("sslrootcert"), "CA file", "Optional root certificate (.pem)"));
                 fields
@@ -219,6 +234,7 @@ impl Driver {
             }
             Driver::Redis | Driver::Valkey => {
                 let mut fields = server("Database", "0");
+                fields.push(spec(Option("socket"), "Socket", "/tmp/redis.sock (instead of host and port)"));
                 fields.push(spec(Flag("tls"), "Use TLS", ""));
                 fields
             }

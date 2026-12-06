@@ -35,6 +35,7 @@ impl Mysql {
             .user(Some(&config.user))
             .pass((!config.password.is_empty()).then_some(&config.password))
             .db_name((!config.database.is_empty()).then_some(&config.database))
+            .socket((!config.option("socket").is_empty()).then(|| config.option("socket")))
             .tcp_connect_timeout(Some(std::time::Duration::from_secs(10)));
         let ssl = ssl_opts(config)?;
         let opts: Opts = builder.clone().ssl_opts(ssl.clone()).into();

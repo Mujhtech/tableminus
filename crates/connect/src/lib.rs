@@ -1,9 +1,16 @@
 //! Open a connection: start the SSH tunnel when one is configured, then
-//! hand the (possibly rewritten) address to the right driver.
+//! hand the (possibly rewritten) address to the right driver; run the
+//! connection's startup statements, and ping it to keep it alive.
 
-use std::sync::Arc;
+use std::{
+    sync::{
+        Arc,
+        mpsc::{self, RecvTimeoutError},
+    },
+    time::Duration,
+};
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use tm_core::{
     ColumnInfo, ConnectionConfig, Database, Dialect, Driver, ForeignKey, IndexInfo, ObjectInfo, QueryResult,
     TableInfo, TableStats, TableStructure, TriggerInfo, Value,
@@ -11,8 +18,8 @@ use tm_core::{
 use tm_ssh::Tunnel;
 
 pub fn connect(config: &ConnectionConfig) -> Result<Arc<dyn Database>> {
-    // Files and HTTPS APIs have no host of their own to tunnel to.
-    let tunnels = !config.driver.is_file_based() && !config.driver.is_cloud_api();
+    // Files, HTTPS APIs and sockets have no host of their own to tunnel to.
+    let tunnels = !config.driver.is_file_based() && !config.driver.is_cloud_api() && config.option("socket").is_empty();
     if config.ssh.is_some() && config.driver == Driver::Mongo && !config.option("uri").is_empty() {
         bail!("an SSH tunnel needs the host and port fields; clear the URI to use one");
     }
@@ -26,10 +33,90 @@ pub fn connect(config: &ConnectionConfig) -> Result<Arc<dyn Database>> {
         config.port = tunnel.local_port();
     }
     let db = open(&config)?;
-    Ok(match tunnel {
-        Some(tunnel) => Arc::new(Tunneled { db, _tunnel: tunnel }),
-        None => db,
+    for statement in statements(config.option("startup")) {
+        db.execute(&statement).with_context(|| format!("running the startup statement {statement}"))?;
+    }
+    let keep_alive = match (config.option("keepalive").trim(), ping(db.dialect())) {
+        ("", _) | (_, None) => None,
+        (seconds, Some(sql)) => {
+            let seconds: u64 = seconds.parse().context("keep alive takes a number of seconds")?;
+            (seconds > 0).then(|| KeepAlive::start(&db, sql, Duration::from_secs(seconds)))
+        }
+    };
+    Ok(match (tunnel, keep_alive) {
+        (None, None) => db,
+        (tunnel, keep_alive) => Arc::new(Held { db, _tunnel: tunnel, _keep_alive: keep_alive }),
     })
+}
+
+/// `text`'s statements, split at semicolons outside quotes, `--` comments
+/// and blank statements left out.
+fn statements(text: &str) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '\'' | '"' | '`') => quote = Some(c),
+            (Some(q), _) if c == q => quote = None,
+            (None, '-') if chars.peek() == Some(&'-') => {
+                // To the end of the line.
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                current.push('\n');
+                continue;
+            }
+            (None, ';') => {
+                statements.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    statements.push(current);
+    statements.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+}
+
+/// A cheap request to keep a connection busy, where one helps: HTTPS APIs
+/// and MongoDB's own pool don't need it.
+fn ping(dialect: Dialect) -> Option<&'static str> {
+    match dialect {
+        Dialect::Oracle => Some("SELECT 1 FROM DUAL"),
+        Dialect::Redis => Some("PING"),
+        Dialect::Cassandra => Some("SELECT release_version FROM system.local"),
+        Dialect::Mongo | Dialect::BigQuery | Dialect::Snowflake | Dialect::Sqlite | Dialect::DuckDb => None,
+        _ => Some("SELECT 1"),
+    }
+}
+
+/// Pings a connection every so often, so that the server, or a firewall
+/// on the way, doesn't drop it for being idle; stops when dropped.
+struct KeepAlive(#[allow(dead_code)] mpsc::Sender<()>);
+
+impl KeepAlive {
+    fn start(db: &Arc<dyn Database>, sql: &'static str, every: Duration) -> Self {
+        let (stop, stopped) = mpsc::channel::<()>();
+        let db = Arc::downgrade(db);
+        let pinger = move || {
+            while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
+                let Some(db) = db.upgrade() else {
+                    break;
+                };
+                if let Err(err) = db.execute(sql) {
+                    eprintln!("keep alive: {err:#}");
+                }
+            }
+        };
+        if let Err(err) = std::thread::Builder::new().name("keep-alive".into()).spawn(pinger) {
+            eprintln!("keep alive: {err}");
+        }
+        Self(stop)
+    }
 }
 
 /// The driver for `config.driver`, or an error when this build left it out.
@@ -83,13 +170,15 @@ fn port(config: &ConnectionConfig) -> u16 {
     }
 }
 
-/// A connection that owns its tunnel, so the tunnel lives exactly as long.
-struct Tunneled {
+/// A connection that owns its tunnel and its pinger, so they live exactly
+/// as long.
+struct Held {
     db: Arc<dyn Database>,
-    _tunnel: Tunnel,
+    _tunnel: Option<Tunnel>,
+    _keep_alive: Option<KeepAlive>,
 }
 
-impl Database for Tunneled {
+impl Database for Held {
     fn dialect(&self) -> Dialect {
         self.db.dialect()
     }
@@ -171,6 +260,90 @@ impl Database for Tunneled {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_text_splits_into_statements() {
+        assert_eq!(
+            statements("SET a = 'x;y'; -- why\nSET b = 1;\n\n  ;SELECT \"c;\""),
+            ["SET a = 'x;y'", "SET b = 1", "SELECT \"c;\""]
+        );
+        assert!(statements("  ").is_empty());
+    }
+
+    /// Through the sockets `TM_TEST_POSTGRES_SOCKET` (its folder) and
+    /// `TM_TEST_MYSQL_SOCKET` name: the startup statements set the session
+    /// up, and a one-second keep-alive keeps it from sitting idle.
+    #[test]
+    fn sockets_startup_and_keep_alive_on_live_servers() {
+        for (var, driver, user, own_id, idle) in [
+            (
+                "TM_TEST_POSTGRES_SOCKET",
+                Driver::Postgres,
+                "postgres",
+                "SELECT pg_backend_pid()",
+                "SELECT EXTRACT(EPOCH FROM now() - state_change)::int FROM pg_stat_activity WHERE pid = ",
+            ),
+            (
+                "TM_TEST_MYSQL_SOCKET",
+                Driver::Mysql,
+                "root",
+                "SELECT CONNECTION_ID()",
+                "SELECT TIME FROM information_schema.PROCESSLIST WHERE ID = ",
+            ),
+        ] {
+            let Ok(socket) = std::env::var(var) else {
+                continue;
+            };
+            let mut config = ConnectionConfig::default();
+            config.driver = driver;
+            config.user = user.into();
+            config.host = "nowhere.invalid".into();
+            config.options.insert("socket".into(), socket);
+            let plain = connect(&config).unwrap();
+            config.options.insert("startup".into(), "SET @tm_x = 1; -- MySQL's\nSELECT 1".into());
+            if driver == Driver::Postgres {
+                config.options.insert("startup".into(), "SET application_name = 'tm startup'".into());
+            }
+            config.options.insert("keepalive".into(), "1".into());
+            let db = connect(&config).unwrap();
+            let check = match driver {
+                Driver::Postgres => "SELECT current_setting('application_name')",
+                _ => "SELECT @tm_x",
+            };
+            let set = db.execute(check).unwrap().rows[0][0].to_string();
+            assert!(set == "tm startup" || set == "1", "{var}: {set}");
+            // Redis: a name set on connecting, through the socket.
+            if let Some(socket) = std::env::var("TM_TEST_REDIS_SOCKET").ok().filter(|_| driver == Driver::Postgres) {
+                let mut config = ConnectionConfig::default();
+                config.driver = Driver::Redis;
+                config.host = "nowhere.invalid".into();
+                config.options.insert("socket".into(), socket);
+                config.options.insert("startup".into(), "CLIENT SETNAME tm_startup".into());
+                let redis = connect(&config).unwrap();
+                let name = redis.execute("CLIENT GETNAME").unwrap();
+                assert!(format!("{:?}", name.rows).contains("tm_startup"), "{:?}", name.rows);
+            }
+            let id = db.execute(own_id).unwrap().rows[0][0].to_string();
+            std::thread::sleep(Duration::from_millis(3500));
+            let idle = plain.execute(&format!("{idle}{id}")).unwrap().rows[0][0].to_string();
+            assert!(idle.parse::<i64>().unwrap() < 2, "{var}: idle for {idle}s");
+        }
+    }
+
+    /// Startup statements run on the connection opened.
+    #[test]
+    fn startup_statements_run_on_connecting() {
+        let path = std::env::temp_dir().join(format!("tm-startup-{}.sqlite", std::process::id()));
+        let mut config = ConnectionConfig::default();
+        config.driver = Driver::Sqlite;
+        config.path = path.display().to_string();
+        config.options.insert("startup".into(), "CREATE TABLE IF NOT EXISTS t(a); INSERT INTO t VALUES (1)".into());
+        let db = connect(&config).unwrap();
+        let rows = db.execute("SELECT count(*) FROM t").unwrap().rows;
+        assert_eq!(rows[0][0], Value::Int(1));
+        drop(db);
+        std::fs::remove_file(path).ok();
+    }
 
     #[test]
     fn opens_sqlite_without_a_tunnel() {

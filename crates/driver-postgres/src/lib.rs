@@ -92,12 +92,16 @@ fn tls(config: &ConnectionConfig) -> Result<(SslMode, MakeTlsConnector)> {
 impl Postgres {
     pub fn connect(config: &ConnectionConfig) -> Result<Self> {
         let mut pg = postgres::Config::new();
-        pg.host(if config.host.is_empty() {
-            "localhost"
-        } else {
-            &config.host
-        })
-        .port(if config.port == 0 { 5432 } else { config.port })
+        // A socket's folder, or the socket itself (`.s.PGSQL.5432`), whose
+        // name holds the port; else the host.
+        let socket = std::path::Path::new(config.option("socket"));
+        let socket_port = socket.file_name().and_then(|n| n.to_str()?.strip_prefix(".s.PGSQL.")?.parse().ok());
+        match (socket.as_os_str().is_empty(), socket_port) {
+            (true, _) => pg.host(if config.host.is_empty() { "localhost" } else { &config.host }),
+            (false, Some(_)) => pg.host_path(socket.parent().unwrap_or(socket)),
+            (false, None) => pg.host_path(socket),
+        };
+        pg.port(socket_port.unwrap_or(if config.port == 0 { 5432 } else { config.port }))
         .user(&config.user)
         .application_name("TableMinus")
         .connect_timeout(std::time::Duration::from_secs(10));

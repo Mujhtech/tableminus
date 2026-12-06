@@ -36,7 +36,19 @@ impl Redis {
             "" => 0,
             db => db.parse().context("the database must be a number, such as 0")?,
         };
-        let url = format!("{scheme}://{auth}{host}:{port}/{db}");
+        let url = match config.option("socket") {
+            "" => format!("{scheme}://{auth}{host}:{port}/{db}"),
+            socket => {
+                let mut url = format!("redis+unix://{socket}?db={db}");
+                if !config.user.is_empty() {
+                    url.push_str(&format!("&user={}", encode(&config.user)));
+                }
+                if !config.password.is_empty() {
+                    url.push_str(&format!("&pass={}", encode(&config.password)));
+                }
+                url
+            }
+        };
         let client = redis::Client::open(url)?;
         let conn = client
             .get_connection_with_timeout(Duration::from_secs(10))
