@@ -175,6 +175,10 @@ pub struct Workspace {
     sessions: Option<Entity<super::sessions::SessionTabs>>,
     /// Writes the open tabs a moment after they last changed.
     _save_tabs: Task<()>,
+    /// The table a single click in the sidebar opened, its title in
+    /// italics: the next single click shows another table in its place,
+    /// unless it was kept (a double click, or a change made in it).
+    preview: Option<Entity<TableTab>>,
     _watch_busy: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -241,6 +245,7 @@ impl Workspace {
             committing: false,
             sessions: None,
             _save_tabs: Task::ready(()),
+            preview: None,
             _watch_busy: Task::ready(()),
             _subscriptions: subscriptions,
         };
@@ -771,7 +776,55 @@ impl Workspace {
             _ => false,
         });
         let ix = existing.unwrap_or_else(|| self.add_table_tab(table, true, window, cx));
+        // Opened on purpose (⌘P, a foreign key, the diagram): kept.
+        if self.preview_ix(cx) == Some(ix) {
+            self.keep_preview(cx);
+        }
         self.activate(ix, window, cx);
+    }
+
+    /// A single click in the sidebar: `table` in the preview tab, in place
+    /// of the table it showed (unless that one has changes), as in Zed.
+    fn preview_table(&mut self, table: TableInfo, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tabs.iter().position(|tab| matches!(tab, TabItem::Table(t) if t.read(cx).table == table)) {
+            self.activate(ix, window, cx);
+            return;
+        }
+        let replace = self.preview_ix(cx).filter(|&ix| match &self.tabs[ix] {
+            TabItem::Table(tab) => !tab.read(cx).has_changes(cx),
+            _ => false,
+        });
+        let ix = self.add_table_tab(table, true, window, cx);
+        let ix = match replace {
+            Some(old) => {
+                let tab = self.tabs.remove(ix);
+                self.tabs[old] = tab;
+                old
+            }
+            None => ix,
+        };
+        self.preview = match &self.tabs[ix] {
+            TabItem::Table(tab) => Some(tab.clone()),
+            _ => None,
+        };
+        self.activate(ix, window, cx);
+    }
+
+    /// Where the preview tab is, if one is open and still a preview.
+    fn preview_ix(&self, cx: &App) -> Option<usize> {
+        let preview = self.preview.as_ref()?;
+        self.tabs.iter().position(|tab| match tab {
+            TabItem::Table(tab) => tab == preview && !tab.read(cx).has_changes(cx),
+            _ => false,
+        })
+    }
+
+    /// The preview tab, kept: a double click, or anything that opens a
+    /// table on purpose.
+    fn keep_preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// A new tab on `table`, at the end; returns where.
@@ -785,8 +838,14 @@ impl Workspace {
         let db = self.db.clone();
         let tag = self.config.tag;
         let tab = cx.new(|cx| TableTab::new(db, tag, table, load_now, window, cx));
-        // The toolbar counts every table's pending changes.
-        self._subscriptions.push(cx.observe(&tab, |_, _, cx| cx.notify()));
+        // The toolbar counts every table's pending changes; a preview with
+        // changes is kept.
+        self._subscriptions.push(cx.observe(&tab, |this, tab, cx| {
+            if this.preview.as_ref() == Some(&tab) && tab.read(cx).has_changes(cx) {
+                this.preview = None;
+            }
+            cx.notify()
+        }));
         self._subscriptions.push(cx.subscribe_in(&tab, window, |this, _, event: &TableTabEvent, window, cx| match event {
             TableTabEvent::OpenFiltered { table, condition } => {
                 this.open_filtered(table.clone(), condition.clone(), window, cx)
@@ -1938,8 +1997,13 @@ impl Workspace {
                     .text_ellipsis()
                     .child(table.name.clone()),
             )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_table(table.clone(), window, cx)
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if event.click_count() >= 2 {
+                    this.open_table(table.clone(), window, cx);
+                    this.keep_preview(cx);
+                } else {
+                    this.preview_table(table.clone(), window, cx);
+                }
             }))
             .context_menu(move |menu, _, _| {
                 Self::table_menu(weak.clone(), menu_table.clone(), editable, diagram, menu)
@@ -2216,7 +2280,9 @@ impl Workspace {
         }
 
         // As in Zed: a tab shows its close button when active or hovered;
-        // a table with uncommitted edits shows a dot there instead.
+        // a table with uncommitted edits shows a dot there instead, and the
+        // preview tab's title is in italics.
+        let preview = self.preview_ix(cx);
         let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
             let group = SharedString::from(format!("tab-{ix}"));
             let dirty = match tab {
@@ -2240,6 +2306,7 @@ impl Workspace {
             let parted = ix != self.active && ix + 1 != self.active && ix + 1 < self.tabs.len();
             Tab::new()
                 .group(group.clone())
+                .when(preview == Some(ix), |tab| tab.italic())
                 .label(tab.title(cx))
                 .prefix(Icon::new(tab.icon(cx)).small().ml_2())
                 .suffix(
