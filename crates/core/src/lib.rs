@@ -16,7 +16,7 @@ use anyhow::Result;
 
 pub use config::{ConnectionConfig, Driver, Field, FieldSpec, SshConfig, Tag, split_uri_credentials};
 pub use dialect::Dialect;
-pub use logged::{Console, ConsoleEntry, Logged};
+pub use logged::{Console, ConsoleEntry, Logged, redact_passwords};
 pub use value::Value;
 
 /// The rows a statement returned, or how many rows it changed.

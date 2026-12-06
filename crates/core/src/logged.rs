@@ -92,6 +92,45 @@ impl Console {
     }
 }
 
+/// `sql` with the passwords it sets (`IDENTIFIED BY '…'`, `PASSWORD '…'`)
+/// starred out, for the console and for a statement shown before it runs.
+pub fn redact_passwords(sql: &str) -> String {
+    let lower = sql.to_ascii_lowercase();
+    let mut out = String::with_capacity(sql.len());
+    let mut at = 0;
+    loop {
+        let next = ["identified by", "password"]
+            .iter()
+            .filter_map(|key| lower[at..].find(key).map(|ix| at + ix + key.len()))
+            .min();
+        let Some(after) = next else {
+            break;
+        };
+        let open = after + (sql[after..].len() - sql[after..].trim_start().len());
+        if !sql[open..].starts_with('\'') {
+            out.push_str(&sql[at..after]);
+            at = after;
+            continue;
+        }
+        // The literal's end: `''` and a backslash escape a quote.
+        let bytes = sql.as_bytes();
+        let mut end = open + 1;
+        while end < bytes.len() {
+            match bytes[end] {
+                b'\\' => end += 2,
+                b'\'' if bytes.get(end + 1) == Some(&b'\'') => end += 2,
+                b'\'' => break,
+                _ => end += 1,
+            }
+        }
+        out.push_str(&sql[at..=open]);
+        out.push_str("********");
+        at = end.min(sql.len());
+    }
+    out.push_str(&sql[at..]);
+    out
+}
+
 /// A database that writes each request to a [`Console`] before returning.
 pub struct Logged {
     db: Arc<dyn Database>,
@@ -172,7 +211,7 @@ impl Database for Logged {
         self.log(|| format!("-- explain\n{statement}"), || self.db.explain(statement))
     }
     fn execute(&self, sql: &str) -> Result<QueryResult> {
-        self.log(|| sql.to_string(), || self.db.execute(sql))
+        self.log(|| redact_passwords(sql), || self.db.execute(sql))
     }
     fn stream(&self, sql: &str, size: usize, batch: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<bool>) -> Result<()> {
         self.log(|| sql.to_string(), || self.db.stream(sql, size, batch))
@@ -185,7 +224,7 @@ impl Database for Logged {
             || {
                 let mut text = String::from("-- transaction\n");
                 for statement in statements {
-                    text.push_str(statement);
+                    text.push_str(&redact_passwords(statement));
                     text.push_str(";\n");
                 }
                 text
@@ -242,6 +281,16 @@ impl Database for Logged {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passwords_are_starred_out() {
+        assert_eq!(
+            redact_passwords("CREATE USER 'a'@'%' IDENTIFIED BY 'it''s \\'secret'"),
+            "CREATE USER 'a'@'%' IDENTIFIED BY '********'"
+        );
+        assert_eq!(redact_passwords("ALTER ROLE \"a\" WITH LOGIN PASSWORD 'x'"), "ALTER ROLE \"a\" WITH LOGIN PASSWORD '********'");
+        assert_eq!(redact_passwords("SELECT password FROM users"), "SELECT password FROM users");
+    }
 
     struct Fake;
     impl Database for Fake {
