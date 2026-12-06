@@ -74,6 +74,9 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [x] Autocomplete: keywords, tables, columns, `alias.` columns
 - [x] Cancel a running query (⌘.)
 - [x] EXPLAIN view (⌘⇧E; plan as rows, per engine)
+- [x] Open and save `.sql` files in query tabs (⌘O, ⌘S, ⌥⇧⌘S), asking before closing unsaved ones
+- [x] ⌘/ comments the selected lines out, or back in
+- [x] Each database's tabs open again as they were left, unsaved queries included; a click previews a table in an italic tab the next click reuses
 
 ### M3: Editing data
 - [x] Double-click a cell to edit; Tab / ⇧Tab / Enter / Esc
@@ -92,43 +95,52 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [x] Filter builder (⌘F): column, operator, value; several filters combined
 - [x] Server-side sort (ORDER BY) instead of sorting one page
 - [x] Follow a foreign key to the referenced row (arrow in FK cells)
+- [x] A foreign key cell's menu picks a row of the referenced table, searchable by its name
+- [x] Quick filters from a cell's menu: equal to its value, not equal, containing it
+- [x] Hide columns from their header's menu or the footer's list; they stay hidden as the rows reload
+- [x] JSON values in Details indented and monospaced, written back as compactly as they were stored
 
 ### M4: Connections like TablePlus
 - [x] SSH tunnel (key, agent or password via system `ssh`; tested live against an OpenSSH server)
 - [x] SSL / TLS options: Postgres `sslmode`, MySQL (require / verify, tested live), Mongo, Cassandra, SQL Server, Redis, ClickHouse
 - [x] Passwords in the macOS keychain, not in the JSON file
 - [x] Connection colour and tag (local, development, testing, staging, production)
-- [x] Safe mode: confirm writes on production connections (grid commits and SQL)
+- [x] Safe mode in TablePlus's levels, per connection: silent, alert (writes or every statement), password (writes or every statement), read only; by default Production confirms writes. Query tabs, Commit, imports, restores and agents go through it
+- [x] Unix socket (PostgreSQL, MySQL, Redis), statements run on connecting, keep-alive pings
 - [x] Connection groups
 - [x] Connect from a URL (`postgres://…`, `sqlserver://…?TrustServerCertificate=true`, …)
 - [x] Import / export connections as JSON, without passwords; a connection already in the list is skipped
 - [x] Each connection in its own window (⌘N)
 - [x] Several connections in one window, from any engine, as tabs under the toolbar (as TablePlus's window tabs): ⌘⇧O or the toolbar opens another, a click or ⌃⌘] / ⌃⌘[ switches, closing one with uncommitted changes asks first
-- [x] Switch database / schema / keyspace / dataset (⌘K): every driver lists them (checked on screen with Redis)
+- [x] Switch database / schema / keyspace / dataset (⌘K): every driver lists them (checked on screen with Redis); create and drop databases and schemas from it
 - [x] Open anything (⌘P): tables, views, functions, procedures, sequences
 
 ### M5: Structure
 - [x] Columns, indexes, foreign keys, triggers and DDL from every driver (tested live)
 - [x] Edit structure: add, rename, change, drop columns; add and drop indexes; DDL review before it runs (DDL tested live on Postgres, MySQL, SQL Server, ClickHouse); ⌘I, ⌘⌫ and ⌘S as on data
 - [x] Column comments: shown and edited in the structure and New Table, on Postgres, MySQL, DuckDB, ClickHouse, SQL Server, Oracle, Snowflake and BigQuery (tested live on DuckDB)
-- [x] Create, drop and truncate tables (sidebar menu, New Table dialog)
+- [x] Create, drop and truncate tables (sidebar menu, New Table dialog); rename and duplicate them, rows and indexes included
+- [x] Add and drop foreign keys (SQLite by rebuilding the table)
+- [x] Process List (PostgreSQL, MySQL / MariaDB, SQL Server, ClickHouse): sessions refreshed every two seconds; cancel a query, kill a session
+- [x] Users and privileges (PostgreSQL, MySQL / MariaDB): create, rename and drop users, set passwords, grant privileges scope by scope
 - [x] Functions, procedures and sequences in the sidebar, opening their definition (checked on screen with DuckDB macros and sequences)
 - [x] Table info: rows (exact or estimate), size, comment, engine details
 - [x] ER diagram (⌘⇧R): tables as cards, foreign keys as crow's-foot links, laid out by layers; drag (positions kept per database), pan, zoom, fit, re-arrange; one schema at a time, read only when shown; the selected table's columns and relationships in Details (checked on screen with SQLite and DuckDB)
-- [ ] ER diagram: export as PNG or SVG
+- [x] ER diagram: export as PNG or SVG
 
 ### M6: Import, export, backup
 - [x] Export the loaded rows, or every row of the table, read page by page (⌘E)
+- [x] Export Tables…: several tables at once, a file each, into a folder
 - [x] Import CSV into a table: delimiter sniffing, header matching, typed values
 - [x] Back up to SQL and restore from SQL (round trip tested live on Postgres and MySQL, and on screen with SQLite; pg_dump / mysqldump / sqlite3 used when installed)
 - [x] Migrate a MySQL or MariaDB database to PostgreSQL, after pgstream: dry-run check, data-decided types, one-snapshot keyset copy with COPY, stop and resume from a checkpoint, SQL left for review (tested live: MySQL 8.4 and MariaDB 11.4 into PostgreSQL 17)
-- [ ] Migrate: views, routines and triggers translated, not only listed
+- [x] Migrate: views, functions, procedures and triggers translated to PostgreSQL (PL/pgSQL), made after the data; those that can't be listed with the reason (tested live)
 
 ### M7: Polish
 - [x] Dark mode following the system, or set in Preferences
 - [x] Themes in Preferences: TableMinus, One, GitHub, Solarized, Gruvbox, Catppuccin and Tokyo Night, each light and dark, the SQL editor's colours included
 - [x] Preferences window (⌘,): appearance, font size, rows per page, safe mode, history
-- [x] Console of every statement and metadata request (⌘⇧L)
+- [x] Console of every statement and metadata request (⌘⇧L), passwords starred out
 - [x] Menu bar with every action and its shortcut
 - [x] App icon and bundle (`scripts/bundle.sh`): ad-hoc signed, or Developer ID + notarization when configured
 
@@ -162,8 +174,8 @@ a local OpenAI-compatible mock; not yet against the real services.
 - [x] Queries in answers: Copy, and Insert into the open query tab; never run by themselves
 - [x] Fix with AI on a failed statement; Replace puts the fix in its place
 - [x] Explain with AI (⌥⌘E), with the plan after Explain
-- [ ] Ask from a table tab (its columns and filter as context)
-- [ ] Keep conversations between launches
+- [x] Ask from a table tab or the sidebar (its columns, indexes, foreign keys and filter as context)
+- [x] Keep conversations between launches: the latest twenty per connection, the last reopened, Recent Chats for the others
 
 ### M10: Agents
 Agents on the Mac (Claude Code, Cursor, VS Code…) use the connections over
@@ -172,7 +184,7 @@ scripted client against SQLite, on screen; not yet with each agent.
 
 - [x] MCP server on 127.0.0.1, off by default (Preferences → Agents: on, port, changes): Streamable HTTP with sessions, Host and Origin checked so web pages can't reach it
 - [x] Tools: list_connections, list_tables, describe_table, run_query (rows capped, cells cut short)
-- [x] Changes to data: Read only, Ask (Allow or Decline in the window, which opens itself) or Allow; Production always asks
+- [x] Changes to data: Read only, Ask (Allow or Decline in the window, which opens itself) or Allow; Production always asks, and safe mode applies
 - [x] Agent Activity (⌘⇧M): agents connected, every call live with its SQL, time and the rows returned; how to connect each agent; a toolbar light while agents are connected or at work
-- [ ] Resources and prompts (tables as resources, a schema prompt)
-- [ ] Remember allowed statements for the session
+- [x] Resources (the connections, each connection's schema, a table's structure by template), prompts (explore_database, answer_question, optimize_query) and completions of connection names
+- [x] Allow for Session: an agent's changes on a connection run without asking until it disconnects (not on Production, nor where safe mode asks for the password)
