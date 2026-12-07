@@ -22,6 +22,12 @@ use tm_core::Value;
 
 use super::grid::{Choice, MenuIn, ResultGrid};
 
+/// Values longer than this (in bytes) are shown without wrapping their
+/// lines where a field can be edited, and only in part where it can't:
+/// wrapping takes the text system a while for a long value, and a field
+/// drawn as plain text is wrapped again every frame.
+const LONG: usize = 32 * 1024;
+
 /// What a field shows for a value: its text, or a placeholder naming NULL
 /// or DEFAULT.
 fn field_text(value: &Option<Value>) -> (String, &'static str) {
@@ -51,6 +57,50 @@ fn json_edit(original: &str, text: String) -> Option<String> {
     Some(if valid && !original.contains('\n') { compact(&text) } else { text })
 }
 
+/// What a field that can't be edited shows, made once for the row: the
+/// value (JSON indented), or NULL or DEFAULT in italics; a long one in part,
+/// with how much more there is.
+#[derive(Clone)]
+struct Shown {
+    text: SharedString,
+    muted: bool,
+    json: bool,
+    more: Option<SharedString>,
+}
+
+impl Shown {
+    fn new(value: &Option<Value>) -> Self {
+        let pretty = json_of(value);
+        let json = pretty.is_some();
+        let (text, muted) = match value {
+            None => ("DEFAULT".to_string(), true),
+            Some(Value::Null) => ("NULL".to_string(), true),
+            Some(value) => (pretty.unwrap_or_else(|| value.to_string()), false),
+        };
+        let (text, left) = part(text);
+        let more = left.map(|left| format!("{} more", super::structure_view::human_bytes(left as u64)).into());
+        Self { text: text.into(), muted, json, more }
+    }
+}
+
+/// At most [`LONG`] bytes of `text`, ending at a line's end when one is in
+/// the last half, and how many bytes were left out.
+fn part(mut text: String) -> (String, Option<usize>) {
+    if text.len() <= LONG {
+        return (text, None);
+    }
+    let mut cut = LONG;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if let Some(newline) = text[..cut].rfind('\n').filter(|&at| at > LONG / 2) {
+        cut = newline;
+    }
+    let left = text.len() - cut;
+    text.truncate(cut);
+    (text, Some(left))
+}
+
 /// The chevron at a field's right edge that opens its menu of values.
 fn field_menu(
     grid: &Entity<TableState<ResultGrid>>,
@@ -78,7 +128,7 @@ fn field_menu(
             input.set_value(text, window, cx);
         });
     };
-    let menu = super::grid::choices_menu(choices, delegate.current(row, col), move |choice, window, cx| {
+    let menu = super::grid::choices_menu(choices, delegate.current_ref(row, col), move |choice, window, cx| {
         if let Choice::Lookup(lookup) = choice {
             let (grid, input) = (grid.clone(), input.clone());
             let pick = move |value: Value, window: &mut Window, cx: &mut App| {
@@ -150,6 +200,8 @@ struct Fields {
     inputs: Vec<Entity<TextareaState>>,
     /// Which inputs show JSON, indented.
     json: Vec<bool>,
+    /// What the fields show, where the row can't be edited.
+    shown: Vec<Shown>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -178,17 +230,10 @@ impl Inspector {
         let grid = subject.grid.read(cx).delegate();
         let inputs = self.fields.as_ref().map(|f| f.inputs.clone()).unwrap_or_default();
         let json = self.fields.as_ref().map(|f| f.json.clone()).unwrap_or_default();
+        let shown = self.fields.as_ref().map(|f| f.shown.clone()).unwrap_or_default();
         let mono = cx.theme().mono_font_family.clone();
         let fields = grid.columns.iter().enumerate().map(|(col, name)| {
             let data_type = subject.types.get(col).cloned().unwrap_or_default();
-            let current = grid.current(row, col);
-            let pretty = if inputs.is_empty() { json_of(&current) } else { None };
-            let is_json = pretty.is_some() || json.get(col).copied().unwrap_or(false);
-            let (text, muted) = match current {
-                None => ("DEFAULT".to_string(), true),
-                Some(Value::Null) => ("NULL".to_string(), true),
-                Some(value) => (pretty.unwrap_or_else(|| value.to_string()), false),
-            };
             v_flex()
                 .gap_1()
                 .child(
@@ -218,7 +263,7 @@ impl Inspector {
                                 .child(
                                     Textarea::new(input)
                                         .small()
-                                        .when(is_json, |t| t.font_family(mono.clone()))
+                                        .when(json.get(col) == Some(&true), |t| t.font_family(mono.clone()))
                                         .when(menu.is_some(), |t| t.pr(px(26.))),
                                 )
                                 .children(menu.map(|menu| {
@@ -231,17 +276,25 @@ impl Inspector {
                                 })),
                         )
                     }
-                    None => d.child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(5.))
-                            .bg(cx.theme().secondary)
-                            .text_sm()
-                            .when(is_json, |d| d.font_family(mono.clone()).text_xs())
-                            .when(muted, |d| d.italic().text_color(cx.theme().muted_foreground))
-                            .child(text),
-                    ),
+                    None => {
+                        let Some(shown) = shown.get(col).cloned() else {
+                            return d;
+                        };
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(5.))
+                                .bg(cx.theme().secondary)
+                                .text_sm()
+                                .when(shown.json, |d| d.font_family(mono.clone()).text_xs())
+                                .when(shown.muted, |d| d.italic().text_color(cx.theme().muted_foreground))
+                                .child(shown.text),
+                        )
+                        .children(shown.more.map(|more| {
+                            div().text_xs().italic().text_color(cx.theme().muted_foreground).child(more)
+                        }))
+                    }
                 })
         });
         v_flex()
@@ -258,7 +311,8 @@ impl Inspector {
             .into_any_element()
     }
 
-    /// Fill the inputs for `row` of an editable grid, unless they show it.
+    /// Fill the inputs for `row` of an editable grid, or what the fields of
+    /// a read-only one show, unless they show it already.
     fn sync<V: 'static>(
         &mut self,
         grid: &Entity<TableState<ResultGrid>>,
@@ -276,8 +330,11 @@ impl Inspector {
         }
         let mut inputs = Vec::new();
         let mut json = Vec::new();
+        let mut shown = Vec::new();
         let mut subscriptions = Vec::new();
-        if delegate.is_editable() {
+        if !delegate.is_editable() {
+            shown = (0..delegate.columns.len()).map(|col| Shown::new(&delegate.current(row, col))).collect();
+        } else {
             let values: Vec<Option<Value>> = (0..delegate.columns.len()).map(|col| delegate.current(row, col)).collect();
             for (col, value) in values.into_iter().enumerate() {
                 let (original, placeholder) = field_text(&value);
@@ -286,10 +343,12 @@ impl Inspector {
                 let blob = matches!(value, Some(Value::Blob(_)));
                 let input = cx.new(|cx| {
                     let rows = if pretty.is_some() { 16 } else { 10 };
+                    let text = pretty.clone().unwrap_or_else(|| original.clone());
                     let mut input = TextareaState::new(window, cx)
                         .auto_grow(1, rows)
+                        .soft_wrap(text.len() <= LONG)
                         .placeholder(placeholder)
-                        .default_value(pretty.clone().unwrap_or_else(|| original.clone()));
+                        .default_value(text);
                     input.set_disabled(blob, cx);
                     input
                 });
@@ -322,6 +381,7 @@ impl Inspector {
             version,
             inputs,
             json,
+            shown,
             _subscriptions: subscriptions,
         });
     }
@@ -344,4 +404,24 @@ fn message(text: &str, cx: &App) -> AnyElement {
         .text_color(cx.theme().muted_foreground)
         .child(text.to_string())
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LONG, part};
+
+    #[test]
+    fn a_long_value_shows_in_part() {
+        assert_eq!(part("short".into()), ("short".to_string(), None));
+        // Cut at the limit, never inside a character (é is two bytes).
+        let text = format!("{}é{}", "x".repeat(LONG - 1), "y".repeat(10));
+        let (shown, left) = part(text.clone());
+        assert_eq!(shown, "x".repeat(LONG - 1));
+        assert_eq!(left, Some(text.len() - (LONG - 1)));
+        // At a line's end, when one is in the last half.
+        let lines = "line of text\n".repeat(LONG / 13 + 100);
+        let (shown, left) = part(lines.clone());
+        assert!(shown.ends_with("line of text") && shown.len() <= LONG && shown.len() > LONG - 13);
+        assert_eq!(shown.len() + left.unwrap(), lines.len());
+    }
 }

@@ -67,7 +67,7 @@ impl Choice {
     }
 
     /// Whether the cell holds this choice now.
-    fn holds(&self, current: &Option<Value>) -> bool {
+    fn holds(&self, current: Option<&Value>) -> bool {
         match (self, current) {
             (Choice::Value(_, value), Some(current)) => value == current,
             (Choice::Bool(b), Some(Value::Bool(v))) => b == v,
@@ -141,22 +141,24 @@ pub fn value_choices(dialect: Dialect, kind: Option<TypeKind>) -> Vec<Choice> {
 }
 
 /// A dropdown of `choices`, ticking the one `current` holds; `pick` runs
-/// with the one clicked.
+/// with the one clicked. The value is looked at now, not kept: it may be a
+/// large document.
 pub fn choices_menu(
     choices: Vec<Choice>,
-    current: Option<Value>,
+    current: Option<&Value>,
     pick: impl Fn(&Choice, &mut Window, &mut App) + 'static,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     let pick = Rc::new(pick);
+    let held: Vec<bool> = choices.iter().map(|choice| choice.holds(current)).collect();
     move |menu, _, _| {
-        choices.iter().fold(menu, |menu, choice| {
+        choices.iter().zip(&held).fold(menu, |menu, (choice, &held)| {
             if *choice == Choice::Separator {
                 return menu.separator();
             }
             let (pick, choice_) = (pick.clone(), choice.clone());
             menu.item(
                 PopupMenuItem::new(choice.label())
-                    .checked(choice.holds(&current))
+                    .checked(held)
                     .on_click(move |_, window, cx| pick(&choice_, window, cx)),
             )
         })
@@ -407,7 +409,7 @@ impl ResultGrid {
             return Some(div().flex_shrink_0().size_5().into_any_element());
         }
         let grid = cx.entity().downgrade();
-        let pick = choices_menu(choices, self.current(row, col), move |choice, window, cx| {
+        let pick = choices_menu(choices, self.current_ref(row, col), move |choice, window, cx| {
             let Some(grid) = grid.upgrade() else {
                 return;
             };
@@ -566,7 +568,7 @@ impl ResultGrid {
 
     /// [`Self::current`], not copied: cells are drawn every frame, and a
     /// value may be a large document.
-    fn current_ref(&self, row: usize, col: usize) -> Option<&Value> {
+    pub fn current_ref(&self, row: usize, col: usize) -> Option<&Value> {
         match self.changes.as_ref().and_then(|c| c.cell(row, col)) {
             Some(Cell::Value(value)) => Some(value),
             Some(Cell::Default) => None,
@@ -762,6 +764,8 @@ impl ResultGrid {
         }
         grid.sort = order;
         sort_rows(&mut grid.rows, &mut grid.load_order, order);
+        // Row 3 is another row now.
+        grid.generation += 1;
         cx.notify();
     }
 
