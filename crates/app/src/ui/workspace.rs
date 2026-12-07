@@ -160,6 +160,8 @@ pub struct Workspace {
     /// Reconnecting to another database.
     switching: bool,
     tables: Vec<TableInfo>,
+    /// The tables' names in lowercase, for the sidebar's search.
+    table_keys: Vec<String>,
     /// Folds of the sidebar's tree switched from how they start.
     toggled: std::collections::HashSet<String>,
     tables_error: Option<SharedString>,
@@ -168,6 +170,8 @@ pub struct Workspace {
     reload_spin: super::Spin,
     /// Functions, procedures and sequences.
     objects: Vec<ObjectInfo>,
+    /// Their names in lowercase, for the sidebar's search.
+    object_keys: Vec<String>,
     /// Every schema, empty ones too (engines with schemas).
     schemas: Vec<String>,
     /// Tables with their columns, for SQL autocomplete.
@@ -241,11 +245,13 @@ impl Workspace {
             assistant,
             switching: false,
             tables: vec![],
+            table_keys: vec![],
             toggled,
             tables_error: None,
             tables_loading: false,
             reload_spin: Default::default(),
             objects: vec![],
+            object_keys: vec![],
             schemas: vec![],
             schema,
             search,
@@ -427,6 +433,7 @@ impl Workspace {
                 match result {
                     Ok((tables, schemas)) => {
                         this.tables_loading = false;
+                        this.table_keys = tables.iter().map(|t| t.display_name().to_lowercase()).collect();
                         this.tables = tables;
                         this.schemas = schemas;
                         this.tables_error = None;
@@ -450,6 +457,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let objects = task.await;
             this.update(cx, |this, cx| {
+                this.object_keys = objects.iter().map(|o| o.display_name().to_lowercase()).collect();
                 this.objects = objects;
                 cx.notify();
             })
@@ -658,7 +666,9 @@ impl Workspace {
                         this.tabs.clear();
                         this.active = 0;
                         this.tables.clear();
+                        this.table_keys.clear();
                         this.objects.clear();
+                        this.object_keys.clear();
                         this.load_tables(cx);
                         this.focus_handle.focus(window, cx);
                         this.restore_tabs(window, cx);
@@ -2141,6 +2151,7 @@ impl Workspace {
         let id = SharedString::from(format!("fold-{key}"));
         h_flex()
             .id(id)
+            .w_full()
             .h(px(26.))
             .pl(px(6. + INDENT * level as f32))
             .pr_2()
@@ -2156,158 +2167,75 @@ impl Workspace {
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&key, cx)))
     }
 
-    /// The sidebar's tree: each schema (when there are several), then its
-    /// tables, views, functions, procedures and sequences. Every level folds;
-    /// a search shows all that matches, folded or not.
-    fn render_items(&self, query: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let active = match self.tabs.get(self.active) {
-            Some(TabItem::Table(tab)) => Some(tab.read(cx).table.clone()),
-            _ => None,
-        };
-        let matches = |name: String| query.is_empty() || name.to_lowercase().contains(query);
-        let searching = !query.is_empty();
+    /// The sidebar's tree as lines (see [`item_rows`]), the tables and
+    /// objects a search keeps among them.
+    fn item_rows(&self, query: &str) -> Vec<ItemRow> {
+        let keep = |keys: &[String], ix: usize| query.is_empty() || keys.get(ix).is_some_and(|k| k.contains(query));
         let tables: Vec<(usize, &TableInfo)> =
-            self.tables.iter().enumerate().filter(|(_, t)| matches(t.display_name())).collect();
+            self.tables.iter().enumerate().filter(|(ix, _)| keep(&self.table_keys, *ix)).collect();
         let objects: Vec<(usize, &ObjectInfo)> =
-            self.objects.iter().enumerate().filter(|(_, o)| matches(o.display_name())).collect();
-        // Tables in the default schema may come without its name.
+            self.objects.iter().enumerate().filter(|(ix, _)| keep(&self.object_keys, *ix)).collect();
         let unnamed = super::default_schema(self.db.dialect());
-        let name_of = |schema: &Option<String>| schema.clone().unwrap_or_else(|| unnamed.to_string());
-        // Every schema the database has, empty ones too, as TablePlus lists
-        // them (a search shows only those with a match); then any only seen
-        // on what they hold.
-        let mut schemas: Vec<String> = if searching { Vec::new() } else { self.schemas.clone() };
-        for schema in tables.iter().map(|(_, t)| &t.schema).chain(objects.iter().map(|(_, o)| &o.schema)) {
-            let name = name_of(schema);
-            if !schemas.contains(&name) {
-                schemas.push(name);
-            }
-        }
-        let nested = schemas.len() > 1;
-        let holds = |name: &String| {
-            tables.iter().any(|(_, t)| &name_of(&t.schema) == name)
-                || objects.iter().any(|(_, o)| &name_of(&o.schema) == name)
-        };
-        // The schema open at first: `public` unless it's empty, else the
-        // first that holds something.
-        let main = schemas
-            .iter()
-            .find(|s| s.as_str() == "public" && holds(s))
-            .or_else(|| schemas.iter().find(|s| holds(s)))
-            .or(schemas.first())
-            .cloned();
+        item_rows(&tables, &objects, &self.schemas, unnamed, !query.is_empty(), |key, open| self.is_open(key, open))
+    }
 
-        let mut items = Vec::new();
-        for name in &schemas {
-            if nested {
-                let key = format!("schema:{name}");
-                let open = searching || self.is_open(&key, main.as_ref() == Some(name));
-                let count = tables.iter().filter(|(_, t)| &name_of(&t.schema) == name).count();
+    /// One line of the sidebar's tree.
+    fn render_item_row(&self, row: &ItemRow, active: Option<&TableInfo>, cx: &mut Context<Self>) -> AnyElement {
+        match row {
+            ItemRow::Schema { name, count, open } => {
                 let schemas_menu = tm_schema::creates_schemas(self.db.dialect()) && self.db.can_edit();
                 let row = self
-                    .fold_row(key, 0, open, cx)
-                        .text_sm()
-                        .child(
-                            Icon::new(if open { IconName::FolderOpen } else { IconName::Folder })
-                                .small()
-                                .ml_1()
-                                .mr_1()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone()))
-                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(count.to_string()));
+                    .fold_row(format!("schema:{name}"), 0, *open, cx)
+                    .text_sm()
+                    .child(
+                        Icon::new(if *open { IconName::FolderOpen } else { IconName::Folder })
+                            .small()
+                            .ml_1()
+                            .mr_1()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone()))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(count.to_string()));
                 // New schemas are named in ⌘K's picker.
-                items.push(match schemas_menu {
-                    true => {
-                        let (weak, schema) = (cx.entity().downgrade(), name.clone());
-                        row.context_menu(move |menu, _, _| {
-                            let (new, drop) = (weak.clone(), weak.clone());
-                            let schema = schema.clone();
-                            menu.item(PopupMenuItem::new("New Schema…").on_click(move |_, window, cx| {
-                                new.update(cx, |this, cx| this.database_picker(window, cx)).ok();
-                            }))
-                            .item(PopupMenuItem::new("Drop Schema…").on_click(move |_, window, cx| {
-                                let schema = schema.clone();
-                                drop.update(cx, |this, cx| this.drop_database(schema, true, window, cx)).ok();
-                            }))
-                        })
-                        .into_any_element()
-                    }
-                    false => row.into_any_element(),
-                });
-                if !open {
-                    continue;
+                if !schemas_menu {
+                    return row.into_any_element();
                 }
-                if !holds(name) {
-                    items.push(
-                        div()
-                            .h(px(26.))
-                            .flex()
-                            .items_center()
-                            .pl(px(6. + INDENT + 18.))
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Empty schema")
-                            .into_any_element(),
-                    );
-                    continue;
-                }
+                let (weak, schema) = (cx.entity().downgrade(), name.clone());
+                row.context_menu(move |menu, _, _| {
+                    let (new, drop) = (weak.clone(), weak.clone());
+                    let schema = schema.clone();
+                    menu.item(PopupMenuItem::new("New Schema…").on_click(move |_, window, cx| {
+                        new.update(cx, |this, cx| this.database_picker(window, cx)).ok();
+                    }))
+                    .item(PopupMenuItem::new("Drop Schema…").on_click(move |_, window, cx| {
+                        let schema = schema.clone();
+                        drop.update(cx, |this, cx| this.drop_database(schema, true, window, cx)).ok();
+                    }))
+                })
+                .into_any_element()
             }
-            let level = nested as usize;
-            for kind in [TableKind::Table, TableKind::View] {
-                let rows: Vec<&(usize, &TableInfo)> =
-                    tables.iter().filter(|(_, t)| &name_of(&t.schema) == name && t.kind == kind).collect();
-                if rows.is_empty() {
-                    continue;
-                }
-                let label = match kind {
-                    TableKind::Table => "Tables",
-                    TableKind::View => "Views",
-                };
-                let key = format!("kind:{name}:{label}");
-                let open = searching || self.is_open(&key, true);
-                items.push(self.section_row(key, label, rows.len(), level, open, cx));
-                if !open {
-                    continue;
-                }
-                for (ix, table) in rows {
-                    items.push(self.table_row(*ix, (*table).clone(), active.as_ref(), level + 1, cx));
-                }
+            ItemRow::EmptySchema => div()
+                .w_full()
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .pl(px(6. + INDENT + 18.))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("Empty schema")
+                .into_any_element(),
+            ItemRow::Section { key, label, count, level, open } => {
+                self.section_row(key.clone(), label, *count, *level, *open, cx)
             }
-            for kind in [ObjectKind::Function, ObjectKind::Procedure, ObjectKind::Sequence] {
-                let rows: Vec<&(usize, &ObjectInfo)> =
-                    objects.iter().filter(|(_, o)| &name_of(&o.schema) == name && o.kind == kind).collect();
-                if rows.is_empty() {
-                    continue;
-                }
-                let label = match kind {
-                    ObjectKind::Function => "Functions",
-                    ObjectKind::Procedure => "Procedures",
-                    ObjectKind::Sequence => "Sequences",
-                };
-                let key = format!("kind:{name}:{label}");
-                // Routines are many and rarely wanted: folded at first.
-                let open = searching || self.is_open(&key, false);
-                items.push(self.section_row(key, label, rows.len(), level, open, cx));
-                if !open {
-                    continue;
-                }
-                for (ix, object) in rows {
-                    items.push(self.object_row(*ix, (*object).clone(), level + 1, cx));
-                }
-            }
+            ItemRow::Table { ix, level } => match self.tables.get(*ix) {
+                Some(table) => self.table_row(*ix, table.clone(), active, *level, cx),
+                None => div().into_any_element(),
+            },
+            ItemRow::Object { ix, level } => match self.objects.get(*ix) {
+                Some(object) => self.object_row(*ix, object.clone(), *level, cx),
+                None => div().into_any_element(),
+            },
         }
-        if let Some(err) = self.tables_error.clone() {
-            items.push(
-                div()
-                    .p_2()
-                    .text_xs()
-                    .text_color(cx.theme().danger)
-                    .child(err)
-                    .into_any_element(),
-            );
-        }
-        items
     }
 
     /// A section's header (Tables, Views…), with how many it holds.
@@ -2346,6 +2274,7 @@ impl Workspace {
         let diagram = table.kind == TableKind::Table && self.config.driver.has_foreign_keys();
         h_flex()
             .id(("table", ix))
+            .w_full()
             .h(px(26.))
             .pl(px(6. + INDENT * level as f32))
             .pr_2()
@@ -2392,6 +2321,7 @@ impl Workspace {
         let signature: SharedString = format!("{} {}", object.display_name(), object.signature).into();
         h_flex()
             .id(("object", ix))
+            .w_full()
             .h(px(26.))
             .pl(px(6. + INDENT * level as f32))
             .pr_2()
@@ -2527,15 +2457,16 @@ impl Workspace {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search.read(cx).value().to_lowercase();
+        // The tree of items draws only the lines in view (see
+        // `render_tree`); history and favorites are short lists.
         let items = match self.sidebar_mode {
-            SidebarMode::Items => self.render_items(&query, cx),
-            SidebarMode::History => self.render_history(&query, cx),
-            SidebarMode::Favorites => self.render_favorites(&query, cx),
+            SidebarMode::Items => None,
+            SidebarMode::History => Some(self.render_history(&query, cx)),
+            SidebarMode::Favorites => Some(self.render_favorites(&query, cx)),
         };
-        let empty = items.is_empty().then(|| match self.sidebar_mode {
-            SidebarMode::Items => "No tables",
+        let empty = items.as_ref().is_some_and(Vec::is_empty).then(|| match self.sidebar_mode {
             SidebarMode::History => "Queries you run appear here",
-            SidebarMode::Favorites => "Save a query with ⌘⇧S",
+            _ => "Save a query with ⌘⇧S",
         });
         let mode_ix = match self.sidebar_mode {
             SidebarMode::Items => 0,
@@ -2589,24 +2520,43 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, window, cx| this.new_table(window, cx))),
                     ),
             )
-            .child(
-                v_flex()
+            .child(match items {
+                None => self.render_tree(self.item_rows(&query), cx),
+                Some(items) => v_flex()
                     .id("sidebar-items")
                     .flex_1()
                     .px_1()
                     .pb_2()
                     .overflow_y_scroll()
                     .children(items)
-                    .when_some(empty, |d, text| {
-                        d.child(
-                            div()
-                                .p_3()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(text),
-                        )
-                    }),
-            )
+                    .when_some(empty, |d, text| d.child(quiet_note(text, cx)))
+                    .into_any_element(),
+            })
+    }
+
+    /// The tree of items, as lines. Only those in view are drawn, so a
+    /// database with thousands of tables scrolls and repaints as fast as
+    /// one with ten.
+    fn render_tree(&self, rows: Vec<ItemRow>, cx: &mut Context<Self>) -> AnyElement {
+        let error = self.tables_error.clone().map(|err| div().p_2().text_xs().text_color(cx.theme().danger).child(err));
+        if rows.is_empty() {
+            let empty = error.is_none().then(|| quiet_note("No tables", cx));
+            return v_flex().flex_1().px_1().children(error).children(empty).into_any_element();
+        }
+        let count = rows.len();
+        let lines = cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+            let active = match this.tabs.get(this.active) {
+                Some(TabItem::Table(tab)) => Some(tab.read(cx).table.clone()),
+                _ => None,
+            };
+            rows[range].iter().map(|row| this.render_item_row(row, active.as_ref(), cx)).collect::<Vec<_>>()
+        });
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(uniform_list("sidebar-items", count, lines).flex_1().px_1().pb_2())
+            .children(error)
+            .into_any_element()
     }
 
     /// The right panel: what the active tab has selected, field by field.
@@ -3064,10 +3014,206 @@ const MIN_BUSY: std::time::Duration = std::time::Duration::from_millis(450);
 /// How far each level of the sidebar's tree sits in.
 const INDENT: f32 = 14.;
 
+/// A line of quiet text, where a sidebar list is empty.
+fn quiet_note(text: &'static str, cx: &App) -> Div {
+    div().p_3().text_xs().text_color(cx.theme().muted_foreground).child(text)
+}
+
+/// One line of the sidebar's tree. All are as tall, so the tree draws only
+/// the lines in view, however many tables the database has.
+#[derive(Clone, Debug, PartialEq)]
+enum ItemRow {
+    /// A schema, when there are several, with how many tables it holds.
+    Schema { name: String, count: usize, open: bool },
+    /// Said under an open schema that holds nothing.
+    EmptySchema,
+    /// Tables, Views, Functions… with how many.
+    Section { key: String, label: &'static str, count: usize, level: usize, open: bool },
+    /// A table or view, by its index in the workspace's list.
+    Table { ix: usize, level: usize },
+    /// A function, procedure or sequence, by its index.
+    Object { ix: usize, level: usize },
+}
+
+/// The sidebar's tree as lines: each schema (when there are several), then
+/// its tables, views, functions, procedures and sequences. Every level
+/// folds (`is_open` says whether a fold is open, given how it starts); a
+/// search shows all it kept, folded or not. `tables` and `objects` are
+/// those a search kept, with their indexes. One pass over them, however
+/// many schemas there are.
+fn item_rows<'a>(
+    tables: &[(usize, &'a TableInfo)],
+    objects: &[(usize, &'a ObjectInfo)],
+    schemas: &'a [String],
+    unnamed: &'a str,
+    searching: bool,
+    is_open: impl Fn(&str, bool) -> bool,
+) -> Vec<ItemRow> {
+    // What a schema holds, as positions in `tables` and `objects`.
+    #[derive(Default)]
+    struct Held {
+        tables: Vec<usize>,
+        objects: Vec<usize>,
+    }
+    // Tables in the default schema may come without its name.
+    let schema_of = |schema: &'a Option<String>| schema.as_deref().unwrap_or(unnamed);
+    // Every schema the database has, empty ones too, as TablePlus lists
+    // them (a search shows only those with a match); then any only seen on
+    // what they hold.
+    let mut order: Vec<&str> = Vec::new();
+    let mut held: std::collections::HashMap<&str, Held> = std::collections::HashMap::new();
+    for name in schemas.iter().filter(|_| !searching) {
+        held.entry(name.as_str()).or_insert_with(|| {
+            order.push(name);
+            Held::default()
+        });
+    }
+    for (at, (_, table)) in tables.iter().enumerate() {
+        let name = schema_of(&table.schema);
+        held.entry(name).or_insert_with(|| {
+            order.push(name);
+            Held::default()
+        })
+        .tables
+        .push(at);
+    }
+    for (at, (_, object)) in objects.iter().enumerate() {
+        let name = schema_of(&object.schema);
+        held.entry(name).or_insert_with(|| {
+            order.push(name);
+            Held::default()
+        })
+        .objects
+        .push(at);
+    }
+    let holds = |name: &&str| held.get(name).is_some_and(|h| !h.tables.is_empty() || !h.objects.is_empty());
+    // The schema open at first: `public` unless it's empty, else the first
+    // that holds something.
+    let main = order
+        .iter()
+        .find(|s| **s == "public" && holds(s))
+        .or_else(|| order.iter().find(|s| holds(s)))
+        .or(order.first())
+        .copied();
+    let nested = order.len() > 1;
+    // A section's header, then (when open) its lines.
+    let section = |rows: &mut Vec<ItemRow>, ixs: Vec<usize>, schema: &str, label: &'static str, level: usize,
+                   starts_open: bool, line: fn(usize, usize) -> ItemRow| {
+        if ixs.is_empty() {
+            return;
+        }
+        let key = format!("kind:{schema}:{label}");
+        let open = searching || is_open(&key, starts_open);
+        rows.push(ItemRow::Section { key, label, count: ixs.len(), level, open });
+        if open {
+            rows.extend(ixs.into_iter().map(|ix| line(ix, level + 1)));
+        }
+    };
+    let mut rows = Vec::new();
+    for &name in &order {
+        let held = &held[name];
+        if nested {
+            let open = searching || is_open(&format!("schema:{name}"), main == Some(name));
+            rows.push(ItemRow::Schema { name: name.to_string(), count: held.tables.len(), open });
+            if !open {
+                continue;
+            }
+            if held.tables.is_empty() && held.objects.is_empty() {
+                rows.push(ItemRow::EmptySchema);
+                continue;
+            }
+        }
+        let level = nested as usize;
+        for (kind, label) in [(TableKind::Table, "Tables"), (TableKind::View, "Views")] {
+            let ixs = held.tables.iter().map(|&at| tables[at]).filter(|(_, t)| t.kind == kind).map(|(ix, _)| ix);
+            section(&mut rows, ixs.collect(), name, label, level, true, |ix, level| ItemRow::Table { ix, level });
+        }
+        // Routines are many and rarely wanted: folded at first.
+        let kinds = [
+            (ObjectKind::Function, "Functions"),
+            (ObjectKind::Procedure, "Procedures"),
+            (ObjectKind::Sequence, "Sequences"),
+        ];
+        for (kind, label) in kinds {
+            let ixs = held.objects.iter().map(|&at| objects[at]).filter(|(_, o)| o.kind == kind).map(|(ix, _)| ix);
+            section(&mut rows, ixs.collect(), name, label, level, false, |ix, level| ItemRow::Object { ix, level });
+        }
+    }
+    rows
+}
+
 fn object_icon(kind: ObjectKind) -> IconName {
     match kind {
         ObjectKind::Function => IconName::SquareFunction,
         ObjectKind::Procedure => IconName::Workflow,
         ObjectKind::Sequence => IconName::ListOrdered,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ItemRow, item_rows};
+    use tm_core::{ObjectInfo, ObjectKind, TableInfo, TableKind};
+
+    fn table(schema: Option<&str>, name: &str, kind: TableKind) -> TableInfo {
+        TableInfo { schema: schema.map(String::from), name: name.into(), kind }
+    }
+
+    /// The rows as short text, one line each, indented by level.
+    fn outline(rows: &[ItemRow], tables: &[TableInfo], objects: &[ObjectInfo]) -> Vec<String> {
+        rows.iter()
+            .map(|row| match row {
+                ItemRow::Schema { name, count, open } => format!("{} {name} {count}", if *open { "v" } else { ">" }),
+                ItemRow::EmptySchema => "  (empty)".into(),
+                ItemRow::Section { label, count, level, open, .. } => {
+                    format!("{}{} {label} {count}", "  ".repeat(*level), if *open { "v" } else { ">" })
+                }
+                ItemRow::Table { ix, level } => format!("{}{}", "  ".repeat(*level), tables[*ix].name),
+                ItemRow::Object { ix, level } => format!("{}{}", "  ".repeat(*level), objects[*ix].name),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn groups_by_schema_in_one_tree() {
+        let tables = vec![
+            table(Some("public"), "users", TableKind::Table),
+            table(Some("audit"), "log", TableKind::Table),
+            table(Some("public"), "active_users", TableKind::View),
+            table(Some("public"), "orders", TableKind::Table),
+        ];
+        let objects = vec![ObjectInfo {
+            schema: Some("public".into()),
+            name: "touch".into(),
+            kind: ObjectKind::Function,
+            signature: "()".into(),
+            id: "1".into(),
+        }];
+        let schemas = vec!["audit".to_string(), "empty".into(), "public".into()];
+        let kept: Vec<_> = tables.iter().enumerate().collect();
+        let objects_kept: Vec<_> = objects.iter().enumerate().collect();
+        // `public` starts open, the rest folded; routines folded.
+        let rows = item_rows(&kept, &objects_kept, &schemas, "public", false, |_, open| open);
+        assert_eq!(
+            outline(&rows, &tables, &objects),
+            ["> audit 1", "> empty 0", "v public 3", "  v Tables 2", "    users", "    orders", "  v Views 1",
+                "    active_users", "  > Functions 1"]
+        );
+        // Every fold open: an empty schema says so.
+        let rows = item_rows(&kept, &objects_kept, &schemas, "public", false, |_, _| true);
+        let first = ["v audit 1", "  v Tables 1", "    log", "v empty 0", "  (empty)"];
+        assert_eq!(outline(&rows, &tables, &objects)[..5], first);
+        // A search shows only the schemas with a match, all open.
+        let found: Vec<_> = tables.iter().enumerate().filter(|(_, t)| t.name.contains("users")).collect();
+        let rows = item_rows(&found, &[], &schemas, "public", true, |_, _| false);
+        assert_eq!(outline(&rows, &tables, &objects), ["v Tables 1", "  users", "v Views 1", "  active_users"]);
+    }
+
+    #[test]
+    fn one_schema_is_not_nested() {
+        let tables = vec![table(None, "a", TableKind::Table), table(None, "b", TableKind::Table)];
+        let kept: Vec<_> = tables.iter().enumerate().collect();
+        let rows = item_rows(&kept, &[], &[], "main", false, |_, open| open);
+        assert_eq!(outline(&rows, &tables, &[]), ["v Tables 2", "  a", "  b"]);
     }
 }
