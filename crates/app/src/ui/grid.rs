@@ -501,7 +501,7 @@ impl ResultGrid {
                     .rows
                     .iter()
                     .take(100)
-                    .map(|row| row[ix].to_string().chars().count().min(60))
+                    .map(|row| shown_chars(&row[ix]))
                     .chain(std::iter::once(name.chars().count() + 3))
                     .max()
                     .unwrap_or(4);
@@ -552,11 +552,16 @@ impl ResultGrid {
 
     /// What a cell shows now, pending changes included. `None` is `DEFAULT`.
     pub fn current(&self, row: usize, col: usize) -> Option<Value> {
-        let pending = self.changes.as_ref().and_then(|c| c.cell(row, col));
-        match pending {
-            Some(Cell::Value(value)) => Some(value.clone()),
+        self.current_ref(row, col).cloned()
+    }
+
+    /// [`Self::current`], not copied: cells are drawn every frame, and a
+    /// value may be a large document.
+    fn current_ref(&self, row: usize, col: usize) -> Option<&Value> {
+        match self.changes.as_ref().and_then(|c| c.cell(row, col)) {
+            Some(Cell::Value(value)) => Some(value),
             Some(Cell::Default) => None,
-            None => self.rows.get(row).and_then(|r| r.get(col)).cloned(),
+            None => self.rows.get(row).and_then(|r| r.get(col)),
         }
     }
 
@@ -754,34 +759,45 @@ impl ResultGrid {
     /// A cell's whole value as ⌘C copies it: NULL (or a pending DEFAULT)
     /// is empty, as in a TSV copy of the row.
     pub fn copy_text(&self, row: usize, col: usize) -> String {
-        match self.current(row, col) {
+        match self.current_ref(row, col) {
             None | Some(Value::Null) => String::new(),
             Some(value) => value.to_string(),
         }
     }
 
     fn cell_text(&self, row: usize, col: usize) -> (String, bool) {
-        match self.current(row, col) {
+        match self.current_ref(row, col) {
             None => ("DEFAULT".into(), true),
             Some(Value::Null) => ("NULL".into(), true),
-            Some(value) => {
-                let mut text = value.to_string();
-                // Keep a cell on one line; the whole value is in the row panel.
-                if let Some(newline) = text.find('\n') {
-                    text.truncate(newline);
-                    text.push('…');
-                }
-                if text.len() > 300 {
-                    let mut cut = 300;
-                    while !text.is_char_boundary(cut) {
-                        cut -= 1;
-                    }
-                    text.truncate(cut);
-                    text.push('…');
-                }
-                (text, false)
-            }
+            Some(Value::Text(text)) => (cell_preview(text), false),
+            Some(value) => (cell_preview(&value.to_string()), false),
         }
+    }
+}
+
+/// The most of a value a cell shows: its first line, up to 300 bytes, and
+/// `…` when there is more (the whole value is in the row panel). Only that
+/// much is copied, however long the value.
+fn cell_preview(text: &str) -> String {
+    // Look for the line's end in those 300 bytes only: a document may have
+    // none in a megabyte.
+    let mut cut = text.len().min(300);
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let line = text[..cut].split('\n').next().unwrap_or_default();
+    let mut preview = line.to_string();
+    if line.len() < text.len() {
+        preview.push('…');
+    }
+    preview
+}
+
+/// How many characters of a value a column is sized for: at most 60.
+fn shown_chars(value: &Value) -> usize {
+    match value {
+        Value::Text(text) => text.chars().take(60).count(),
+        value => value.to_string().chars().count().min(60),
     }
 }
 
@@ -981,9 +997,7 @@ impl TableDelegate for ResultGrid {
             .changes
             .as_ref()
             .is_some_and(|c| c.is_modified(row_ix, col_ix));
-        let numeric = self
-            .current(row_ix, col_ix)
-            .is_some_and(|v| v.is_numeric());
+        let numeric = self.current_ref(row_ix, col_ix).is_some_and(Value::is_numeric);
         div()
             // Each cell's own, for its menu's state.
             .id(("cell", row_ix * 10_000 + col_ix))
@@ -1168,8 +1182,20 @@ pub fn copy_cell(grid: &Entity<TableState<ResultGrid>>, cx: &mut App) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{paste_block, sort_rows};
+    use super::{cell_preview, paste_block, sort_rows};
     use tm_core::Value;
+
+    #[test]
+    fn a_cell_shows_the_first_line_up_to_300_bytes() {
+        assert_eq!(cell_preview("short"), "short");
+        assert_eq!(cell_preview("two\nlines"), "two…");
+        assert_eq!(cell_preview(&"x".repeat(300)), "x".repeat(300));
+        assert_eq!(cell_preview(&"x".repeat(301)), format!("{}…", "x".repeat(300)));
+        assert_eq!(cell_preview(&format!("{}\nmore", "x".repeat(300))), format!("{}…", "x".repeat(300)));
+        // Never inside a character: é is two bytes, the 300th byte its first.
+        assert_eq!(cell_preview(&format!("{}é", "x".repeat(299))), format!("{}…", "x".repeat(299)));
+        assert_eq!(cell_preview("ends with a newline\n"), "ends with a newline…");
+    }
 
     #[test]
     fn a_third_sort_puts_rows_back_in_load_order() {
