@@ -5,6 +5,8 @@
 //! typing or from their menu of values (NULL, DEFAULT, NOW()…). JSON shows
 //! indented, in the monospaced font.
 
+use std::rc::Rc;
+
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -196,9 +198,20 @@ pub struct Subject<'a> {
 
 /// The panel's state for one tab: the inputs of the row it shows, kept
 /// while the row and its pending changes stay the same.
-#[derive(Default)]
 pub struct Inspector {
     fields: Option<Fields>,
+    /// The header, then a field per column. Only those in view are laid
+    /// out: a table can have hundreds of columns.
+    list: ListState,
+}
+
+impl Default for Inspector {
+    fn default() -> Self {
+        Self {
+            fields: None,
+            list: ListState::new(0, ListAlignment::Top, px(300.)),
+        }
+    }
 }
 
 struct Fields {
@@ -207,12 +220,109 @@ struct Fields {
     row: usize,
     /// Pending changes when the inputs were filled; refill when they move.
     version: usize,
-    inputs: Vec<Entity<TextareaState>>,
+    inputs: Rc<Vec<Entity<TextareaState>>>,
     /// Which inputs show JSON, indented.
-    json: Vec<bool>,
+    json: Rc<Vec<bool>>,
     /// What the fields show, where the row can't be edited.
-    shown: Vec<Shown>,
+    shown: Rc<Vec<Shown>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// What the panel's list draws its items from.
+struct Items {
+    kind: &'static str,
+    grid: Entity<TableState<ResultGrid>>,
+    row: usize,
+    types: Vec<String>,
+    inputs: Rc<Vec<Entity<TextareaState>>>,
+    json: Rc<Vec<bool>>,
+    shown: Rc<Vec<Shown>>,
+}
+
+impl Items {
+    fn render(&self, ix: usize, window: &mut Window, cx: &mut App) -> AnyElement {
+        let item = match ix.checked_sub(1) {
+            None => h_flex()
+                .justify_between()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(div().font_semibold().child(format!("{} {}", self.kind.to_uppercase(), self.row + 1)))
+                .when(!self.inputs.is_empty(), |d| d.child("Applies on leaving a field · ⌘↩"))
+                .into_any_element(),
+            Some(col) => self.field(col, window, cx),
+        };
+        // The space between items.
+        div().w_full().pb_3().child(item).into_any_element()
+    }
+
+    fn field(&self, col: usize, window: &mut Window, cx: &mut App) -> AnyElement {
+        let (row, mono) = (self.row, cx.theme().mono_font_family.clone());
+        let name = self.grid.read(cx).delegate().columns.get(col).cloned().unwrap_or_default();
+        let data_type = self.types.get(col).cloned().unwrap_or_default();
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_between()
+                    .text_xs()
+                    .child(div().font_medium().overflow_hidden().text_ellipsis().child(name))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(data_type),
+                    ),
+            )
+            .map(|d| match self.inputs.get(col) {
+                Some(input) => {
+                    let menu = field_menu(&self.grid, input, row, col, cx);
+                    // The menu's chevron shows on the field under the
+                    // pointer or being typed in, so the list stays quiet.
+                    let group: SharedString = format!("field-{col}").into();
+                    let focused = input.read(cx).focus_handle(cx).is_focused(window);
+                    d.child(
+                        div()
+                            .relative()
+                            .group(group.clone())
+                            .child(
+                                Textarea::new(input)
+                                    .small()
+                                    .when(self.json.get(col) == Some(&true), |t| t.font_family(mono.clone()))
+                                    .when(menu.is_some(), |t| t.pr(px(26.))),
+                            )
+                            .children(menu.map(|menu| {
+                                div()
+                                    .absolute()
+                                    .top(px(3.))
+                                    .right(px(3.))
+                                    .when(!focused, |this| this.opacity(0.).group_hover(group, |s| s.opacity(1.)))
+                                    .child(menu)
+                            })),
+                    )
+                }
+                None => {
+                    let Some(shown) = self.shown.get(col).cloned() else {
+                        return d;
+                    };
+                    d.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.))
+                            .bg(cx.theme().secondary)
+                            .text_sm()
+                            .when(shown.json, |d| d.font_family(mono.clone()).text_xs())
+                            .when(shown.muted, |d| d.italic().text_color(cx.theme().muted_foreground))
+                            .child(shown.text),
+                    )
+                    .children(shown.more.map(|more| {
+                        div().text_xs().italic().text_color(cx.theme().muted_foreground).child(more)
+                    }))
+                }
+            })
+            .into_any_element()
+    }
 }
 
 impl Inspector {
@@ -237,87 +347,20 @@ impl Inspector {
             return message(&format!("Select a {} to see its details.", subject.kind.to_lowercase()), cx);
         };
         self.sync(subject.grid, row, window, cx);
-        let grid = subject.grid.read(cx).delegate();
-        let inputs = self.fields.as_ref().map(|f| f.inputs.clone()).unwrap_or_default();
-        let json = self.fields.as_ref().map(|f| f.json.clone()).unwrap_or_default();
-        let shown = self.fields.as_ref().map(|f| f.shown.clone()).unwrap_or_default();
-        let mono = cx.theme().mono_font_family.clone();
-        let fields = grid.columns.iter().enumerate().map(|(col, name)| {
-            let data_type = subject.types.get(col).cloned().unwrap_or_default();
-            v_flex()
-                .gap_1()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .justify_between()
-                        .text_xs()
-                        .child(div().font_medium().overflow_hidden().text_ellipsis().child(name.clone()))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(data_type),
-                        ),
-                )
-                .map(|d| match inputs.get(col) {
-                    Some(input) => {
-                        let menu = field_menu(subject.grid, input, row, col, cx);
-                        // The menu's chevron shows on the field under the
-                        // pointer or being typed in, so the list stays quiet.
-                        let group: SharedString = format!("field-{col}").into();
-                        let focused = input.read(cx).focus_handle(cx).is_focused(window);
-                        d.child(
-                            div()
-                                .relative()
-                                .group(group.clone())
-                                .child(
-                                    Textarea::new(input)
-                                        .small()
-                                        .when(json.get(col) == Some(&true), |t| t.font_family(mono.clone()))
-                                        .when(menu.is_some(), |t| t.pr(px(26.))),
-                                )
-                                .children(menu.map(|menu| {
-                                    div()
-                                        .absolute()
-                                        .top(px(3.))
-                                        .right(px(3.))
-                                        .when(!focused, |this| this.opacity(0.).group_hover(group, |s| s.opacity(1.)))
-                                        .child(menu)
-                                })),
-                        )
-                    }
-                    None => {
-                        let Some(shown) = shown.get(col).cloned() else {
-                            return d;
-                        };
-                        d.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(5.))
-                                .bg(cx.theme().secondary)
-                                .text_sm()
-                                .when(shown.json, |d| d.font_family(mono.clone()).text_xs())
-                                .when(shown.muted, |d| d.italic().text_color(cx.theme().muted_foreground))
-                                .child(shown.text),
-                        )
-                        .children(shown.more.map(|more| {
-                            div().text_xs().italic().text_color(cx.theme().muted_foreground).child(more)
-                        }))
-                    }
-                })
-        });
-        v_flex()
-            .gap_3()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(div().font_semibold().child(format!("{} {}", subject.kind.to_uppercase(), row + 1)))
-                    .when(!inputs.is_empty(), |d| d.child("Applies on leaving a field · ⌘↩")),
-            )
-            .children(fields)
+        let Some(fields) = &self.fields else {
+            return message(empty, cx);
+        };
+        let items = Items {
+            kind: subject.kind,
+            grid: subject.grid.clone(),
+            row,
+            types: subject.types,
+            inputs: fields.inputs.clone(),
+            json: fields.json.clone(),
+            shown: fields.shown.clone(),
+        };
+        list(self.list.clone(), move |ix, window, cx| items.render(ix, window, cx))
+            .size_full()
             .into_any_element()
     }
 
@@ -384,14 +427,30 @@ impl Inspector {
                 inputs.push(input);
             }
         }
+        // The header, then a field per column; the list keeps drawing a field
+        // being typed in after it's scrolled away.
+        let count = 1 + grid.read(cx).delegate().columns.len();
+        let handles: Vec<Option<FocusHandle>> = std::iter::once(None)
+            .chain((1..count).map(|ix| inputs.get(ix - 1).map(|input| input.read(cx).focus_handle(cx))))
+            .collect();
+        let same_grid = self.fields.as_ref().is_some_and(|f| f.grid == grid.entity_id());
+        if same_grid && self.list.item_count() == count {
+            // Another row of the same grid: stay at the field in view.
+            for (ix, handle) in handles.into_iter().enumerate() {
+                self.list.splice_focusable(ix..ix + 1, [handle]);
+            }
+        } else {
+            self.list.reset(0);
+            self.list.splice_focusable(0..0, handles);
+        }
         self.fields = Some(Fields {
             grid: grid.entity_id(),
             generation,
             row,
             version,
-            inputs,
-            json,
-            shown,
+            inputs: Rc::new(inputs),
+            json: Rc::new(json),
+            shown: Rc::new(shown),
             _subscriptions: subscriptions,
         });
     }
