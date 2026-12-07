@@ -12,7 +12,7 @@ use std::ops::Range;
 
 use tm_core::{Dialect, TableInfo, TableKind};
 
-use crate::{KEYWORDS, MONGO_METHODS, MONGO_OPERATORS, REDIS_COMMANDS, statement_at};
+use crate::{KEYWORDS, MONGO_METHODS, MONGO_OPERATORS, REDIS_COMMANDS, Statements};
 
 /// A table and its columns, as the editor knows them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,7 +62,15 @@ const NOT_ALIAS: &[&str] = &[
 
 const MAX_ITEMS: usize = 100;
 
-pub fn complete(sql: &str, offset: usize, schema: &[SchemaTable], dialect: Dialect) -> Completions {
+/// Suggestions for a cursor at byte `offset`. `statements` holds what an
+/// earlier call learnt of the script; keep one per editor.
+pub fn complete(
+    statements: &mut Statements,
+    sql: &str,
+    offset: usize,
+    schema: &[SchemaTable],
+    dialect: Dialect,
+) -> Completions {
     let offset = floor_boundary(sql, offset.min(sql.len()));
     // The word being typed: identifier characters back from the cursor.
     let word_start = sql[..offset]
@@ -82,7 +90,8 @@ pub fn complete(sql: &str, offset: usize, schema: &[SchemaTable], dialect: Diale
     }
 
     // Look only at the statement the cursor is in.
-    let statement = statement_at(sql, offset, dialect)
+    let statement = statements
+        .at(sql, offset, dialect)
         .filter(|range| range.start <= word_start && offset <= range.end + 1)
         .map(|range| range.start..range.end.max(offset))
         .unwrap_or_else(|| statement_start(sql, word_start)..offset);
@@ -518,7 +527,7 @@ mod tests {
     fn labels(sql_with_cursor: &str) -> Vec<String> {
         let offset = sql_with_cursor.find('|').unwrap();
         let sql = sql_with_cursor.replace('|', "");
-        complete(&sql, offset, &schema(), Dialect::Postgres)
+        complete(&mut Statements::default(), &sql, offset, &schema(), Dialect::Postgres)
             .items
             .into_iter()
             .map(|s| s.label)
@@ -577,12 +586,12 @@ mod tests {
     #[test]
     fn inserts_quoted_identifiers_when_needed() {
         let sql = "SELECT * FROM Or";
-        let items = complete(sql, sql.len(), &schema(), Dialect::Postgres).items;
+        let items = complete(&mut Statements::default(), sql, sql.len(), &schema(), Dialect::Postgres).items;
         assert_eq!(items[0].insert, "orders");
         assert_eq!(items[1].insert, "\"Order Items\"");
-        let items = complete(sql, sql.len(), &schema(), Dialect::Mysql).items;
+        let items = complete(&mut Statements::default(), sql, sql.len(), &schema(), Dialect::Mysql).items;
         assert_eq!(items[1].insert, "`Order Items`");
-        assert_eq!(complete(sql, sql.len(), &schema(), Dialect::Mysql).replace, 14..16);
+        assert_eq!(complete(&mut Statements::default(), sql, sql.len(), &schema(), Dialect::Mysql).replace, 14..16);
     }
 
     #[test]
@@ -590,7 +599,7 @@ mod tests {
         let at = |text: &str, dialect| {
             let offset = text.find('|').unwrap();
             let text = text.replace('|', "");
-            complete(&text, offset, &schema(), dialect)
+            complete(&mut Statements::default(), &text, offset, &schema(), dialect)
                 .items
                 .into_iter()
                 .map(|s| s.label)

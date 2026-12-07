@@ -109,7 +109,11 @@ impl QueryTab {
                 .language(editor_language(dialect))
                 .line_number(true)
                 .default_value(sql);
-            editor.lsp_mut().completion_provider = Some(Rc::new(SqlCompletions { schema, dialect }));
+            editor.lsp_mut().completion_provider = Some(Rc::new(SqlCompletions {
+                schema,
+                dialect,
+                statements: Default::default(),
+            }));
             editor
         });
         let subscriptions = vec![cx.subscribe_in(

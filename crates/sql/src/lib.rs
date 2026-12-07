@@ -46,14 +46,14 @@ pub fn batches(sql: &str, dialect: Dialect) -> Vec<Range<usize>> {
     }
     let mut ranges = Vec::new();
     let mut start = 0;
-    lex(sql, dialect, |event| {
+    for event in lex(sql, 0, dialect) {
         if let Event::Separator(at, len) = event
             && sql.as_bytes()[at] != b';'
         {
             ranges.push(start..at);
             start = at + len;
         }
-    });
+    }
     ranges.push(start..sql.len());
     ranges
         .into_iter()
@@ -75,26 +75,111 @@ pub fn batches(sql: &str, dialect: Dialect) -> Vec<Range<usize>> {
 /// empty stretch belongs to the closest statement before it, or after it
 /// when there is none before.
 pub fn statement_at(sql: &str, offset: usize, dialect: Dialect) -> Option<Range<usize>> {
-    let segments = segments(sql, dialect);
-    let offset = offset.min(sql.len());
-    let ix = segments
-        .iter()
-        .position(|segment| offset <= segment.span.end)
-        .unwrap_or(segments.len().saturating_sub(1));
-    let segment = segments.get(ix)?;
+    match dialect {
+        Dialect::Redis | Dialect::Mongo => pick(&mut Vec::new(), &mut segments(sql, dialect).into_iter(), sql, offset),
+        _ => pick(&mut Vec::new(), &mut Splitter::new(sql, 0, dialect), sql, offset),
+    }
+}
 
-    let before_cursor = &sql[segment.span.start..offset];
+/// What `statement_at` learnt of a script being edited, kept from one call
+/// to the next: a key typed then looks again only at the statements from the
+/// edit to the cursor, not at the whole script.
+#[derive(Debug, Default)]
+pub struct Statements {
+    dialect: Option<Dialect>,
+    /// The script, up to `resume`.
+    text: String,
+    /// Its segments that end at a separator, in order.
+    found: Vec<Segment>,
+    /// Where the segment after the last of `found` starts.
+    resume: usize,
+}
+
+impl Statements {
+    /// `statement_at`, for `sql` as it is now.
+    pub fn at(&mut self, sql: &str, offset: usize, dialect: Dialect) -> Option<Range<usize>> {
+        if matches!(dialect, Dialect::Redis | Dialect::Mongo) {
+            return statement_at(sql, offset, dialect);
+        }
+        if self.dialect != Some(dialect) {
+            *self = Self {
+                dialect: Some(dialect),
+                ..Self::default()
+            };
+        }
+        // A separator ends lexing's every state, so a segment ended before
+        // the first byte that changed is still one, and lexing can start
+        // again after it. All but the last of them: a `GO` or `/` line also
+        // depends on the rest of its line.
+        let same = common_prefix(&self.text, sql);
+        let kept = self.found.partition_point(|segment| segment.span.end < same).saturating_sub(1);
+        if kept < self.found.len() {
+            self.resume = self.found[kept].span.start;
+            self.found.truncate(kept);
+        }
+        let mut split = Splitter::new(sql, self.resume, dialect);
+        let statement = pick(&mut self.found, &mut split, sql, offset);
+        if split.ended {
+            // The last segment can grow with the next key.
+            self.found.pop();
+        }
+        self.resume = split.start;
+        self.text.clear();
+        self.text.push_str(&sql[..self.resume]);
+        statement
+    }
+}
+
+/// `statement_at` from the segments `found` so far, taking as many more
+/// from `more` as it needs; those are added to `found`.
+fn pick(
+    found: &mut Vec<Segment>,
+    more: &mut impl Iterator<Item = Segment>,
+    sql: &str,
+    offset: usize,
+) -> Option<Range<usize>> {
+    let offset = offset.min(sql.len());
+    while found.last().is_none_or(|segment| segment.span.end < offset) {
+        let Some(segment) = more.next() else { break };
+        found.push(segment);
+    }
+    let ix = found.partition_point(|segment| segment.span.end < offset).min(found.len().saturating_sub(1));
+    let segment = found.get(ix)?;
+
+    // (Nothing when the cursor is inside a `GO`.)
+    let before_cursor = sql.get(segment.span.start..offset).unwrap_or_default();
     let just_after_separator =
         ix > 0 && !before_cursor.contains('\n') && before_cursor.trim().is_empty();
-    let pick = if segment.has_code && !just_after_separator {
+    let chosen = if segment.has_code && !just_after_separator {
         Some(ix)
+    } else if let Some(before) = (0..ix).rev().find(|&i| found[i].has_code) {
+        Some(before)
     } else {
-        (0..ix)
-            .rev()
-            .find(|&i| segments[i].has_code)
-            .or_else(|| (ix..segments.len()).find(|&i| segments[i].has_code))
+        let mut after = ix;
+        loop {
+            if found[after].has_code {
+                break Some(after);
+            }
+            if after + 1 == found.len() {
+                let Some(segment) = more.next() else { break None };
+                found.push(segment);
+            }
+            after += 1;
+        }
     }?;
-    Some(trim(sql, segments[pick].span.clone()))
+    Some(trim(sql, found[chosen].span.clone()))
+}
+
+/// How many bytes `a` and `b` start with in common.
+fn common_prefix(a: &str, b: &str) -> usize {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let len = a.len().min(b.len());
+    let mut at = 0;
+    // A chunk at a time, compared as slices (memcmp).
+    while at + 4096 <= len && a[at..at + 4096] == b[at..at + 4096] {
+        at += 4096;
+    }
+    at + a[at..len].iter().zip(&b[at..len]).take_while(|(x, y)| x == y).count()
 }
 
 /// When a trigger fires, from its `CREATE TRIGGER` text: `BEFORE INSERT`,
@@ -217,11 +302,13 @@ fn sql_has_assignment(words: &[String]) -> bool {
 /// kept as its own word.
 fn words(sql: &str, dialect: Dialect) -> Vec<String> {
     let mut words = Vec::new();
-    lex(sql, dialect, |event| match event {
-        Event::Word(word) => words.push(word.to_ascii_uppercase()),
-        Event::Symbol(b'=') => words.push("=".into()),
-        _ => {}
-    });
+    for event in lex(sql, 0, dialect) {
+        match event {
+            Event::Word(word) => words.push(word.to_ascii_uppercase()),
+            Event::Symbol(b'=') => words.push("=".into()),
+            _ => {}
+        }
+    }
     words
 }
 
@@ -245,166 +332,196 @@ enum Event<'a> {
 
 fn segments(sql: &str, dialect: Dialect) -> Vec<Segment> {
     match dialect {
-        Dialect::Redis => return commands::redis_segments(sql),
-        Dialect::Mongo => return commands::mongo_segments(sql),
-        _ => {}
+        Dialect::Redis => commands::redis_segments(sql),
+        Dialect::Mongo => commands::mongo_segments(sql),
+        _ => Splitter::new(sql, 0, dialect).collect(),
     }
-    let mut segments = Vec::new();
-    let mut start = 0;
-    let mut has_code = false;
-    // Block tracking for `CREATE TRIGGER … BEGIN … END;` and routines.
-    let mut first_words: Vec<&str> = Vec::new();
-    let any_of = |word: &str, keywords: &[&str]| keywords.iter().any(|k| word.eq_ignore_ascii_case(k));
-    // The statement creates a trigger or routine (from its first words).
-    let mut routine = false;
-    let mut depth: i32 = 0;
-    let mut pending_end = false;
-    // Oracle PL/SQL blocks hold `;`s and end at a `/` line instead.
-    let mut plsql = false;
-
-    lex(sql, dialect, |event| match event {
-        Event::Word(word) => {
-            has_code = true;
-            // Nothing is copied: this runs over the whole script at each key
-            // typed.
-            let is = |keyword: &str| word.eq_ignore_ascii_case(keyword);
-            if pending_end {
-                pending_end = false;
-                if !(is("IF") || is("LOOP") || is("WHILE") || is("REPEAT")) {
-                    depth -= 1;
-                }
-            }
-            if first_words.len() < 8 {
-                first_words.push(word);
-                let create = first_words[0].eq_ignore_ascii_case("CREATE");
-                routine = create
-                    && first_words.iter().any(|w| any_of(w, &["TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"]));
-                if dialect == Dialect::Oracle && !plsql {
-                    plsql = any_of(first_words[0], &["BEGIN", "DECLARE"])
-                        || (create
-                            && first_words
-                                .iter()
-                                .any(|w| any_of(w, &["PROCEDURE", "FUNCTION", "TRIGGER", "PACKAGE", "TYPE"])));
-                }
-            }
-            if routine {
-                if is("BEGIN") || is("CASE") {
-                    depth += 1;
-                } else if is("END") {
-                    pending_end = true;
-                }
-            }
-        }
-        Event::Code | Event::Symbol(_) => has_code = true,
-        Event::Separator(at, len) => {
-            let is_semicolon = sql.as_bytes()[at] == b';';
-            if plsql && is_semicolon {
-                return;
-            }
-            if pending_end {
-                pending_end = false;
-                depth -= 1;
-            }
-            // A `GO` or `/` line always ends the batch.
-            if depth > 0 && is_semicolon {
-                return;
-            }
-            segments.push(Segment {
-                span: start..at,
-                has_code,
-            });
-            start = at + len;
-            has_code = false;
-            first_words.clear();
-            routine = false;
-            depth = 0;
-            plsql = false;
-        }
-    });
-    segments.push(Segment {
-        span: start..sql.len(),
-        has_code,
-    });
-    segments
 }
 
-/// Walk `sql`, reporting words, code and separators; quotes and comments are
-/// skipped as a whole. Only ASCII bytes are compared, so slicing stays on
-/// UTF-8 boundaries.
-fn lex<'a>(sql: &'a str, dialect: Dialect, mut on: impl FnMut(Event<'a>)) {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let is_word_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+/// The segments of `sql` from byte `from`: 0, or just past a separator. A
+/// separator leaves nothing open (no quote, comment or block), so lexing can
+/// start again after any of them.
+struct Splitter<'a> {
+    sql: &'a str,
+    dialect: Dialect,
+    events: Lexer<'a>,
+    /// Where the next segment starts.
+    start: usize,
+    /// The last segment, which runs to the end of the script, has been given.
+    ended: bool,
+    first_words: Vec<&'a str>,
+}
 
-    while i < len {
-        let b = bytes[i];
-        match b {
-            b';' => {
-                on(Event::Separator(i, 1));
-                i += 1;
-            }
-            b'/' if dialect == Dialect::Oracle && alone_on_line(bytes, i, 1) => {
-                on(Event::Separator(i, 1));
-                i += 1;
-            }
-            b'G' | b'g'
-                if dialect == Dialect::SqlServer
-                    && bytes.get(i + 1).is_some_and(|b| b.eq_ignore_ascii_case(&b'o'))
-                    && alone_on_line(bytes, i, 2) =>
-            {
-                on(Event::Separator(i, 2));
-                i += 2;
-            }
-            b'[' if dialect == Dialect::SqlServer => {
-                i = skip_quoted(bytes, i, b']', false);
-                on(Event::Code);
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => i = skip_line(bytes, i),
-            b'#' if dialect == Dialect::Mysql => i = skip_line(bytes, i),
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = match sql[i + 2..].find("*/") {
-                    Some(end) => i + 2 + end + 2,
-                    None => len,
-                };
-            }
-            b'\'' | b'"' | b'`' => {
-                let backslash = dialect == Dialect::Mysql && b != b'`';
-                i = skip_quoted(bytes, i, b, backslash);
-                on(Event::Code);
-            }
-            b'$' if dialect == Dialect::Postgres => match dollar_tag(sql, i) {
-                Some(tag) => {
-                    let body = i + tag.len();
-                    i = match sql[body..].find(tag) {
-                        Some(end) => body + end + tag.len(),
-                        None => len,
+impl<'a> Splitter<'a> {
+    fn new(sql: &'a str, from: usize, dialect: Dialect) -> Self {
+        Self {
+            sql,
+            dialect,
+            events: lex(sql, from, dialect),
+            start: from,
+            ended: false,
+            first_words: Vec::new(),
+        }
+    }
+}
+
+impl Iterator for Splitter<'_> {
+    type Item = Segment;
+
+    fn next(&mut self) -> Option<Segment> {
+        if self.ended {
+            return None;
+        }
+        let dialect = self.dialect;
+        let mut has_code = false;
+        // Block tracking for `CREATE TRIGGER … BEGIN … END;` and routines.
+        let first_words = &mut self.first_words;
+        first_words.clear();
+        let any_of = |word: &str, keywords: &[&str]| keywords.iter().any(|k| word.eq_ignore_ascii_case(k));
+        // The statement creates a trigger or routine (from its first words).
+        let mut routine = false;
+        let mut depth: i32 = 0;
+        let mut pending_end = false;
+        // Oracle PL/SQL blocks hold `;`s and end at a `/` line instead.
+        let mut plsql = false;
+
+        for event in &mut self.events {
+            match event {
+                Event::Word(word) => {
+                    has_code = true;
+                    // Nothing is copied: this can run over a whole script.
+                    let is = |keyword: &str| word.eq_ignore_ascii_case(keyword);
+                    if pending_end {
+                        pending_end = false;
+                        if !(is("IF") || is("LOOP") || is("WHILE") || is("REPEAT")) {
+                            depth -= 1;
+                        }
+                    }
+                    if first_words.len() < 8 {
+                        first_words.push(word);
+                        let create = first_words[0].eq_ignore_ascii_case("CREATE");
+                        routine = create
+                            && first_words.iter().any(|w| any_of(w, &["TRIGGER", "PROCEDURE", "FUNCTION", "EVENT"]));
+                        if dialect == Dialect::Oracle && !plsql {
+                            plsql = any_of(first_words[0], &["BEGIN", "DECLARE"])
+                                || (create
+                                    && first_words
+                                        .iter()
+                                        .any(|w| any_of(w, &["PROCEDURE", "FUNCTION", "TRIGGER", "PACKAGE", "TYPE"])));
+                        }
+                    }
+                    if routine {
+                        if is("BEGIN") || is("CASE") {
+                            depth += 1;
+                        } else if is("END") {
+                            pending_end = true;
+                        }
+                    }
+                }
+                Event::Code | Event::Symbol(_) => has_code = true,
+                Event::Separator(at, len) => {
+                    let is_semicolon = self.sql.as_bytes()[at] == b';';
+                    if plsql && is_semicolon {
+                        continue;
+                    }
+                    if pending_end {
+                        pending_end = false;
+                        depth -= 1;
+                    }
+                    // A `GO` or `/` line always ends the batch.
+                    if depth > 0 && is_semicolon {
+                        continue;
+                    }
+                    let segment = Segment {
+                        span: self.start..at,
+                        has_code,
                     };
-                    on(Event::Code);
+                    self.start = at + len;
+                    return Some(segment);
                 }
-                None => {
-                    on(Event::Code);
-                    i += 1;
-                }
-            },
-            b if b.is_ascii_whitespace() => i += 1,
-            b if is_word_byte(b) => {
-                let start = i;
-                while i < len && is_word_byte(bytes[i]) {
-                    i += 1;
-                }
-                let word = &sql[start..i];
-                if word.as_bytes()[0].is_ascii_digit() {
-                    on(Event::Code);
-                } else {
-                    on(Event::Word(word));
-                }
-            }
-            _ => {
-                on(Event::Symbol(b));
-                i += 1;
             }
         }
+        self.ended = true;
+        Some(Segment {
+            span: self.start..self.sql.len(),
+            has_code,
+        })
+    }
+}
+
+/// Walk `sql` from byte `from`, reporting words, code and separators;
+/// quotes and comments are skipped as a whole. Only ASCII bytes are
+/// compared, so slicing stays on UTF-8 boundaries.
+fn lex(sql: &str, from: usize, dialect: Dialect) -> Lexer<'_> {
+    Lexer { sql, dialect, at: from }
+}
+
+struct Lexer<'a> {
+    sql: &'a str,
+    dialect: Dialect,
+    /// The next byte to look at.
+    at: usize,
+}
+
+impl<'a> Iterator for Lexer<'a> {
+    type Item = Event<'a>;
+
+    fn next(&mut self) -> Option<Event<'a>> {
+        let (sql, dialect) = (self.sql, self.dialect);
+        let bytes = sql.as_bytes();
+        let len = bytes.len();
+        let is_word_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+
+        while self.at < len {
+            let i = self.at;
+            let b = bytes[i];
+            let (next, event) = match b {
+                b';' => (i + 1, Some(Event::Separator(i, 1))),
+                b'/' if dialect == Dialect::Oracle && alone_on_line(bytes, i, 1) => {
+                    (i + 1, Some(Event::Separator(i, 1)))
+                }
+                b'G' | b'g'
+                    if dialect == Dialect::SqlServer
+                        && bytes.get(i + 1).is_some_and(|b| b.eq_ignore_ascii_case(&b'o'))
+                        && alone_on_line(bytes, i, 2) =>
+                {
+                    (i + 2, Some(Event::Separator(i, 2)))
+                }
+                b'[' if dialect == Dialect::SqlServer => (skip_quoted(bytes, i, b']', false), Some(Event::Code)),
+                b'-' if bytes.get(i + 1) == Some(&b'-') => (skip_line(bytes, i), None),
+                b'#' if dialect == Dialect::Mysql => (skip_line(bytes, i), None),
+                b'/' if bytes.get(i + 1) == Some(&b'*') => match sql[i + 2..].find("*/") {
+                    Some(end) => (i + 2 + end + 2, None),
+                    None => (len, None),
+                },
+                b'\'' | b'"' | b'`' => {
+                    let backslash = dialect == Dialect::Mysql && b != b'`';
+                    (skip_quoted(bytes, i, b, backslash), Some(Event::Code))
+                }
+                b'$' if dialect == Dialect::Postgres => match dollar_tag(sql, i) {
+                    Some(tag) => {
+                        let body = i + tag.len();
+                        match sql[body..].find(tag) {
+                            Some(end) => (body + end + tag.len(), Some(Event::Code)),
+                            None => (len, Some(Event::Code)),
+                        }
+                    }
+                    None => (i + 1, Some(Event::Code)),
+                },
+                b if b.is_ascii_whitespace() => (i + 1, None),
+                b if is_word_byte(b) => {
+                    let end = bytes[i..].iter().position(|&b| !is_word_byte(b)).map_or(len, |n| i + n);
+                    let event = if b.is_ascii_digit() { Event::Code } else { Event::Word(&sql[i..end]) };
+                    (end, Some(event))
+                }
+                _ => (i + 1, Some(Event::Symbol(b))),
+            };
+            self.at = next;
+            if event.is_some() {
+                return event;
+            }
+        }
+        None
     }
 }
 
@@ -610,6 +727,61 @@ mod tests {
             Some("SELECT 2")
         );
         assert_eq!(statement_at("  ", 1, Dialect::Sqlite), None);
+    }
+
+    #[test]
+    fn statements_kept_between_keys_match_a_fresh_look() {
+        // Every segment at once, as `statement_at` used to.
+        let fresh =
+            |sql: &str, offset, dialect| pick(&mut segments(sql, dialect), &mut std::iter::empty(), sql, offset);
+        let scripts = [
+            (
+                Dialect::Sqlite,
+                "SELECT 1;\nSELECT 'a;é';\n-- note;\n\n\
+                 CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1; END;\nSELECT 3",
+            ),
+            (Dialect::SqlServer, "SELECT 1\nGO\nSELECT [a;b];\nSELECT 3\ngo\n"),
+            (Dialect::Oracle, "BEGIN\n  x := 1;\nEND;\n/\nSELECT 1 FROM dual;\n"),
+            (Dialect::Postgres, "SELECT $$a;b$$;\nSELECT 2; /* c; */ SELECT 3;"),
+            (Dialect::Mysql, "SELECT 'a\\';b'; # c;\nSELECT 2;"),
+        ];
+        let inserts = ["x", ";", "'", "\nGO\n", "--", "/", "\n", " END;", "O", "BEGIN ", "*/"];
+        let mut seed = 7u64;
+        let mut random = |below: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+        for (dialect, script) in scripts {
+            let mut kept = Statements::default();
+            let mut text = script.to_string();
+            for step in 0..400 {
+                let mut at = random(text.len() + 1);
+                while !text.is_char_boundary(at) {
+                    at -= 1;
+                }
+                if step % 3 == 2 && at < text.len() {
+                    text.remove(at);
+                } else {
+                    text.insert_str(at, inserts[random(inserts.len())]);
+                }
+                for offset in [at, at + 1, 0, text.len(), random(text.len() + 1)] {
+                    if offset > text.len() || !text.is_char_boundary(offset) {
+                        continue;
+                    }
+                    let expected = fresh(&text, offset, dialect);
+                    assert_eq!(kept.at(&text, offset, dialect), expected, "{dialect:?} {text:?} at {offset}");
+                    assert_eq!(statement_at(&text, offset, dialect), expected, "{dialect:?} {text:?} at {offset}");
+                }
+            }
+        }
+        // A `GO` stops being one when its line gets more.
+        let mut kept = Statements::default();
+        let sql = "SELECT 1\nGO\nSELECT 2";
+        assert_eq!(kept.at(sql, sql.len(), Dialect::SqlServer).map(|r| &sql[r]), Some("SELECT 2"));
+        let sql = "SELECT 1\nGO x\nSELECT 2";
+        assert_eq!(kept.at(sql, sql.len(), Dialect::SqlServer).map(|r| &sql[r]), Some(sql));
+        // A cursor inside a `GO` is no trouble.
+        assert_eq!(statement_at("SELECT 1\nGO\n", 10, Dialect::SqlServer), Some(0..8));
     }
 
     #[test]

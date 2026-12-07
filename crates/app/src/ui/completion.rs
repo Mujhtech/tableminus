@@ -12,7 +12,7 @@ use lsp_types::{
     TextEdit,
 };
 use tm_core::Dialect;
-use tm_sql::{SchemaTable, SuggestionKind};
+use tm_sql::{SchemaTable, Statements, SuggestionKind};
 
 /// The connection's tables and columns, filled in the background after
 /// connecting and shared by every SQL tab.
@@ -21,6 +21,9 @@ pub type SharedSchema = Rc<RefCell<Arc<Vec<SchemaTable>>>>;
 pub struct SqlCompletions {
     pub schema: SharedSchema,
     pub dialect: Dialect,
+    /// What the last suggestions learnt of the script, so that a key typed
+    /// in a long one doesn't read all of it again.
+    pub statements: RefCell<Statements>,
 }
 
 impl CompletionProvider for SqlCompletions {
@@ -34,7 +37,7 @@ impl CompletionProvider for SqlCompletions {
     ) -> Task<Result<CompletionResponse>> {
         let sql = text.to_string();
         let schema = self.schema.borrow().clone();
-        let completions = tm_sql::complete(&sql, offset, &schema, self.dialect);
+        let completions = tm_sql::complete(&mut self.statements.borrow_mut(), &sql, offset, &schema, self.dialect);
         let range = lsp_types::Range {
             start: text.offset_to_position(completions.replace.start),
             end: text.offset_to_position(completions.replace.end),
