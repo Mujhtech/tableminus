@@ -31,19 +31,42 @@ impl Value {
     }
 
     /// Ordering for client-side sorting: NULL first, numbers by value
-    /// (including numbers stored as text), everything else as text.
+    /// (including numbers stored as text), everything else as text. To sort
+    /// many values, make a [`SortKey`] of each once.
     pub fn cmp_for_sort(&self, other: &Value) -> Ordering {
+        SortKey::new(self).cmp(&SortKey::new(other))
+    }
+}
+
+/// A value readied for sorting, ordered as [`Value::cmp_for_sort`] orders
+/// values: text that reads as a number is parsed once, not at every
+/// comparison, and text compares as it is, without copies.
+#[derive(Clone, Copy, Debug)]
+pub struct SortKey<'a> {
+    value: &'a Value,
+    number: Option<f64>,
+}
+
+impl<'a> SortKey<'a> {
+    pub fn new(value: &'a Value) -> Self {
+        Self { value, number: value.as_f64() }
+    }
+
+    pub fn cmp(&self, other: &SortKey) -> Ordering {
         use Value::*;
-        match (self, other) {
+        match (self.value, other.value) {
             (Null, Null) => Ordering::Equal,
             (Null, _) => Ordering::Less,
             (_, Null) => Ordering::Greater,
             (Int(a), Int(b)) => a.cmp(b),
             (Bool(a), Bool(b)) => a.cmp(b),
             (Blob(a), Blob(b)) => a.cmp(b),
-            (a, b) => match (a.as_f64(), b.as_f64()) {
+            (a, b) => match (self.number, other.number) {
                 (Some(x), Some(y)) => x.total_cmp(&y),
-                _ => a.to_string().cmp(&b.to_string()),
+                _ => match (a, b) {
+                    (Text(a), Text(b)) => a.cmp(b),
+                    (a, b) => a.to_string().cmp(&b.to_string()),
+                },
             },
         }
     }

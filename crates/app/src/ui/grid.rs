@@ -20,7 +20,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use tm_core::{Dialect, QueryResult, Value};
+use tm_core::{Dialect, QueryResult, SortKey, Value};
 use tm_edit::{Cell, ChangeSet};
 use tm_schema::TypeKind;
 
@@ -229,18 +229,27 @@ pub type NewRowHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Sort `rows` by a column, ascending or not, or with `None` put them back
 /// in load order: each row carries its load position in `load_order`
-/// (filled on the first sort), so no copy of the rows is kept.
+/// (filled on the first sort), so no copy of the rows is kept. Each value
+/// is read for sorting once (see [`SortKey`]), not at every comparison.
 fn sort_rows(rows: &mut Vec<Vec<Value>>, load_order: &mut Vec<usize>, order: Option<(usize, bool)>) {
     if load_order.len() != rows.len() {
         *load_order = (0..rows.len()).collect();
     }
-    let mut paired: Vec<(usize, Vec<Value>)> = std::mem::take(load_order).into_iter().zip(std::mem::take(rows)).collect();
+    // Where each row goes: the position of the row that takes each place.
+    let mut moves: Vec<usize> = (0..rows.len()).collect();
     match order {
-        Some((col, true)) => paired.sort_by(|(_, a), (_, b)| a[col].cmp_for_sort(&b[col])),
-        Some((col, false)) => paired.sort_by(|(_, a), (_, b)| b[col].cmp_for_sort(&a[col])),
-        None => paired.sort_by_key(|(at, _)| *at),
+        Some((col, ascending)) => {
+            let keys: Vec<SortKey> = rows.iter().map(|row| SortKey::new(&row[col])).collect();
+            match ascending {
+                true => moves.sort_by(|&a, &b| keys[a].cmp(&keys[b])),
+                false => moves.sort_by(|&a, &b| keys[b].cmp(&keys[a])),
+            }
+        }
+        None => moves.sort_by_key(|&at| load_order[at]),
     }
-    (*load_order, *rows) = paired.into_iter().unzip();
+    let mut taken: Vec<Option<Vec<Value>>> = std::mem::take(rows).into_iter().map(Some).collect();
+    *rows = moves.iter().map(|&at| taken[at].take().unwrap_or_default()).collect();
+    *load_order = moves.iter().map(|&at| load_order[at]).collect();
 }
 
 impl ResultGrid {

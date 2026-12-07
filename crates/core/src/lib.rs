@@ -19,7 +19,7 @@ pub use config::{ConnectionConfig, Driver, Field, FieldSpec, SshConfig, Tag, spl
 pub use dialect::Dialect;
 pub use logged::{Console, ConsoleEntry, Logged, redact_passwords};
 pub use safe_mode::{Ask, SafeMode};
-pub use value::Value;
+pub use value::{SortKey, Value};
 
 /// The rows a statement returned, or how many rows it changed.
 #[derive(Clone, Debug, Default, PartialEq)]
