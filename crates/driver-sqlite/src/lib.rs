@@ -43,33 +43,43 @@ fn decode(value: ValueRef<'_>) -> Value {
 }
 
 /// Run one statement on an open connection.
-fn run(conn: &Connection, sql: &str) -> Result<QueryResult> {
+/// Runs one statement, keeping at most `limit` rows: the result, and whether
+/// it had more. The rest are never read. (A write's RETURNING rows are made
+/// as it runs, at the first step, so stopping early leaves no change undone.)
+fn run(conn: &Connection, sql: &str, limit: usize) -> Result<(QueryResult, bool)> {
     let started = Instant::now();
     let mut stmt = conn.prepare(sql)?;
     let columns: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
     if columns.is_empty() {
         let affected = stmt.execute([])?;
-        return Ok(QueryResult {
+        let result = QueryResult {
             affected: Some(affected as u64),
             elapsed: started.elapsed(),
             ..Default::default()
-        });
+        };
+        return Ok((result, false));
     }
     let mut rows = Vec::new();
+    let mut more = false;
     let mut cursor = stmt.query([])?;
     while let Some(row) = cursor.next()? {
+        if rows.len() == limit {
+            more = true;
+            break;
+        }
         rows.push(
             (0..columns.len())
                 .map(|ix| row.get_ref(ix).map(decode))
                 .collect::<Result<Vec<_>, _>>()?,
         );
     }
-    Ok(QueryResult {
+    let result = QueryResult {
         columns,
         rows,
         affected: None,
         elapsed: started.elapsed(),
-    })
+    };
+    Ok((result, more))
 }
 
 impl Database for Sqlite {
@@ -270,23 +280,27 @@ impl Database for Sqlite {
     }
 
     fn execute(&self, sql: &str) -> Result<QueryResult> {
+        Ok(self.execute_limited(sql, usize::MAX)?.0)
+    }
+
+    fn execute_limited(&self, sql: &str, limit: usize) -> Result<(QueryResult, bool)> {
         let conn = self.conn.lock().unwrap();
         let started = Instant::now();
         let statements = tm_sql::split(sql, Dialect::Sqlite);
-        let mut last = QueryResult::default();
+        let (mut last, mut more) = (QueryResult::default(), false);
         let mut affected = 0;
         for range in statements {
-            let result = run(&conn, &sql[range])?;
+            let (result, cut) = run(&conn, &sql[range], limit)?;
             affected += result.affected.unwrap_or(0);
             if result.has_rows() || !last.has_rows() {
-                last = result;
+                (last, more) = (result, cut);
             }
         }
         if !last.has_rows() {
             last.affected = Some(affected);
         }
         last.elapsed = started.elapsed();
-        Ok(last)
+        Ok((last, more))
     }
 
     fn execute_in_transaction(&self, statements: &[String]) -> Result<u64> {
@@ -321,6 +335,21 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn a_limited_run_keeps_the_first_rows_and_says_if_there_were_more() {
+        let db = db();
+        let (result, more) = db.execute_limited("SELECT name FROM t ORDER BY id", 1).unwrap();
+        assert_eq!((result.rows, more), (vec![vec![Value::from("a")]], true));
+        let (result, more) = db.execute_limited("SELECT name FROM t", 2).unwrap();
+        assert_eq!((result.rows.len(), more), (2, false));
+        // Every row of a write is changed, however few come back.
+        let (result, more) = db.execute_limited("UPDATE t SET name = 'z' RETURNING id", 1).unwrap();
+        assert_eq!((result.rows.len(), more), (1, true));
+        assert_eq!(db.count(&TableInfo::new("t"), Some("name = 'z'")).unwrap(), 2);
+        let (result, more) = db.execute_limited("DELETE FROM t WHERE id = 1", 1).unwrap();
+        assert_eq!((result.affected, more), (Some(1), false));
     }
 
     #[test]

@@ -57,8 +57,14 @@ impl EventEmitter<QueryTabEvent> for QueryTab {}
 struct ResultView {
     title: SharedString,
     rows: usize,
+    /// The statement had more rows than the limit let it keep.
+    more: bool,
     grid: Entity<TableState<ResultGrid>>,
 }
+
+/// A statement of a run, and its result and whether rows past the limit
+/// were left, or the error.
+type Outcome = (String, Result<(QueryResult, bool), String>);
 
 /// The statement that failed in the last run, shown where results go.
 #[derive(Clone)]
@@ -85,6 +91,9 @@ pub struct QueryTab {
     failure: Option<Failure>,
     /// The last plan shown: its statement, and the plan as text.
     plan: Option<(String, String)>,
+    /// The SQL of the results shown when the row limit cut one of them and
+    /// it only reads, to run again in full.
+    cut: Option<String>,
     /// The `.sql` file the query was opened from or saved to.
     pub path: Option<PathBuf>,
     /// Edited since it was opened or saved.
@@ -145,6 +154,7 @@ impl QueryTab {
             status: None,
             failure: None,
             plan: None,
+            cut: None,
             path: None,
             modified: false,
             _subscriptions: subscriptions,
@@ -308,24 +318,30 @@ impl QueryTab {
         if sql.trim().is_empty() {
             return;
         }
+        let limit = Some(AppState::settings(cx).query_rows).filter(|&rows| rows > 0);
+        self.run_sql(sql, limit, window, cx);
+    }
 
-        // As the connection's safe mode asks: a confirmation, its password,
-        // or (read only) a refusal of statements that write.
+    /// Run `sql`, keeping at most `limit` rows of each result, once the
+    /// connection's safe mode allows: at once, after a confirmation or its
+    /// password, or (read only) not at all for statements that write.
+    fn run_sql(&mut self, sql: String, limit: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let dialect = self.db.dialect();
         let guard = Guard::new(&self.config);
         let writes = !tm_sql::is_read_only(&sql, dialect);
         if guard.ask(writes, cx) == Ask::Nothing {
-            return self.execute(sql, window, cx);
+            return self.execute(sql, limit, window, cx);
         }
         let weak = cx.entity().downgrade();
         let statements = vec![sql];
         let to_run = statements[0].clone();
         guard.run(&statements, dialect, writes, "Run", window, cx, move |window, cx| {
             let sql = to_run.clone();
-            weak.update(cx, |tab, cx| tab.execute(sql, window, cx)).ok();
+            weak.update(cx, |tab, cx| tab.execute(sql, limit, window, cx)).ok();
         });
     }
 
-    fn execute(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn execute(&mut self, sql: String, limit: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.running = true;
         self.status = Some((true, "Running…".into()));
         cx.notify();
@@ -335,9 +351,10 @@ impl QueryTab {
         let record = AppState::settings(cx).record_history;
         let connection_id = self.config.id;
         let dialect = db.dialect();
+        let run = sql.clone();
         let task = cx.background_spawn(async move {
             let started = Instant::now();
-            let mut outcomes: Vec<(String, Result<QueryResult, String>)> = Vec::new();
+            let mut outcomes: Vec<Outcome> = Vec::new();
             let ranges = tm_sql::split(&sql, dialect);
             // A script with variables or control flow (BigQuery, T-SQL)
             // runs as one request; the driver splits T-SQL at `GO`.
@@ -348,7 +365,11 @@ impl QueryTab {
             };
             for range in ranges {
                 let statement = sql[range].to_string();
-                let result = db.execute(&statement).map_err(|e| super::error_text(&e));
+                let result = match limit {
+                    Some(limit) => db.execute_limited(&statement, limit),
+                    None => db.execute(&statement).map(|result| (result, false)),
+                };
+                let result = result.map_err(|e| super::error_text(&e));
                 let failed = result.is_err();
                 outcomes.push((statement, result));
                 // Stop at the first error, like TablePlus.
@@ -375,7 +396,7 @@ impl QueryTab {
             let (outcomes, elapsed) = task.await;
             this.update_in(cx, |this, window, cx| {
                 this.running = false;
-                this.show_outcomes(outcomes, elapsed, window, cx);
+                this.show_outcomes(outcomes, elapsed, Some(run), window, cx);
                 cx.emit(QueryTabEvent::Saved);
                 cx.notify();
             })
@@ -384,10 +405,12 @@ impl QueryTab {
         .detach();
     }
 
+    /// Show what a run of `sql` (none for a plan) did.
     fn show_outcomes(
         &mut self,
-        outcomes: Vec<(String, Result<QueryResult, String>)>,
+        outcomes: Vec<Outcome>,
         elapsed: std::time::Duration,
+        sql: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -397,7 +420,7 @@ impl QueryTab {
         let mut results = Vec::new();
         for (ix, (statement, outcome)) in outcomes.into_iter().enumerate() {
             match outcome {
-                Ok(result) if result.has_rows() => {
+                Ok((result, more)) if result.has_rows() => {
                     let rows = result.rows.len();
                     let grid = cx.new(|cx| {
                         let mut grid = ResultGrid::new();
@@ -407,12 +430,13 @@ impl QueryTab {
                             .cell_selectable(true)
                     });
                     results.push(ResultView {
-                        title: format!("{} · {}", first_words(&statement), count(rows, "row")).into(),
+                        title: format!("{} · {}", first_words(&statement), rows_text(rows, more)).into(),
                         rows,
+                        more,
                         grid,
                     });
                 }
-                Ok(result) => affected += result.affected.unwrap_or(0),
+                Ok((result, _)) => affected += result.affected.unwrap_or(0),
                 Err(message) => {
                     let title = match statements {
                         1 => "Query failed".to_string(),
@@ -432,7 +456,7 @@ impl QueryTab {
                 }
                 match results.as_slice() {
                     [] => {}
-                    [result] => parts.push(count(result.rows, "row")),
+                    [result] => parts.push(rows_text(result.rows, result.more)),
                     _ => parts.push(format!("{} result sets", results.len())),
                 }
                 if results.is_empty() || affected > 0 {
@@ -445,6 +469,9 @@ impl QueryTab {
         // Keep the previous results visible when the new run returned none,
         // unless it failed: the error takes their place.
         if !results.is_empty() || self.failure.is_some() {
+            let dialect = self.db.dialect();
+            let cut = results.iter().any(|result| result.more);
+            self.cut = sql.filter(|sql| cut && tm_sql::is_read_only(sql, dialect));
             self.results = results;
             self.active_result = 0;
         }
@@ -466,7 +493,8 @@ impl QueryTab {
             let started = Instant::now();
             let result = db.explain(&sql).map_err(|e| super::error_text(&e));
             let plan = result.as_ref().ok().map(|result| (sql.clone(), plan_text(result)));
-            (vec![(format!("EXPLAIN {sql}"), result)], started.elapsed(), plan)
+            let outcome = (format!("EXPLAIN {sql}"), result.map(|result| (result, false)));
+            (vec![outcome], started.elapsed(), plan)
         });
         cx.spawn_in(window, async move |this, cx| {
             let (outcomes, elapsed, plan) = task.await;
@@ -475,7 +503,7 @@ impl QueryTab {
                 if plan.is_some() {
                     this.plan = plan;
                 }
-                this.show_outcomes(outcomes, elapsed, window, cx);
+                this.show_outcomes(outcomes, elapsed, None, window, cx);
                 cx.notify();
             })
             .ok();
@@ -873,6 +901,18 @@ impl QueryTab {
                     .when(self.running, |d| {
                         d.child(Spinner::new().xsmall().color(cx.theme().muted_foreground))
                     })
+                    .when_some(self.cut.clone().filter(|_| !self.running), |d, sql| {
+                        d.child(
+                            Button::new("show-all-rows")
+                                .ghost()
+                                .xsmall()
+                                .label("Show All Rows")
+                                .tooltip("Run the query again without the row limit (set in Settings)")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.run_sql(sql.clone(), None, window, cx)
+                                })),
+                        )
+                    })
                     .when_some(self.status.clone(), |d, (ok, message)| {
                         d.child(
                             div()
@@ -902,6 +942,12 @@ impl QueryTab {
 /// "1 row", "3 rows".
 fn count(n: usize, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
+/// "3 rows", or "first 1000 rows" when the statement had `more`.
+fn rows_text(rows: usize, more: bool) -> String {
+    let rows = count(rows, "row");
+    if more { format!("first {rows}") } else { rows }
 }
 
 /// A plan as text for the assistant: one line per row, cells apart.

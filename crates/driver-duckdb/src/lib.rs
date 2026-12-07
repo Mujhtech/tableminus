@@ -47,7 +47,7 @@ impl DuckDb {
     /// Rows of a catalog query as text (NULL as `None`).
     fn strings(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
         let conn = self.conn.lock().unwrap();
-        let result = run(&conn, sql)?;
+        let (result, _) = run(&conn, sql, usize::MAX)?;
         Ok(result
             .rows
             .into_iter()
@@ -74,16 +74,20 @@ fn returns_rows(sql: &str) -> bool {
     ) || sql.to_ascii_uppercase().contains("RETURNING")
 }
 
-fn run(conn: &Connection, sql: &str) -> Result<QueryResult> {
+/// Runs one statement, keeping at most `limit` rows: the result, and whether
+/// it had more. The batches past the limit aren't decoded.
+fn run(conn: &Connection, sql: &str, limit: usize) -> Result<(QueryResult, bool)> {
     let started = Instant::now();
     let mut stmt = conn.prepare(sql)?;
     let arrow = stmt.query_arrow([])?;
     let schema = arrow.get_schema();
     let columns: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
-    let batches: Vec<RecordBatch> = arrow.collect();
     let mut rows = Vec::new();
-    for batch in &batches {
-        rows.extend(decode_batch(batch)?);
+    for batch in arrow {
+        rows.extend(decode_batch(&batch)?);
+        if rows.len() > limit {
+            break;
+        }
     }
     if !returns_rows(sql) {
         // DML reports `Count`; DDL reports nothing.
@@ -91,18 +95,22 @@ fn run(conn: &Connection, sql: &str) -> Result<QueryResult> {
             ([name], Some(Value::Int(n))) if name == "Count" => *n as u64,
             _ => 0,
         };
-        return Ok(QueryResult {
+        let result = QueryResult {
             affected: Some(affected),
             elapsed: started.elapsed(),
             ..Default::default()
-        });
+        };
+        return Ok((result, false));
     }
-    Ok(QueryResult {
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let result = QueryResult {
         columns,
         rows,
         affected: None,
         elapsed: started.elapsed(),
-    })
+    };
+    Ok((result, more))
 }
 
 fn decode_batch(batch: &RecordBatch) -> Result<Vec<Vec<Value>>> {
@@ -443,22 +451,26 @@ impl Database for DuckDb {
     }
 
     fn execute(&self, sql: &str) -> Result<QueryResult> {
+        Ok(self.execute_limited(sql, usize::MAX)?.0)
+    }
+
+    fn execute_limited(&self, sql: &str, limit: usize) -> Result<(QueryResult, bool)> {
         let conn = self.conn.lock().unwrap();
         let started = Instant::now();
-        let mut last = QueryResult::default();
+        let (mut last, mut more) = (QueryResult::default(), false);
         let mut affected = 0;
         for range in tm_sql::split(sql, Dialect::DuckDb) {
-            let result = run(&conn, &sql[range])?;
+            let (result, cut) = run(&conn, &sql[range], limit)?;
             affected += result.affected.unwrap_or(0);
             if result.has_rows() || !last.has_rows() {
-                last = result;
+                (last, more) = (result, cut);
             }
         }
         if !last.has_rows() {
             last.affected = Some(affected);
         }
         last.elapsed = started.elapsed();
-        Ok(last)
+        Ok((last, more))
     }
 
     fn execute_in_transaction(&self, statements: &[String]) -> Result<u64> {
@@ -504,6 +516,19 @@ mod tests {
     fn tm_schema_comment(table: &TableInfo, column: &str, text: &str) -> String {
         let d = Dialect::DuckDb;
         format!("COMMENT ON COLUMN {}.{} IS {}", d.qualified(table), d.quote_ident(column), d.quote_str(text))
+    }
+
+    #[test]
+    fn a_limited_run_keeps_the_first_rows_and_says_if_there_were_more() {
+        let db = db();
+        let sql = "SELECT * FROM range(5000)";
+        let (result, more) = db.execute_limited(sql, 3000).unwrap();
+        assert_eq!((result.rows.len(), more), (3000, true));
+        assert_eq!(result.rows[2999], vec![Value::Int(2999)]);
+        let (result, more) = db.execute_limited(sql, 5000).unwrap();
+        assert_eq!((result.rows.len(), more), (5000, false));
+        let (result, more) = db.execute_limited("UPDATE parent SET name = 'z'", 1).unwrap();
+        assert_eq!((result.affected, more), (Some(2), false));
     }
 
     #[test]

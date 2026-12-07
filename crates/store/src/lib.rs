@@ -102,6 +102,8 @@ pub struct Settings {
     pub theme: String,
     /// Rows per page in table tabs.
     pub page_size: usize,
+    /// The most rows of a result a query tab reads; 0 reads them all.
+    pub query_rows: usize,
     /// Ask before committing grid edits or running writes on every
     /// connection, not only those tagged Production.
     pub always_confirm: bool,
@@ -151,6 +153,7 @@ impl Default for Settings {
             appearance: Appearance::System,
             theme: "TableMinus".into(),
             page_size: 300,
+            query_rows: 1000,
             always_confirm: false,
             font_size: 13,
             record_history: true,
@@ -164,6 +167,9 @@ impl Settings {
     /// Values within the ranges the app supports.
     pub fn clamped(mut self) -> Self {
         self.page_size = self.page_size.clamp(10, 100_000);
+        if self.query_rows > 0 {
+            self.query_rows = self.query_rows.clamp(10, 10_000_000);
+        }
         self.font_size = self.font_size.clamp(9, 24);
         if self.agents.port < 1024 {
             self.agents.port = AgentSettings::default().port;
@@ -659,6 +665,10 @@ mod tests {
         store.save_settings(&settings).unwrap();
         assert_eq!(store.settings().page_size, 10, "clamped");
         assert_eq!(store.settings().appearance, Appearance::Dark);
+        for (rows, kept) in [(0, 0), (3, 10), (5000, 5000)] {
+            store.save_settings(&Settings { query_rows: rows, ..Settings::default() }).unwrap();
+            assert_eq!(store.settings().query_rows, kept, "0 is no limit");
+        }
         // A file from an older version, missing fields.
         std::fs::write(dir.path().join(SETTINGS), r#"{"page_size": 50}"#).unwrap();
         assert_eq!(store.settings(), Settings { page_size: 50, ..Settings::default() });

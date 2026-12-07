@@ -224,6 +224,9 @@ impl Database for Logged {
     fn execute(&self, sql: &str) -> Result<QueryResult> {
         self.log(|| redact_passwords(sql), || self.db.execute(sql))
     }
+    fn execute_limited(&self, sql: &str, limit: usize) -> Result<(QueryResult, bool)> {
+        self.log(|| redact_passwords(sql), || self.db.execute_limited(sql, limit))
+    }
     fn stream(&self, sql: &str, size: usize, batch: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<bool>) -> Result<()> {
         self.log(|| sql.to_string(), || self.db.stream(sql, size, batch))
     }

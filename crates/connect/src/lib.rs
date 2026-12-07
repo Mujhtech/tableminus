@@ -231,6 +231,9 @@ impl Database for Held {
     fn execute(&self, sql: &str) -> Result<QueryResult> {
         self.db.execute(sql)
     }
+    fn execute_limited(&self, sql: &str, limit: usize) -> Result<(QueryResult, bool)> {
+        self.db.execute_limited(sql, limit)
+    }
     fn stream(&self, sql: &str, size: usize, batch: &mut dyn FnMut(Vec<Vec<Value>>) -> Result<bool>) -> Result<()> {
         self.db.stream(sql, size, batch)
     }

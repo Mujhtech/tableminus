@@ -267,6 +267,17 @@ pub trait Database: Send + Sync {
     /// returned rows is kept (or the last row count when none did).
     fn execute(&self, sql: &str) -> Result<QueryResult>;
 
+    /// [`execute`](Self::execute), keeping at most `limit` rows of the
+    /// result: returns it and whether the statement had more rows. The
+    /// default reads them all and drops the rest; drivers that read rows as
+    /// they come stop after the limit.
+    fn execute_limited(&self, sql: &str, limit: usize) -> Result<(QueryResult, bool)> {
+        let mut result = self.execute(sql)?;
+        let more = result.rows.len() > limit;
+        result.rows.truncate(limit);
+        Ok((result, more))
+    }
+
     /// The rows of one query, `size` at a time, without holding them all:
     /// `batch` gets each part and stops the read by returning false. The
     /// default runs the query whole and hands it over in parts; drivers
