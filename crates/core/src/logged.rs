@@ -32,7 +32,9 @@ pub struct ConsoleEntry {
 /// running. Cloning shares it.
 #[derive(Clone, Default)]
 pub struct Console {
-    entries: Arc<Mutex<VecDeque<ConsoleEntry>>>,
+    entries: Arc<Mutex<VecDeque<Arc<ConsoleEntry>>>>,
+    /// Moves on at each entry added and at each clearing.
+    version: Arc<AtomicUsize>,
     running: Arc<AtomicUsize>,
     started: Arc<AtomicUsize>,
 }
@@ -71,12 +73,20 @@ impl Console {
         if entries.len() == KEEP {
             entries.pop_front();
         }
-        entries.push_back(entry);
+        entries.push_back(Arc::new(entry));
+        self.version.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Every entry, oldest first.
-    pub fn entries(&self) -> Vec<ConsoleEntry> {
+    /// Every entry, oldest first. Their text is shared, not copied: a
+    /// statement can be megabytes.
+    pub fn entries(&self) -> Vec<Arc<ConsoleEntry>> {
         self.entries.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// Changes whenever an entry is added or the log cleared, even once it
+    /// keeps no more entries: what a view of the log checks to be current.
+    pub fn version(&self) -> usize {
+        self.version.load(Ordering::SeqCst)
     }
 
     pub fn len(&self) -> usize {
@@ -89,6 +99,7 @@ impl Console {
 
     pub fn clear(&self) {
         self.entries.lock().unwrap().clear();
+        self.version.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -356,6 +367,28 @@ mod tests {
         assert_eq!(seen, 2);
         assert_eq!(console.entries()[0].text, "five");
         assert!(db.copy_in("COPY t FROM STDIN", b"1\n").is_err(), "no COPY but on PostgreSQL");
+    }
+
+    #[test]
+    fn a_full_log_still_tells_of_new_entries() {
+        let console = Console::default();
+        let entry = |text: &str| ConsoleEntry {
+            at: SystemTime::now(),
+            text: text.into(),
+            elapsed: Duration::ZERO,
+            error: None,
+        };
+        for _ in 0..KEEP {
+            console.push(entry("old"));
+        }
+        let version = console.version();
+        console.push(entry("new"));
+        assert_eq!(console.len(), KEEP);
+        assert_ne!(console.version(), version);
+        assert_eq!(console.entries().last().unwrap().text, "new");
+        let version = console.version();
+        console.clear();
+        assert_ne!(console.version(), version);
     }
 
     #[test]

@@ -1,7 +1,11 @@
 //! The console: every statement and metadata request the app sent to the
 //! connection, newest last, with its time and any error (⌘⇧L).
 
-use std::time::{Duration, UNIX_EPOCH};
+use std::{
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, UNIX_EPOCH},
+};
 
 use gpui_kit::{
     assets::IconName,
@@ -14,17 +18,24 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use tm_core::Console;
+use tm_core::{Console, ConsoleEntry};
 
-/// Entries drawn at most; the console keeps more.
-const SHOWN: usize = 500;
+/// Bytes of a statement shown; the copied log has all of it. A dump's
+/// INSERTs can be megabytes, and laying text out takes time.
+const SHOWN_BYTES: usize = 4 * 1024;
 
 pub struct ConsolePanel {
     console: Console,
     /// Hide `-- …` metadata requests, showing only statements.
     statements_only: bool,
+    /// The console's version when it was last read.
     seen: usize,
-    scroll: ScrollHandle,
+    /// Entries the console keeps.
+    total: usize,
+    /// The entries listed, oldest first.
+    shown: Rc<Vec<Arc<ConsoleEntry>>>,
+    /// Lays out only the entries in view.
+    list: ListState,
     _poll: Task<()>,
 }
 
@@ -35,10 +46,8 @@ impl ConsolePanel {
             loop {
                 cx.background_executor().timer(Duration::from_millis(500)).await;
                 let Ok(()) = this.update(cx, |this, cx| {
-                    let len = this.console.len();
-                    if len != this.seen {
-                        this.seen = len;
-                        this.scroll.scroll_to_bottom();
+                    if this.console.version() != this.seen {
+                        this.reload();
                         cx.notify();
                     }
                 }) else {
@@ -46,14 +55,62 @@ impl ConsolePanel {
                 };
             }
         });
-        Self {
+        let mut this = Self {
             console,
             statements_only: false,
             seen: 0,
-            scroll: ScrollHandle::new(),
+            total: 0,
+            shown: Rc::default(),
+            list: ListState::new(0, ListAlignment::Top, px(200.)),
             _poll: poll,
-        }
+        };
+        this.reload();
+        this
     }
+
+    /// Read the console again, and scroll to its newest entry.
+    fn reload(&mut self) {
+        self.seen = self.console.version();
+        let entries = self.console.entries();
+        self.total = entries.len();
+        let statements_only = self.statements_only;
+        let shown = entries.into_iter().filter(|e| !statements_only || !e.text.starts_with("-- "));
+        self.shown = Rc::new(shown.collect());
+        self.list.reset(self.shown.len());
+        self.list.scroll_to_end();
+    }
+}
+
+/// One entry: when it ran and for how long, the statement (the start of a
+/// long one) and any error.
+fn entry_row(entry: &ConsoleEntry, cx: &App) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let meta = entry.text.starts_with("-- ");
+    let text = super::inspector::head(&entry.text, SHOWN_BYTES);
+    let left = entry.text.len() - text.len();
+    v_flex()
+        .w_full()
+        .py_0p5()
+        .child(
+            h_flex()
+                .gap_2()
+                .items_start()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(muted)
+                        .child(format!("{} {:>5} ms", clock(entry.at), entry.elapsed.as_millis())),
+                )
+                .child(div().flex_1().when(meta, |d| d.text_color(muted)).child(text.to_string())),
+        )
+        .when(left > 0, |d| {
+            let more = format!("{} more", super::structure_view::human_bytes(left as u64));
+            d.child(div().pl(px(96.)).italic().text_color(muted).child(more))
+        })
+        .when_some(entry.error.clone(), |d, error| {
+            d.child(div().pl(px(96.)).text_color(cx.theme().danger).child(error))
+        })
+        .into_any_element()
 }
 
 /// `14:03:07`, local time.
@@ -99,13 +156,8 @@ fn local_offset_seconds() -> i64 {
 
 impl Render for ConsolePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let entries = self.console.entries();
-        let total = entries.len();
-        let shown: Vec<_> = entries
-            .into_iter()
-            .filter(|e| !self.statements_only || !e.text.starts_with("-- "))
-            .collect();
-        let skip = shown.len().saturating_sub(SHOWN);
+        let total = self.total;
+        let shown = self.shown.clone();
         v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -128,6 +180,7 @@ impl Render for ConsolePanel {
                             .checked(self.statements_only)
                             .on_click(cx.listener(|this, on: &bool, _, cx| {
                                 this.statements_only = *on;
+                                this.reload();
                                 cx.notify();
                             })),
                     )
@@ -155,46 +208,20 @@ impl Render for ConsolePanel {
                             .tooltip("Clear")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.console.clear();
-                                this.seen = 0;
+                                this.reload();
                                 cx.notify();
                             })),
                     ),
             )
             .child(
-                v_flex()
-                    .id("console-entries")
+                div()
                     .flex_1()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
+                    .min_h_0()
                     .px_2()
                     .py_1()
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_xs()
-                    .children(shown.into_iter().skip(skip).map(|entry| {
-                        let meta = entry.text.starts_with("-- ");
-                        v_flex()
-                            .py_0p5()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_start()
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(format!("{} {:>5} ms", clock(entry.at), entry.elapsed.as_millis())),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .when(meta, |d| d.text_color(cx.theme().muted_foreground))
-                                            .child(entry.text.clone()),
-                                    ),
-                            )
-                            .when_some(entry.error.clone(), |d, error| {
-                                d.child(div().pl(px(96.)).text_color(cx.theme().danger).child(error))
-                            })
-                    })),
+                    .child(list(self.list.clone(), move |ix, _, cx| entry_row(&shown[ix], cx)).size_full()),
             )
     }
 }

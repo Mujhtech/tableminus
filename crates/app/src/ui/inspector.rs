@@ -83,22 +83,32 @@ impl Shown {
     }
 }
 
-/// At most [`LONG`] bytes of `text`, ending at a line's end when one is in
-/// the last half, and how many bytes were left out.
+/// At most [`LONG`] bytes of `text` (see [`head`]), and how many bytes
+/// were left out.
 fn part(mut text: String) -> (String, Option<usize>) {
-    if text.len() <= LONG {
+    let cut = head(&text, LONG).len();
+    if cut == text.len() {
         return (text, None);
-    }
-    let mut cut = LONG;
-    while !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    if let Some(newline) = text[..cut].rfind('\n').filter(|&at| at > LONG / 2) {
-        cut = newline;
     }
     let left = text.len() - cut;
     text.truncate(cut);
     (text, Some(left))
+}
+
+/// The start of `text`, at most `limit` bytes, ending at a line's end when
+/// one is in the last half.
+pub(super) fn head(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut cut = limit;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if let Some(newline) = text[..cut].rfind('\n').filter(|&at| at > limit / 2) {
+        cut = newline;
+    }
+    &text[..cut]
 }
 
 /// The chevron at a field's right edge that opens its menu of values.
