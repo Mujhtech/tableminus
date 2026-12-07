@@ -1109,6 +1109,14 @@ impl TableDelegate for ResultGrid {
         Some(self.cell_text(row_ix, self.data_col(col_ix)).0.into())
     }
 
+    /// What a screen reader reads for a row: its first few values, not all
+    /// of them as by default. A wide table's rows are long to hear whole,
+    /// and the name is made again for each row in view at every frame.
+    fn row_label(&self, row_ix: usize, cx: &App) -> Option<SharedString> {
+        let texts = (0..self.columns_count(cx)).filter_map(|col| self.cell_label(row_ix, col, cx));
+        row_label(texts)
+    }
+
     fn loading(&self, _: &App) -> bool {
         self.loading
     }
@@ -1116,6 +1124,16 @@ impl TableDelegate for ResultGrid {
 
 /// The group name rows carry, for styles that show on row hover.
 const ROW_GROUP: &str = "grid-row";
+
+/// Values a row's name for screen readers is made of, at most.
+const ROW_LABEL_VALUES: usize = 8;
+
+/// The first [`ROW_LABEL_VALUES`] of `texts` that aren't empty, joined with
+/// commas; nothing when all are.
+fn row_label(texts: impl Iterator<Item = SharedString>) -> Option<SharedString> {
+    let texts: Vec<_> = texts.filter(|text| !text.is_empty()).take(ROW_LABEL_VALUES).collect();
+    (!texts.is_empty()).then(|| texts.join(", ").into())
+}
 
 /// The data grid as every view shows it: compact 24-point rows, striped,
 /// like TablePlus. Focus shows in the selected cell, not as a ring around
@@ -1195,8 +1213,16 @@ pub fn copy_cell(grid: &Entity<TableState<ResultGrid>>, cx: &mut App) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{cell_preview, paste_block, sort_rows};
+    use super::{SharedString, cell_preview, paste_block, sort_rows};
     use tm_core::Value;
+
+    #[test]
+    fn a_row_reads_as_its_first_values() {
+        let texts = |n: usize| (0..n).map(|i| SharedString::from(if i == 1 { String::new() } else { format!("v{i}") }));
+        assert_eq!(super::row_label(texts(4)).as_deref(), Some("v0, v2, v3"));
+        assert_eq!(super::row_label(texts(300)).as_deref(), Some("v0, v2, v3, v4, v5, v6, v7, v8"));
+        assert_eq!(super::row_label(texts(0)), None);
+    }
 
     #[test]
     fn a_cell_shows_the_first_line_up_to_300_bytes() {
