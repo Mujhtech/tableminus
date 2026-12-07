@@ -212,6 +212,13 @@ pub struct ResultGrid {
     /// Adds a row; double-clicking the empty space below the last row (or
     /// an empty grid) calls it, as in TablePlus.
     new_row: Option<NewRowHandler>,
+    /// The row under the pointer. Only its cells build the buttons that
+    /// open their menus of values (the chevrons show on that row alone);
+    /// the other rows keep the room.
+    hovered_row: Option<usize>,
+    /// The cell whose menu of values opened last: its button stays built,
+    /// so the menu stays open as the pointer leaves the row for it.
+    menu_cell: Rc<std::cell::Cell<Option<(usize, usize)>>>,
 }
 
 /// Called with `(row, col)` when the arrow on a foreign-key cell is clicked.
@@ -258,6 +265,8 @@ impl ResultGrid {
             column_types: HashMap::new(),
             quiet_inserts: false,
             new_row: None,
+            hovered_row: None,
+            menu_cell: Default::default(),
         }
     }
 
@@ -378,13 +387,18 @@ impl ResultGrid {
     }
 
     /// The chevrons that open a cell's menu of values, when it has one.
+    /// They show on the row under the pointer only, so the other rows get
+    /// an empty space as wide, not a button each.
     fn choice_menu(&self, row: usize, col: usize, cx: &mut Context<TableState<Self>>) -> Option<AnyElement> {
         let choices = self.choices(row, col, MenuIn::Grid);
         if choices.is_empty() {
             return None;
         }
+        if self.hovered_row != Some(row) && self.menu_cell.get() != Some((row, col)) {
+            return Some(div().flex_shrink_0().size_5().into_any_element());
+        }
         let grid = cx.entity().downgrade();
-        let menu = choices_menu(choices, self.current(row, col), move |choice, window, cx| {
+        let pick = choices_menu(choices, self.current(row, col), move |choice, window, cx| {
             let Some(grid) = grid.upgrade() else {
                 return;
             };
@@ -436,16 +450,22 @@ impl ResultGrid {
                 cx.notify();
             });
         });
-        Some(
-            Button::new(("choices", row * 10_000 + col))
-                .ghost()
-                .xsmall()
-                .compact()
-                .tab_stop(false)
-                .icon(Icon::new(IconName::ChevronsUpDown).text_color(cx.theme().muted_foreground))
-                .dropdown_menu(menu)
-                .into_any_element(),
-        )
+        let menu_cell = self.menu_cell.clone();
+        let menu = move |menu, window: &mut Window, cx: &mut Context<PopupMenu>| {
+            menu_cell.set(Some((row, col)));
+            pick(menu, window, cx)
+        };
+        let button = Button::new(("choices", row * 10_000 + col))
+            .ghost()
+            .xsmall()
+            .compact()
+            .tab_stop(false)
+            .icon(Icon::new(IconName::ChevronsUpDown).text_color(cx.theme().muted_foreground))
+            .dropdown_menu(menu);
+        // Like the arrow: on the row under the pointer only. Its menu, once
+        // open, draws apart and stays.
+        let shown = div().flex_shrink_0().opacity(0.).group_hover(ROW_GROUP, |s| s.opacity(1.));
+        Some(shown.child(button).into_any_element())
     }
 
     pub fn with_follow(mut self, handler: FollowHandler) -> Self {
@@ -893,6 +913,18 @@ impl TableDelegate for ResultGrid {
         div()
             .id(("row", row_ix))
             .group(ROW_GROUP)
+            .on_hover(cx.listener(move |state, hovered: &bool, _, cx| {
+                let grid = state.delegate_mut();
+                let was = grid.hovered_row;
+                if *hovered {
+                    grid.hovered_row = Some(row_ix);
+                } else if was == Some(row_ix) {
+                    grid.hovered_row = None;
+                }
+                if grid.hovered_row != was {
+                    cx.notify();
+                }
+            }))
             .when(inserted && !self.quiet_inserts, |d| d.bg(pending.opacity(0.22)))
             .when(updated && !deleted, |d| d.bg(pending.opacity(0.08)))
             .when_some(self.adds_rows().filter(|_| filler), |d, add| {
@@ -991,13 +1023,7 @@ impl TableDelegate for ResultGrid {
                     )
                 },
             )
-            .when_some(self.choice_menu(row_ix, col_ix, cx), |d, menu| {
-                // Like the arrow: on the row under the pointer only. Its
-                // menu, once open, draws apart and stays.
-                d.pr_0p5().gap_1().child(
-                    div().flex_shrink_0().opacity(0.).group_hover(ROW_GROUP, |s| s.opacity(1.)).child(menu),
-                )
-            })
+            .when_some(self.choice_menu(row_ix, col_ix, cx), |d, menu| d.pr_0p5().gap_1().child(menu))
             // The table's own menu opens only for a row, not a cell, when
             // cells are selectable: each cell opens it, on itself selected.
             .context_menu({
