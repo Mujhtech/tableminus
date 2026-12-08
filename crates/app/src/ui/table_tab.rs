@@ -80,6 +80,13 @@ pub struct TableTab {
     estimated: bool,
     /// Counting the rows after all, as asked.
     counting: bool,
+    /// The filter `total` counts the rows under: counted once for it, not
+    /// again for each page or sort.
+    total_for: Option<Option<String>>,
+    /// Count when the next rows show.
+    count_pending: bool,
+    /// Bumped by every count, so an older count can't overwrite a newer one.
+    count_seq: u64,
     shown: usize,
     elapsed: Option<Duration>,
     error: Option<SharedString>,
@@ -201,6 +208,9 @@ impl TableTab {
             total: None,
             estimated: false,
             counting: false,
+            total_for: None,
+            count_pending: false,
+            count_seq: 0,
             shown: 0,
             elapsed: None,
             error: None,
@@ -349,6 +359,10 @@ impl TableTab {
     }
 
     /// Fetch a page (and the column definitions when `with_columns`).
+    /// Read the page shown, with the columns when `with_columns` (or not
+    /// read yet). The rows show as soon as they arrive: the count follows
+    /// them, once for each filter, and the rest of the structure waits for
+    /// Structure to be shown.
     fn load(&mut self, with_columns: bool, cx: &mut Context<Self>) {
         self.error = None;
         self.data.update(cx, |state, cx| {
@@ -362,28 +376,29 @@ impl TableTab {
         let page_size = self.page_size;
         let offset = self.page * page_size;
         let with_columns = with_columns || self.columns.is_empty();
-        let estimate_over = AppState::settings(cx).estimate_rows_over;
+        if with_columns {
+            let shown = self.mode == Mode::Structure;
+            self.structure.update(cx, |view, cx| view.invalidate(shown, cx));
+        }
+        // A reload, or rows under another filter: count them again.
+        if with_columns || self.total_for.as_ref() != Some(&self.applied_filter) {
+            self.total = None;
+            self.estimated = false;
+            self.counting = false;
+            self.count_seq += 1;
+            self.total_for = Some(self.applied_filter.clone());
+            self.count_pending = true;
+        }
         self.load_seq += 1;
         let seq = self.load_seq;
         let task = cx.background_spawn(async move {
-            let structure = if with_columns {
-                Some(db.structure(&table)?)
-            } else {
-                None
+            let columns = match with_columns {
+                true => Some((db.columns(&table)?, db.foreign_keys(&table)?)),
+                false => None,
             };
             let order = order.as_ref().map(|(c, asc)| (c.as_str(), *asc));
             let page = db.page(&table, filter.as_deref(), order, page_size, offset)?;
-            // A big table shows the engine's estimate; counting it reads
-            // every row.
-            let estimate = match (&filter, estimate_over) {
-                (None, over) if over > 0 => db.estimated_rows(&table).ok().flatten().filter(|n| *n > over),
-                _ => None,
-            };
-            let total = match estimate {
-                Some(rows) => Some((rows, true)),
-                None => db.count(&table, filter.as_deref()).ok().map(|rows| (rows, false)),
-            };
-            anyhow::Ok((structure, page, total))
+            anyhow::Ok((columns, page))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -392,19 +407,14 @@ impl TableTab {
                     return;
                 }
                 match result {
-                    Ok((structure, page, total)) => {
-                        if let Some(structure) = structure {
-                            this.columns = structure.columns.clone();
-                            this.foreign_keys = structure.foreign_keys.clone();
-                            *this.lookups.borrow_mut() = structure.foreign_keys.clone();
+                    Ok((columns, page)) => {
+                        if let Some((columns, foreign_keys)) = columns {
+                            this.columns = columns;
+                            this.foreign_keys = foreign_keys.clone();
+                            *this.lookups.borrow_mut() = foreign_keys;
                             let names = this.columns.iter().map(|c| c.name.clone()).collect();
                             this.filter.update(cx, |bar, cx| bar.set_columns(names, cx));
-                            this.structure
-                                .update(cx, |view, cx| view.set_structure(structure, cx));
                         }
-                        this.counting = false;
-                        this.total = total.map(|(rows, _)| rows);
-                        this.estimated = total.is_some_and(|(_, estimated)| estimated);
                         this.shown = page.rows.len();
                         this.elapsed = Some(page.elapsed);
                         let editable = this.editable();
@@ -433,6 +443,9 @@ impl TableTab {
                             state.refresh(cx);
                             cx.notify();
                         });
+                        if std::mem::take(&mut this.count_pending) {
+                            this.count(cx);
+                        }
                     }
                     Err(err) => {
                         this.error = Some(format!("{}", super::error_text(&err)).into());
@@ -442,6 +455,38 @@ impl TableTab {
                         });
                     }
                 }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// How many rows the table holds under the filter: the engine's
+    /// estimate for a big table (Preferences → Table; counting it reads
+    /// every row), else a count.
+    fn count(&mut self, cx: &mut Context<Self>) {
+        let (db, table, filter) = (self.db.clone(), self.table.clone(), self.applied_filter.clone());
+        let estimate_over = AppState::settings(cx).estimate_rows_over;
+        let seq = self.count_seq;
+        let task = cx.background_spawn(async move {
+            let estimate = match (&filter, estimate_over) {
+                (None, over) if over > 0 => db.estimated_rows(&table).ok().flatten().filter(|n| *n > over),
+                _ => None,
+            };
+            match estimate {
+                Some(rows) => Some((rows, true)),
+                None => db.count(&table, filter.as_deref()).ok().map(|rows| (rows, false)),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let total = task.await;
+            this.update(cx, |this, cx| {
+                if this.count_seq != seq {
+                    return;
+                }
+                this.total = total.map(|(rows, _)| rows);
+                this.estimated = total.is_some_and(|(_, estimated)| estimated);
                 cx.notify();
             })
             .ok();
@@ -514,6 +559,7 @@ impl TableTab {
 
     pub fn show_structure(&mut self, cx: &mut Context<Self>) {
         self.mode = Mode::Structure;
+        self.structure.update(cx, |view, cx| view.ensure_loaded(cx));
         cx.notify();
     }
 
@@ -600,6 +646,7 @@ impl TableTab {
             }
         });
         self.error = None;
+        self.total_for = None;
         self.load(false, cx);
     }
 
@@ -911,15 +958,16 @@ impl TableTab {
     /// Count every row of a table whose total is an estimate.
     fn count_rows(&mut self, cx: &mut Context<Self>) {
         let (db, table, filter) = (self.db.clone(), self.table.clone(), self.applied_filter.clone());
-        let seq = self.load_seq;
+        self.count_seq += 1;
+        let seq = self.count_seq;
         self.counting = true;
         cx.notify();
         let task = cx.background_spawn(async move { db.count(&table, filter.as_deref()) });
         cx.spawn(async move |this, cx| {
             let counted = task.await;
             this.update(cx, |this, cx| {
-                // Reloaded meanwhile: that load says how many.
-                if this.load_seq != seq {
+                // Filtered or reloaded meanwhile: that count says how many.
+                if this.count_seq != seq {
                     return;
                 }
                 this.counting = false;
@@ -982,9 +1030,12 @@ impl TableTab {
                     .child(Tab::new().label("Data"))
                     .child(Tab::new().label("Structure"))
                     .selected_index(if self.mode == Mode::Structure { 1 } else { 0 })
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        this.mode = if *ix == 1 { Mode::Structure } else { Mode::Data };
-                        cx.notify();
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| match ix {
+                        1 => this.show_structure(cx),
+                        _ => {
+                            this.mode = Mode::Data;
+                            cx.notify();
+                        }
                     })),
             )
             .when(self.editable() && self.mode == Mode::Data, |d| {
@@ -1159,7 +1210,11 @@ impl TableTab {
     fn import_file_now(&mut self, path: std::path::PathBuf, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.entity().downgrade();
         let on_done: import::Done = Rc::new(move |_, cx| {
-            weak.update(cx, |tab, cx| tab.load(false, cx)).ok();
+            weak.update(cx, |tab, cx| {
+                tab.total_for = None;
+                tab.load(false, cx)
+            })
+            .ok();
         });
         let (db, table) = (self.db.clone(), self.table.clone());
         import::open_file(db, table, self.columns.clone(), path, confirm, on_done, window, cx);
@@ -1172,7 +1227,11 @@ impl TableTab {
     fn import_csv_now(&mut self, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.entity().downgrade();
         let on_done: import::Done = Rc::new(move |_, cx| {
-            weak.update(cx, |tab, cx| tab.load(false, cx)).ok();
+            weak.update(cx, |tab, cx| {
+                tab.total_for = None;
+                tab.load(false, cx)
+            })
+            .ok();
         });
         let (db, table) = (self.db.clone(), self.table.clone());
         if !self.columns.is_empty() {

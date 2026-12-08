@@ -73,6 +73,14 @@ pub struct StructureView {
     applying: bool,
     /// The right panel's view of the selected column, index or key.
     inspector: Inspector,
+    /// The structure is read when first shown, not with the table's rows,
+    /// and again when shown after the table changed.
+    stale: bool,
+    /// Read at least once.
+    loaded: bool,
+    load_error: Option<SharedString>,
+    /// Bumped by every read, so an older read can't overwrite a newer one.
+    load_seq: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -125,15 +133,60 @@ impl StructureView {
             stats_spin: Default::default(),
             applying: false,
             inspector: Inspector::default(),
+            stale: true,
+            loaded: false,
+            load_error: None,
+            load_seq: 0,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The table changed: read its structure again now if `shown`, else
+    /// when it next is.
+    pub fn invalidate(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.stale = true;
+        if shown {
+            self.ensure_loaded(cx);
+        }
+    }
+
+    /// Read the structure (columns, indexes, keys, triggers, DDL), unless
+    /// what's shown is current.
+    pub fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
+        if !self.stale {
+            return;
+        }
+        self.stale = false;
+        self.load_seq += 1;
+        let seq = self.load_seq;
+        let (db, table) = (self.db.clone(), self.table.clone());
+        let task = cx.background_spawn(async move { db.structure(&table) });
+        cx.spawn(async move |this, cx| {
+            let read = task.await;
+            this.update(cx, |this, cx| {
+                if this.load_seq != seq {
+                    return;
+                }
+                match read {
+                    Ok(structure) => {
+                        this.load_error = None;
+                        this.loaded = true;
+                        this.set_structure(structure, cx);
+                    }
+                    Err(err) => this.load_error = Some(super::error_text(&err).into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn editable(&self) -> bool {
         self.table.kind == TableKind::Table && self.db.can_edit()
     }
 
-    pub fn set_structure(&mut self, structure: TableStructure, cx: &mut Context<Self>) {
+    fn set_structure(&mut self, structure: TableStructure, cx: &mut Context<Self>) {
         // SQLite keeps a table's SQL as it was typed, often on one line:
         // that is laid out one column per line. Other layouts stay as given.
         let ddl = match structure.ddl.clone() {
@@ -900,6 +953,15 @@ impl Render for StructureView {
                     .children(toolbar),
             )
             .child(div().flex_1().overflow_hidden().child(match self.section {
+                _ if self.load_error.is_some() || !self.loaded => div()
+                    .p_3()
+                    .text_xs()
+                    .text_color(match self.load_error {
+                        Some(_) => cx.theme().danger,
+                        None => cx.theme().muted_foreground,
+                    })
+                    .child(self.load_error.clone().unwrap_or_else(|| "Reading the structure…".into()))
+                    .into_any_element(),
                 Section::Columns => self.columns.clone().into_any_element(),
                 Section::Ddl => Editor::new(&self.ddl).bordered(false).h_full().into_any_element(),
                 Section::Triggers => Editor::new(&self.triggers).bordered(false).h_full().into_any_element(),
