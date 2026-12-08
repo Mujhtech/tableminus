@@ -117,10 +117,62 @@ pub struct Settings {
     pub font_size: u8,
     /// Save queries that are run to the History list.
     pub record_history: bool,
+    /// How the SQL editor helps while typing.
+    pub editor: EditorSettings,
     /// The assistant's provider and model; its key is in the keychain.
     pub ai: AiSettings,
     /// The local MCP server that lets agents use the connections.
     pub agents: AgentSettings,
+}
+
+/// How the SQL editor helps while typing and indents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditorSettings {
+    /// Write keywords in capitals as a space or bracket follows them.
+    pub uppercase_keywords: bool,
+    /// Type the closing bracket or quote with the opening one.
+    pub close_pairs: bool,
+    /// The keys that take a completion.
+    pub complete_with: CompleteKey,
+    /// Indent with tabs rather than spaces.
+    pub hard_tabs: bool,
+    /// Spaces to an indent (and to a tab).
+    pub indent_width: u8,
+}
+
+impl Default for EditorSettings {
+    fn default() -> Self {
+        Self {
+            uppercase_keywords: true,
+            close_pairs: true,
+            complete_with: CompleteKey::EnterOrTab,
+            hard_tabs: false,
+            indent_width: 2,
+        }
+    }
+}
+
+/// The keys that take the completion picked in the editor's list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompleteKey {
+    #[default]
+    EnterOrTab,
+    Enter,
+    Tab,
+}
+
+impl CompleteKey {
+    pub const ALL: [CompleteKey; 3] = [CompleteKey::EnterOrTab, CompleteKey::Enter, CompleteKey::Tab];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CompleteKey::EnterOrTab => "Enter or Tab",
+            CompleteKey::Enter => "Enter",
+            CompleteKey::Tab => "Tab",
+        }
+    }
 }
 
 /// What agents on this machine may do through the local MCP server.
@@ -165,6 +217,7 @@ impl Default for Settings {
             warn_without_where: true,
             font_size: 13,
             record_history: true,
+            editor: EditorSettings::default(),
             ai: AiSettings::default(),
             agents: AgentSettings::default(),
         }
@@ -179,6 +232,7 @@ impl Settings {
             self.query_rows = self.query_rows.clamp(10, 10_000_000);
         }
         self.font_size = self.font_size.clamp(9, 24);
+        self.editor.indent_width = self.editor.indent_width.clamp(1, 8);
         if self.agents.port < 1024 {
             self.agents.port = AgentSettings::default().port;
         }

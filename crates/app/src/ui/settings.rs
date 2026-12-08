@@ -1,5 +1,6 @@
 //! Preferences (⌘,), in panes: General (appearance and theme, font size,
-//! rows per page, history), Security (safe mode), AI (the assistant's
+//! rows per page, history), Editor (how the SQL editor helps while
+//! typing), Security (safe mode), AI (the assistant's
 //! provider, key, address and model) and Agents (the local MCP server).
 //! Changes apply at once and are saved; API keys go to the keychain.
 
@@ -23,7 +24,7 @@ use gpui_kit::{
 use super::toast::{Toast, ToastExt as _};
 use tm_ai::{Client, Provider};
 use tm_core::SafeMode;
-use tm_store::{AgentChanges, Appearance, Settings};
+use tm_store::{AgentChanges, Appearance, CompleteKey, Settings};
 
 use crate::{
     state::AppState,
@@ -52,6 +53,7 @@ fn swatches(p: &Palette, cx: &App) -> impl IntoElement {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     General,
+    Editor,
     Security,
     Ai,
     Agents,
@@ -61,6 +63,7 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Page::General => "General",
+            Page::Editor => "Editor",
             Page::Security => "Security",
             Page::Ai => "AI",
             Page::Agents => "Agents",
@@ -356,6 +359,7 @@ impl Render for SettingsView {
         let settings = AppState::settings(cx);
         let sections = match self.page {
             Page::General => self.general(&settings, cx),
+            Page::Editor => self.editor(&settings, cx),
             Page::Security => self.security(&settings, cx),
             Page::Ai => self.ai(&settings, cx),
             Page::Agents => self.agents(&settings, cx),
@@ -533,6 +537,7 @@ impl SettingsView {
                         .gap_1()
                         .pb_2()
                         .child(pane(Page::General, IconName::Settings, cx))
+                        .child(pane(Page::Editor, IconName::SquareCode, cx))
                         .child(pane(Page::Security, IconName::ShieldCheck, cx))
                         .child(pane(Page::Ai, IconName::Sparkles, cx))
                         .child(pane(Page::Agents, IconName::Bot, cx)),
@@ -593,6 +598,67 @@ impl SettingsView {
         Switch::new(id)
             .checked(on)
             .on_click(cx.listener(move |this, on: &bool, window, cx| this.change(|s| set(s, *on), window, cx)))
+    }
+
+    /// How the SQL editor helps while typing, and how it indents.
+    fn editor(&self, settings: &Settings, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let typing = &settings.editor;
+        let complete_ix = CompleteKey::ALL.iter().position(|k| *k == typing.complete_with).unwrap_or(0);
+        let complete = CompleteKey::ALL.iter().fold(TabBar::new("complete-with").segmented().small(), |bar, key| {
+            bar.child(Tab::new().label(key.label()))
+        });
+        let complete = complete.selected_index(complete_ix).on_click(cx.listener(|this, ix: &usize, window, cx| {
+            this.change(|s| s.editor.complete_with = CompleteKey::ALL[*ix], window, cx)
+        }));
+        let indent_with = TabBar::new("indent-with")
+            .segmented()
+            .small()
+            .child(Tab::new().label("Spaces"))
+            .child(Tab::new().label("Tabs"))
+            .selected_index(typing.hard_tabs as usize)
+            .on_click(cx.listener(|this, ix: &usize, window, cx| this.change(|s| s.editor.hard_tabs = *ix == 1, window, cx)));
+        let width = typing.indent_width;
+        let view = cx.entity().downgrade();
+        let widths = Button::new("indent-width")
+            .outline()
+            .small()
+            .label(format!("{width} spaces"))
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                [2u8, 4, 8].into_iter().fold(menu, |menu, n| {
+                    let view = view.clone();
+                    menu.item(PopupMenuItem::new(format!("{n} spaces")).checked(n == width).on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| this.change(|s| s.editor.indent_width = n, window, cx)).ok();
+                    }))
+                })
+            });
+        let tab_says = if typing.hard_tabs {
+            format!("Tab types a tab, {width} spaces wide; Format SQL indents with them too")
+        } else {
+            format!("Tab types {width} spaces; Format SQL indents by as many")
+        };
+        vec![
+            section(
+                Some("SQL editor"),
+                vec![
+                    Row::new("Keywords in capitals")
+                        .description("SELECT, FROM, WHERE… as a space or bracket follows them")
+                        .control(Self::switch("uppercase-keywords", typing.uppercase_keywords, |s, on| {
+                            s.editor.uppercase_keywords = on
+                        }, cx)),
+                    Row::new("Close brackets and quotes")
+                        .description("Typing ( or ' types its closing one too")
+                        .control(Self::switch("close-pairs", typing.close_pairs, |s, on| s.editor.close_pairs = on, cx)),
+                    Row::new("Complete with").description("The keys that take a suggestion").control(complete),
+                ],
+                cx,
+            ),
+            section(
+                Some("Indentation"),
+                vec![Row::new("Indent with").description(tab_says).control(h_flex().gap_2().child(indent_with).child(widths))],
+                cx,
+            ),
+        ]
     }
 
     /// Safe mode: the level new connections start with, and when to ask

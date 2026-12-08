@@ -9,6 +9,7 @@ mod commands;
 mod complete;
 mod filter;
 mod keywords;
+mod typing;
 
 use std::ops::Range;
 
@@ -16,6 +17,7 @@ pub use commands::{MONGO_METHODS, MONGO_OPERATORS, REDIS_COMMANDS};
 pub use complete::{Completions, SchemaTable, Suggestion, SuggestionKind, complete};
 pub use filter::{Filter, Operator, where_clause};
 pub use keywords::KEYWORDS;
+pub use typing::keyword_before;
 use tm_core::Dialect;
 
 /// A stretch of the script between two statement separators.
@@ -207,7 +209,13 @@ pub fn trigger_timing(definition: &str) -> String {
 
 /// Pretty-print SQL with upper-case keywords.
 pub fn format(sql: &str) -> String {
+    format_indented(sql, false, 2)
+}
+
+/// [`format`], indenting with tabs or `width` spaces.
+pub fn format_indented(sql: &str, tabs: bool, width: u8) -> String {
     let options = sqlformat::FormatOptions {
+        indent: if tabs { sqlformat::Indent::Tabs } else { sqlformat::Indent::Spaces(width) },
         uppercase: Some(true),
         lines_between_queries: 2,
         ..Default::default()
@@ -471,7 +479,7 @@ impl Iterator for Splitter<'_> {
 /// quotes and comments are skipped as a whole. Only ASCII bytes are
 /// compared, so slicing stays on UTF-8 boundaries.
 fn lex(sql: &str, from: usize, dialect: Dialect) -> Lexer<'_> {
-    Lexer { sql, dialect, at: from }
+    Lexer { sql, dialect, at: from, start: from }
 }
 
 struct Lexer<'a> {
@@ -479,6 +487,8 @@ struct Lexer<'a> {
     dialect: Dialect,
     /// The next byte to look at.
     at: usize,
+    /// Where the event last returned starts (it ends at `at`).
+    start: usize,
 }
 
 impl<'a> Iterator for Lexer<'a> {
@@ -536,6 +546,7 @@ impl<'a> Iterator for Lexer<'a> {
             };
             self.at = next;
             if event.is_some() {
+                self.start = i;
                 return event;
             }
         }

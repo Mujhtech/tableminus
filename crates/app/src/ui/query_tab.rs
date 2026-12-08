@@ -17,7 +17,7 @@ use gpui_kit::{
         ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
-        input::{Editor, EditorState, Input, InputEvent, InputState},
+        input::{Editor, EditorState, Enter, IndentInline, Input, InputEvent, InputState, TabSize},
         kbd::Kbd,
         resizable_panel,
         spinner::Spinner,
@@ -31,7 +31,7 @@ use gpui_kit::{
 use super::toast::{Toast, ToastExt as _};
 use tm_core::{Ask, ConnectionConfig, Database, Dialect, QueryResult};
 use tm_export::Format;
-use tm_store::{Favorite, HistoryEntry};
+use tm_store::{CompleteKey, EditorSettings, Favorite, HistoryEntry};
 
 use super::{
     actions::*,
@@ -98,6 +98,8 @@ pub struct QueryTab {
     pub path: Option<PathBuf>,
     /// Edited since it was opened or saved.
     pub modified: bool,
+    /// Tab took the completion: the Enter it sends is the editor's.
+    taking_completion: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -113,10 +115,13 @@ impl QueryTab {
     ) -> Self {
         let sql = sql.to_string();
         let dialect = db.dialect();
+        let typing = AppState::settings(cx).editor;
         let editor = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
                 .language(editor_language(dialect))
                 .line_number(true)
+                .tab_size(tab_size(&typing))
+                .auto_close(typing.close_pairs)
                 .default_value(sql);
             editor.lsp_mut().completion_provider = Some(Rc::new(SqlCompletions {
                 schema,
@@ -125,22 +130,26 @@ impl QueryTab {
             }));
             editor
         });
-        let subscriptions = vec![cx.subscribe_in(
-            &editor,
-            window,
-            // ⌘↩ and ⇧⌘↩ come as RunCurrent and RunAll: the editor passes
-            // them on as well as saying PressEnter, which would run twice.
-            |this, _, event: &InputEvent, _, cx| match event {
-                InputEvent::Change => {
-                    if !this.modified {
-                        this.modified = true;
-                        cx.notify();
+        let subscriptions = vec![
+            // Preferences → Editor, as they change.
+            cx.observe_global_in::<AppState>(window, |this, window, cx| this.follow_settings(window, cx)),
+            cx.subscribe_in(
+                &editor,
+                window,
+                // ⌘↩ and ⇧⌘↩ come as RunCurrent and RunAll: the editor passes
+                // them on as well as saying PressEnter, which would run twice.
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => {
+                        if !this.modified {
+                            this.modified = true;
+                            cx.notify();
+                        }
+                        cx.emit(QueryTabEvent::Edited);
                     }
-                    cx.emit(QueryTabEvent::Edited);
-                }
-                _ => {}
-            },
-        )];
+                    _ => {}
+                },
+            ),
+        ];
         Self {
             db,
             config,
@@ -157,8 +166,87 @@ impl QueryTab {
             cut: None,
             path: None,
             modified: false,
+            taking_completion: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Indent and close pairs as Preferences say.
+    fn follow_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typing = AppState::settings(cx).editor;
+        self.editor.update(cx, |editor, cx| {
+            editor.set_tab_size(tab_size(&typing), cx);
+            editor.set_auto_close(typing.close_pairs, window, cx);
+        });
+    }
+
+    /// Whether the editor's list of completions is open.
+    fn completing(&self, cx: &App) -> bool {
+        self.editor.read(cx).completion_menu_state().open
+    }
+
+    /// A key about to type into the editor: a space, bracket or comma ends
+    /// a word, which goes into capitals if it is a keyword.
+    fn before_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if modifiers.platform || modifiers.control || modifiers.function {
+            return;
+        }
+        let ends_word = keystroke.key == "space"
+            || keystroke.key_char.as_deref().is_some_and(|c| matches!(c, "(" | ")" | "," | ";"));
+        if ends_word {
+            self.capitalize_keyword(window, cx);
+        }
+    }
+
+    /// Tab takes the completion picked, unless only Enter does; else it
+    /// ends a word as it indents.
+    fn before_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.completing(cx) {
+            return self.capitalize_keyword(window, cx);
+        }
+        if AppState::settings(cx).editor.complete_with != CompleteKey::Enter {
+            cx.stop_propagation();
+            self.taking_completion = true;
+            window.dispatch_action(Box::new(Enter { secondary: false, shift: false }), cx);
+        }
+    }
+
+    /// Enter takes the completion picked, unless only Tab does: then it
+    /// closes the list and starts a new line.
+    fn before_enter(&mut self, enter: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.taking_completion) || enter.secondary {
+            return;
+        }
+        if self.completing(cx) {
+            if AppState::settings(cx).editor.complete_with != CompleteKey::Tab {
+                return;
+            }
+            self.editor.update(cx, |editor, cx| editor.dismiss_completion_overlay(cx));
+        }
+        self.capitalize_keyword(window, cx);
+    }
+
+    /// The keyword just typed, in capitals (Preferences → Editor).
+    fn capitalize_keyword(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !AppState::settings(cx).editor.uppercase_keywords {
+            return;
+        }
+        let dialect = self.db.dialect();
+        self.editor.update(cx, |editor, cx| {
+            let caret = editor.selected_range();
+            if !caret.is_empty() {
+                return;
+            }
+            let text = editor.text().to_string();
+            let Some(word) = tm_sql::keyword_before(&text, caret.start, dialect) else {
+                return;
+            };
+            editor.set_selected_range(word.clone(), cx);
+            editor.replace(text[word].to_ascii_uppercase(), window, cx);
+            editor.set_selected_range(caret, cx);
+        });
     }
 
     /// The tab shows `path`, whose text it holds.
@@ -527,7 +615,8 @@ impl QueryTab {
             return;
         }
         let text = self.editor.read(cx).value().to_string();
-        let formatted = tm_sql::format(&text);
+        let indent = AppState::settings(cx).editor;
+        let formatted = tm_sql::format_indented(&text, indent.hard_tabs, indent.indent_width);
         self.editor
             .update(cx, |editor, cx| editor.set_value(formatted, window, cx));
     }
@@ -1044,13 +1133,25 @@ impl Render for QueryTab {
             .child(
                 v_resizable("query-split")
                     .child(
-                        resizable_panel()
-                            .size(px(240.))
-                            .child(Editor::new(&self.editor).bordered(false).h_full()),
+                        resizable_panel().size(px(240.)).child(
+                            div()
+                                .size_full()
+                                .capture_key_down(cx.listener(|this, event, window, cx| this.before_key(event, window, cx)))
+                                .capture_action(cx.listener(|this, _: &IndentInline, window, cx| this.before_tab(window, cx)))
+                                .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
+                                    this.before_enter(enter, window, cx)
+                                }))
+                                .child(Editor::new(&self.editor).bordered(false).h_full()),
+                        ),
                     )
                     .child(resizable_panel().child(self.render_results(cx))),
             )
     }
+}
+
+/// The editor's indent, as Preferences → Editor say.
+fn tab_size(editor: &EditorSettings) -> TabSize {
+    TabSize { tab_size: editor.indent_width as usize, hard_tabs: editor.hard_tabs }
 }
 
 /// Highlighting for the query editor: SQL, mongosh calls (JavaScript) or
