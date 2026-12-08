@@ -460,6 +460,20 @@ fn describe_table(db: &dyn Database, args: &Value) -> Result<Answer, String> {
         "indexes": indexes,
         "foreign_keys": foreign_keys,
     });
+    if !structure.checks.is_empty() {
+        let checks: Vec<Value> = structure
+            .checks
+            .iter()
+            .map(|c| {
+                let mut check = json!({ "name": c.name, "condition": c.expression });
+                if let Some(column) = &c.column {
+                    check["column"] = json!(column);
+                }
+                check
+            })
+            .collect();
+        payload["checks"] = json!(checks);
+    }
     if let Some(ddl) = &structure.ddl {
         payload["ddl"] = json!(ddl);
     }

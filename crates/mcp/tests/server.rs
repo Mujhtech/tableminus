@@ -71,7 +71,7 @@ fn start(allow: bool) -> (Server, Arc<TestHost>) {
 
 fn start_on(allow: bool, tailnet: Option<Tailnet>) -> (Server, Arc<TestHost>) {
     let db = tm_driver_sqlite::Sqlite::in_memory().unwrap();
-    db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, total REAL NOT NULL, note TEXT)").unwrap();
+    db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, total REAL NOT NULL CHECK (total >= 0), note TEXT)").unwrap();
     db.execute("INSERT INTO orders (total, note) VALUES (9.5, 'gift'), (20, NULL), (3, 'express')").unwrap();
     let host = Arc::new(TestHost {
         db: Arc::new(db),
@@ -205,6 +205,7 @@ fn an_agent_reads_a_database() {
     let table: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(table["columns"][0], json!({ "name": "id", "type": "INTEGER", "nullable": true, "primary_key": true }));
     assert!(table["ddl"].as_str().unwrap().starts_with("CREATE TABLE orders"));
+    assert_eq!(table["checks"], json!([{ "name": "", "condition": "total >= 0", "column": "total" }]));
 
     let (text, error) = call(port, &session, "run_query", json!({ "connection": "Shop", "sql": "SELECT id, note FROM orders ORDER BY id", "max_rows": 2 }));
     assert!(!error);
