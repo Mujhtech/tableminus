@@ -1375,6 +1375,7 @@ impl Workspace {
         };
         let mut menu = menu
             .item(item("Open", |this, table, window, cx| this.open_table(table, window, cx)))
+            .item(item("Open in New Tab", |this, table, window, cx| this.open_table_in_new_tab(table, window, cx)))
             .item(item("Open Structure", |this, table, window, cx| {
                 this.open_table(table, window, cx);
                 if let Some(TabItem::Table(tab)) = this.tabs.get(this.active) {
@@ -1497,6 +1498,13 @@ impl Workspace {
         if self.preview_ix(cx) == Some(ix) {
             self.keep_preview(cx);
         }
+        self.activate(ix, window, cx);
+    }
+
+    /// `table` in a tab of its own, even beside one that shows it already:
+    /// two places in it at once (⌘-click in the sidebar, or its menu).
+    fn open_table_in_new_tab(&mut self, table: TableInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.add_table_tab(table, true, window, cx);
         self.activate(ix, window, cx);
     }
 
@@ -2651,7 +2659,9 @@ impl Workspace {
                     .child(table.name.clone()),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if event.click_count() >= 2 {
+                if event.modifiers().secondary(cx) {
+                    this.open_table_in_new_tab(table.clone(), window, cx);
+                } else if event.click_count() >= 2 {
                     this.open_table(table.clone(), window, cx);
                     this.keep_preview(cx);
                 } else {

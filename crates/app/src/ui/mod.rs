@@ -378,6 +378,16 @@ impl AppView {
                         dev::right_click(at, window, cx);
                     })
                     .is_ok()
+                } else if let Some((held, at)) = step
+                    .strip_prefix("cmd-click:")
+                    .map(|at| (Modifiers::command(), at))
+                    .or_else(|| step.strip_prefix("shift-click:").map(|at| (Modifiers::shift(), at)))
+                {
+                    cx.update(|window, cx| {
+                        dev::draw(window, cx);
+                        dev::click_holding(at, held, window, cx);
+                    })
+                    .is_ok()
                 } else if let Some(at) = step.strip_prefix("dblclick:") {
                     cx.update(|window, cx| {
                         dev::draw(window, cx);

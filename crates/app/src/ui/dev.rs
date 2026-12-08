@@ -12,7 +12,8 @@
 //!   (`key:enter`, `key:cmd-enter`, `key:down down`), and `click:X,Y`
 //!   clicks at a point of the window, in points from its top left
 //!   (`dblclick:X,Y` double-clicks, `rclick:X,Y` right-clicks for a context
-//!   menu; `click-other:X,Y` clicks in the first
+//!   menu, `cmd-click:X,Y` and `shift-click:X,Y` click holding ⌘ or ⇧;
+//!   `click-other:X,Y` clicks in the first
 //!   other window, such as Preferences, and `key-other:KEYS` presses keys
 //!   there; `hover:X,Y` only moves there, for
 //!   a tooltip; `drag:X,Y,X2,Y2` presses at one point and lets go at the
@@ -117,6 +118,11 @@ pub fn press(keys: &str, window: &mut Window, cx: &mut App) {
 /// sees it: the pointer does not move.
 pub fn click(at: &str, window: &mut Window, cx: &mut App) {
     click_times(at, 1, MouseButton::Left, window, cx);
+}
+
+/// A click holding `modifiers`: ⌘ or ⇧ to pick more than one thing.
+pub fn click_holding(at: &str, modifiers: Modifiers, window: &mut Window, cx: &mut App) {
+    press_times(at, 1, MouseButton::Left, modifiers, window, cx);
 }
 
 /// A right click at a point, for a context menu.
@@ -282,10 +288,13 @@ pub fn scroll(at: &str, platform: bool, window: &mut Window, cx: &mut App) {
 }
 
 fn click_times(at: &str, times: usize, button: MouseButton, window: &mut Window, cx: &mut App) {
+    press_times(at, times, button, Modifiers::default(), window, cx);
+}
+
+fn press_times(at: &str, times: usize, button: MouseButton, modifiers: Modifiers, window: &mut Window, cx: &mut App) {
     let Some(position) = position(at) else {
         return;
     };
-    let modifiers = Modifiers::default();
     window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
     for click_count in 1..=times {
         let events = [
