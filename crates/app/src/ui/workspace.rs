@@ -359,6 +359,9 @@ pub struct Workspace {
     /// Bare toolbar areas move the window.
     drag: super::chrome::WindowDrag,
     history: Vec<HistoryEntry>,
+    /// History lists the queries of every database on the server, not
+    /// only the one open.
+    history_everywhere: bool,
     favorites: Vec<Favorite>,
     tabs: Vec<TabItem>,
     active: usize,
@@ -451,6 +454,7 @@ impl Workspace {
             sidebar_mode: SidebarMode::Items,
             sidebar_visible: true,
             history: vec![],
+            history_everywhere: false,
             favorites: vec![],
             tabs: vec![],
             active: 0,
@@ -2356,9 +2360,7 @@ impl Workspace {
                                 .icon(IconName::Database)
                                 .label(match self.config.current_database() {
                                     "" => "Database".to_string(),
-                                    // Redis numbers its databases.
-                                    n if n.parse::<u32>().is_ok() => format!("DB {n}"),
-                                    name => name.to_string(),
+                                    name => database_label(name),
                                 })
                                 .loading(self.switching)
                                 .tooltip_with_action("Switch database", &SwitchDatabase, Some("Workspace"))
@@ -2710,13 +2712,18 @@ impl Workspace {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or_default();
+        let everywhere = self.history_everywhere;
         self.history
             .iter()
+            .filter(|e| everywhere || self.history_here(e))
             .filter(|e| query.is_empty() || e.sql.to_lowercase().contains(query))
             .take(200)
             .enumerate()
             .map(|(ix, entry)| {
                 let sql = entry.sql.clone();
+                // Listing every database's, each says which it ran in.
+                let database = entry.database.as_deref().filter(|_| everywhere);
+                let database = database.map(|db| format!("{} · ", database_label(db)));
                 let first_line = sql.lines().next().unwrap_or_default().to_string();
                 v_flex()
                     .id(("history", ix))
@@ -2740,7 +2747,8 @@ impl Workspace {
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
-                                "{} · {} ms",
+                                "{}{} · {} ms",
+                                database.unwrap_or_default(),
                                 ago(now.saturating_sub(entry.at)),
                                 entry.elapsed_ms
                             )),
@@ -2755,6 +2763,35 @@ impl Workspace {
                     .into_any_element()
             })
             .collect()
+    }
+
+    /// Whether `entry` ran in the database open. One that doesn't say (an
+    /// older entry, or a file's) is everywhere.
+    fn history_here(&self, entry: &HistoryEntry) -> bool {
+        entry.database.as_deref().is_none_or(|db| db == self.config.current_database())
+    }
+
+    /// Above History, while it holds queries of other databases on the
+    /// server: this database's, or all of them.
+    fn render_history_scope(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.sidebar_mode != SidebarMode::History || self.history.iter().all(|e| self.history_here(e)) {
+            return None;
+        }
+        Some(
+            div().px_2().pb_1().child(
+                TabBar::new("history-scope")
+                    .segmented()
+                    .xsmall()
+                    .w_full()
+                    .child(Tab::new().flex_1().label("This Database"))
+                    .child(Tab::new().flex_1().label("All Databases"))
+                    .selected_index(self.history_everywhere as usize)
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        this.history_everywhere = *ix == 1;
+                        cx.notify();
+                    })),
+            ),
+        )
     }
 
     fn render_favorites(&self, query: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -2822,6 +2859,8 @@ impl Workspace {
             SidebarMode::Favorites => Some(self.render_favorites(&query, cx)),
         };
         let empty = items.as_ref().is_some_and(Vec::is_empty).then(|| match self.sidebar_mode {
+            SidebarMode::History if !query.is_empty() => "No queries match",
+            SidebarMode::History if !self.history.is_empty() => "No queries run in this database yet",
             SidebarMode::History => "Queries you run appear here",
             _ => "Save a query with ⌘⇧S",
         });
@@ -2877,6 +2916,7 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, window, cx| this.new_table(window, cx))),
                     ),
             )
+            .children(self.render_history_scope(cx))
             .child(match items {
                 None => self.render_tree(self.item_rows(&query), cx),
                 Some(items) => v_flex()
@@ -3054,6 +3094,14 @@ impl Workspace {
     }
 }
 
+/// A database's name as shown: Redis numbers its databases, `DB 1`.
+fn database_label(name: &str) -> String {
+    match name.parse::<u32>() {
+        Ok(n) => format!("DB {n}"),
+        Err(_) => name.to_string(),
+    }
+}
+
 fn ago(seconds: u64) -> String {
     match seconds {
         0..60 => "just now".into(),
@@ -3111,6 +3159,8 @@ impl Workspace {
             // `open-sql:PATH`: a `.sql` file in a query tab, without the panel.
             "open-sql" => self.open_sql_file(arg.into(), window, cx),
             "console" => self.show_console = true,
+            // `use:NAME`: switch to the server's database NAME, as ⌘K does.
+            "use" => self.switch_database(arg.to_string(), window, cx),
             "panel" => self.show_inspector = true,
             "assistant" => self.toggle_assistant(window, cx),
             // `diagram`, or `diagram:TABLE` to show one table in it.

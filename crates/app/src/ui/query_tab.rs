@@ -515,6 +515,11 @@ impl QueryTab {
         let store = AppState::store(cx);
         let record = AppState::settings(cx).record_history;
         let connection_id = self.config.id;
+        // Which database, where a server has several to switch between.
+        let database = match self.config.driver.is_file_based() {
+            true => String::new(),
+            false => self.config.current_database().to_string(),
+        };
         let dialect = db.dialect();
         let run = sql.clone();
         let task = cx.background_spawn(async move {
@@ -546,12 +551,10 @@ impl QueryTab {
             let ok = outcomes.iter().all(|(_, r)| r.is_ok());
             if record {
                 store
-                    .record_history(&HistoryEntry::now(
-                        connection_id,
-                        sql.trim(),
-                        elapsed.as_millis() as u64,
-                        ok,
-                    ))
+                    .record_history(
+                        &HistoryEntry::now(connection_id, sql.trim(), elapsed.as_millis() as u64, ok)
+                            .in_database(&database),
+                    )
                     .ok();
             }
             (outcomes, elapsed)

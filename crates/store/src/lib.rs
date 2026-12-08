@@ -398,6 +398,10 @@ impl Settings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub connection_id: u64,
+    /// The database it ran in, on a server that has several. Older entries,
+    /// and files, don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
     pub sql: String,
     /// Seconds since the Unix epoch.
     pub at: u64,
@@ -409,10 +413,19 @@ impl HistoryEntry {
     pub fn now(connection_id: u64, sql: impl Into<String>, elapsed_ms: u64, ok: bool) -> Self {
         Self {
             connection_id,
+            database: None,
             sql: sql.into(),
             at: unix_now(),
             elapsed_ms,
             ok,
+        }
+    }
+
+    /// The same, run in `database` (none when empty).
+    pub fn in_database(self, database: &str) -> Self {
+        Self {
+            database: Some(database.to_string()).filter(|name| !name.is_empty()),
+            ..self
         }
     }
 }
@@ -1229,6 +1242,19 @@ mod tests {
         store.clear_history(1).unwrap();
         assert!(store.history(1, 10).is_empty());
         assert_eq!(store.history(2, 10).len(), 1);
+    }
+
+    #[test]
+    fn history_says_which_database_and_reads_older_entries() {
+        let (_dir, store) = store();
+        store.record_history(&HistoryEntry::now(1, "SELECT 1", 3, true).in_database("shop")).unwrap();
+        store.record_history(&HistoryEntry::now(1, "SELECT 2", 3, true).in_database("")).unwrap();
+        // A line written before entries named their database.
+        let mut file = OpenOptions::new().append(true).open(store.path(HISTORY)).unwrap();
+        writeln!(file, r#"{{"connection_id":1,"sql":"SELECT 3","at":1,"elapsed_ms":2,"ok":true}}"#).unwrap();
+        let history = store.history(1, 10);
+        let databases: Vec<Option<&str>> = history.iter().map(|e| e.database.as_deref()).collect();
+        assert_eq!(databases, vec![None, None, Some("shop")]);
     }
 
     #[test]
