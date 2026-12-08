@@ -689,36 +689,72 @@ impl Store {
             .iter()
             .map(|c| c.id)
             .collect();
-        let mut on_disk = Vec::with_capacity(connections.len());
-        for connection in connections {
-            let mut stored = connection.clone();
-            let saved = if connection.password.is_empty() {
-                self.secrets.delete(&account(connection.id));
-                true
-            } else {
-                self.secrets.set(&account(connection.id), &connection.password).is_ok()
-            };
-            if saved {
-                stored.password.clear();
-            }
-            // The SSH password is never written to the file (serde skips
-            // it); without a keychain it is asked for again.
-            match connection.ssh.as_ref().map(|s| s.password.as_str()) {
-                Some(password) if !password.is_empty() => {
-                    self.secrets.set(&ssh_account(connection.id), password).ok();
-                }
-                _ => self.secrets.delete(&ssh_account(connection.id)),
-            }
-            on_disk.push(stored);
-        }
-        let mut current: HashSet<u64> = connections.iter().map(|c| c.id).collect();
-        // The same connection copied into another source still needs them.
-        current.extend(self.connections_except(source).iter().map(|c| c.id));
-        for removed in previous.difference(&current) {
-            self.secrets.delete(&account(*removed));
-            self.secrets.delete(&ssh_account(*removed));
+        let on_disk: Vec<ConnectionConfig> = connections.iter().map(|c| self.keep_secrets(c)).collect();
+        let current: HashSet<u64> = connections.iter().map(|c| c.id).collect();
+        self.forget_secrets(source, previous.difference(&current).copied());
+        write_json_at(&file, &on_disk)
+    }
+
+    /// Save one connection among this Mac's, new or in place of the one
+    /// with its id, leaving the others and their passwords be. For
+    /// connections made away from the connection list (a disposable
+    /// database).
+    pub fn put_connection(&self, connection: &ConnectionConfig) -> Result<()> {
+        let file = self.connections_file(None);
+        let mut on_disk: Vec<ConnectionConfig> = read_json_at(&file);
+        let stored = self.keep_secrets(connection);
+        match on_disk.iter_mut().find(|c| c.id == connection.id) {
+            Some(existing) => *existing = stored,
+            None => on_disk.push(stored),
         }
         write_json_at(&file, &on_disk)
+    }
+
+    /// Forget this Mac's saved connections `ids`, and their passwords.
+    pub fn remove_connections(&self, ids: &[u64]) -> Result<()> {
+        let file = self.connections_file(None);
+        let mut on_disk: Vec<ConnectionConfig> = read_json_at(&file);
+        let before = on_disk.len();
+        on_disk.retain(|c| !ids.contains(&c.id));
+        if on_disk.len() == before {
+            return Ok(());
+        }
+        self.forget_secrets(None, ids.iter().copied());
+        write_json_at(&file, &on_disk)
+    }
+
+    /// `connection` as the file keeps it: its passwords go to the keychain
+    /// (the database's stays in the file if that fails, so it isn't lost).
+    fn keep_secrets(&self, connection: &ConnectionConfig) -> ConnectionConfig {
+        let mut stored = connection.clone();
+        let saved = if connection.password.is_empty() {
+            self.secrets.delete(&account(connection.id));
+            true
+        } else {
+            self.secrets.set(&account(connection.id), &connection.password).is_ok()
+        };
+        if saved {
+            stored.password.clear();
+        }
+        // The SSH password is never written to the file (serde skips it);
+        // without a keychain it is asked for again.
+        match connection.ssh.as_ref().map(|s| s.password.as_str()) {
+            Some(password) if !password.is_empty() => {
+                self.secrets.set(&ssh_account(connection.id), password).ok();
+            }
+            _ => self.secrets.delete(&ssh_account(connection.id)),
+        }
+        stored
+    }
+
+    /// Delete the passwords of connections `source` no longer has, but for
+    /// those another source has too.
+    fn forget_secrets(&self, source: Option<&Path>, removed: impl Iterator<Item = u64>) {
+        let elsewhere: HashSet<u64> = self.connections_except(source).iter().map(|c| c.id).collect();
+        for id in removed.filter(|id| !elsewhere.contains(id)) {
+            self.secrets.delete(&account(id));
+            self.secrets.delete(&ssh_account(id));
+        }
     }
 
     /// Write connections to a file to move them to another Mac. Passwords
@@ -1038,6 +1074,23 @@ mod tests {
         store.save_connections(&[shared.clone()]).unwrap();
         store.save_connections_in(Some(team.path()), &[]).unwrap();
         assert_eq!(store.connection(2).unwrap().password, "s3cret");
+    }
+
+    #[test]
+    fn one_connection_is_added_or_removed_alone() {
+        let (_dir, store) = store();
+        let kept = ConnectionConfig { id: 1, name: "kept".into(), password: "pw1".into(), ..Default::default() };
+        store.save_connections(&[kept.clone()]).unwrap();
+        let mut made = ConnectionConfig { id: 2, name: "made".into(), password: "pw2".into(), ..Default::default() };
+        store.put_connection(&made).unwrap();
+        assert_eq!(store.connections(), vec![kept.clone(), made.clone()]);
+        made.name = "renamed".into();
+        store.put_connection(&made).unwrap();
+        assert_eq!(store.connections(), vec![kept.clone(), made.clone()], "in place");
+        store.remove_connections(&[2, 99]).unwrap();
+        assert_eq!(store.connections(), vec![kept.clone()]);
+        assert_eq!(store.secrets.get("connection-2"), None, "its password went too");
+        assert_eq!(store.secrets.get("connection-1").as_deref(), Some("pw1"));
     }
 
     #[test]
