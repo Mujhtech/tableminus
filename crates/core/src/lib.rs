@@ -9,6 +9,7 @@ mod dialect;
 mod logged;
 mod param_style;
 mod safe_mode;
+mod swappable;
 pub mod time;
 mod value;
 
@@ -21,6 +22,7 @@ pub use dialect::Dialect;
 pub use logged::{Console, ConsoleEntry, Logged, redact_passwords};
 pub use param_style::ParamStyle;
 pub use safe_mode::{Ask, SafeMode};
+pub use swappable::Swappable;
 pub use value::{SortKey, Value};
 
 /// The rows a statement returned, or how many rows it changed.

@@ -97,6 +97,15 @@ fn statements(text: &str) -> Vec<String> {
     statements.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
+/// Whether `db` still answers, by the request keep-alive sends. Files, HTTPS
+/// APIs and MongoDB's pool hold no connection to lose: they always pass.
+pub fn check(db: &dyn Database) -> Result<()> {
+    match ping(db.dialect()) {
+        Some(sql) => db.execute(sql).map(|_| ()),
+        None => Ok(()),
+    }
+}
+
 /// A cheap request to keep a connection busy, where one helps: HTTPS APIs
 /// and MongoDB's own pool don't need it.
 fn ping(dialect: Dialect) -> Option<&'static str> {

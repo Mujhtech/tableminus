@@ -12,6 +12,7 @@ use gpui_kit::{
         h_flex, h_resizable,
         input::{Input, InputEvent, InputState},
         menu::{ContextMenuExt as _, PopupMenuItem},
+        popover::{Popover, PopoverState},
         resizable_panel,
         spinner::Spinner,
         tab::{Tab, TabBar},
@@ -22,7 +23,8 @@ use gpui_kit::{
 };
 use super::toast::{Toast, ToastExt as _};
 use tm_core::{
-    Ask, Console, ConnectionConfig, Database, Driver, Logged, ObjectInfo, ObjectKind, TableInfo, TableKind, Tag,
+    Ask, Console, ConnectionConfig, Database, Driver, Logged, ObjectInfo, ObjectKind, Swappable, TableInfo,
+    TableKind, Tag,
 };
 use tm_sql::SchemaTable;
 use tm_store::{Favorite, HistoryEntry, OpenTabs, SavedTab, UiState};
@@ -53,6 +55,10 @@ pub enum WorkspaceEvent {
     Disconnect,
     /// Open another connection beside this one.
     OpenAnother,
+    /// Change this connection's settings, to connect again with them.
+    Edit,
+    /// Connected anew (see `use_connection`), maybe with other settings.
+    Reconnected,
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
@@ -132,6 +138,177 @@ fn pending_summary(tables: &[(String, usize)], one_by_one: bool, cx: &App) -> im
         .child(div().mt_1().text_color(muted).child("Click to preview the SQL"))
 }
 
+/// The room kept at each end of the address for its status.
+const ADDRESS_SLOT: f32 = 34.;
+
+/// The address as the trigger of its menu, outlined while that is open.
+#[derive(IntoElement)]
+struct AddressTrigger {
+    pill: Stateful<Div>,
+    open: bool,
+}
+
+impl gpui_kit::component::Selectable for AddressTrigger {
+    fn selected(mut self, open: bool) -> Self {
+        self.open = open;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.open
+    }
+}
+
+impl RenderOnce for AddressTrigger {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.pill.when(self.open, |d| d.border_color(cx.theme().ring))
+    }
+}
+
+/// How the connection is doing, at the head of the address's menu.
+#[derive(Clone)]
+enum MenuStatus {
+    Fine,
+    Working(SharedString),
+    /// It didn't answer, with what went wrong.
+    Failing(SharedString),
+}
+
+/// The address's menu, as the workspace last saw things.
+#[derive(Clone)]
+struct AddressMenu {
+    name: SharedString,
+    subtitle: SharedString,
+    driver: Driver,
+    id: u64,
+    status: MenuStatus,
+    /// A request runs, which Stop asks the server to end.
+    running: bool,
+    reconnecting: bool,
+}
+
+impl AddressMenu {
+    fn render(&self, view: WeakEntity<Workspace>, cx: &mut Context<PopoverState>) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let popover = cx.entity();
+        let status = match &self.status {
+            MenuStatus::Fine => h_flex()
+                .gap_2()
+                .child(div().size(px(8.)).mx(px(4.)).rounded_full().bg(theme.green))
+                .child("Connected"),
+            MenuStatus::Working(text) => h_flex()
+                .gap_2()
+                .child(Spinner::new().with_size(px(16.)).color(muted))
+                .child(text.clone()),
+            MenuStatus::Failing(_) => h_flex()
+                .gap_2()
+                .text_color(theme.danger)
+                .child(Icon::new(IconName::TriangleAlert).size(px(16.)))
+                .child("Not answering"),
+        };
+        let error = match &self.status {
+            MenuStatus::Failing(error) => Some(error.clone()),
+            _ => None,
+        };
+        // Edit needs the connection saved; a file opened as it is isn't.
+        let saved = AppState::store(cx).connection_list().iter().any(|c| c.id == self.id);
+        let item = |id: &'static str, icon: IconName, label: &'static str, enabled: bool| {
+            let (view, popover) = (view.clone(), popover.clone());
+            move |run: fn(&mut Workspace, &mut Window, &mut Context<Workspace>), cx: &App| {
+                h_flex()
+                    .id(id)
+                    .gap_2()
+                    .px_2()
+                    .py(px(5.))
+                    .rounded(px(5.))
+                    .child(Icon::new(icon).small().text_color(muted))
+                    .child(label)
+                    .when(!enabled, |d| d.opacity(0.5))
+                    .when(enabled, |d| {
+                        d.cursor_pointer().hover(|d| d.bg(cx.theme().list_hover)).on_click(move |_, window, cx| {
+                            popover.update(cx, |popover, cx| popover.dismiss(window, cx));
+                            view.update(cx, |this, cx| {
+                                run(this, window, cx);
+                                cx.notify();
+                            })
+                            .ok();
+                        })
+                    })
+            }
+        };
+        v_flex()
+            .w(px(300.))
+            .gap_2()
+            .text_sm()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(super::connections::driver_badge(self.driver, 28., cx))
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .child(div().font_semibold().child(self.name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(self.subtitle.clone()),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .px_2()
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .bg(theme.muted)
+                    .child(status)
+                    .when_some(error, |d, error| {
+                        d.child(div().text_xs().text_color(muted).line_clamp(4).child(error))
+                    }),
+            )
+            .child(
+                v_flex()
+                    .gap_px()
+                    .when(self.running, |d| {
+                        d.child(item("stop", IconName::CircleStop, "Stop Running Request", true)(
+                            Workspace::stop_request,
+                            cx,
+                        ))
+                    })
+                    .child(item("reconnect", IconName::RotateCw, "Reconnect", !self.reconnecting)(
+                        Workspace::reconnect,
+                        cx,
+                    ))
+                    .when(saved, |d| {
+                        d.child(item("edit", IconName::Pencil, "Edit Connection…", true)(
+                            |_, _, cx| cx.emit(WorkspaceEvent::Edit),
+                            cx,
+                        ))
+                    })
+                    .child(div().h(px(1.)).my_1().bg(theme.border))
+                    .child(item("close", IconName::Unplug, "Disconnect", true)(
+                        |_, _, cx| cx.emit(WorkspaceEvent::Disconnect),
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+}
+
+/// `seconds` as the menu counts them: 12 s, 3 min 5 s.
+fn running_text(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds} s"),
+        _ => format!("{} min {} s", seconds / 60, seconds % 60),
+    }
+}
+
 pub fn tag_color(tag: Tag, cx: &App) -> Option<Hsla> {
     let theme = cx.theme();
     match tag {
@@ -188,6 +365,21 @@ pub struct Workspace {
     query_counter: usize,
     /// A request to the database is running: the address shows progress.
     busy: bool,
+    /// The connection under `db`, replaced when connecting again.
+    link: Arc<Swappable>,
+    /// Moves on with each connection, so a check of an old one is ignored.
+    generation: u64,
+    /// What went wrong when the connection last didn't answer.
+    failure: Option<SharedString>,
+    /// Asking the connection whether it answers (see `check_connection`).
+    checking: bool,
+    /// Connecting again from the address's menu.
+    reconnecting: bool,
+    /// The address's menu is open: it counts the seconds a request runs.
+    menu_open: bool,
+    menu_seconds: u64,
+    /// Failed requests seen: the connection is checked after one.
+    failed_seen: usize,
     /// The toolbar's Commit is running every open table's changes.
     committing: bool,
     /// The window's open connections, as tabs under the toolbar.
@@ -203,16 +395,17 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    /// `link` is shared with agents, so connecting again reaches them too.
     pub fn new(
         config: ConnectionConfig,
-        db: Arc<dyn Database>,
+        link: Arc<Swappable>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         let subscriptions = vec![cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())];
         let console = Console::default();
-        let db: Arc<dyn Database> = Arc::new(Logged::new(db, console.clone()));
+        let db: Arc<dyn Database> = Arc::new(Logged::new(link.clone(), console.clone()));
         let console_panel = cx.new(|cx| ConsolePanel::new(console.clone(), cx));
         let toggled = folds(&config, cx);
         let schema: SharedSchema = Default::default();
@@ -264,6 +457,14 @@ impl Workspace {
             query_counter: 0,
             drag: Default::default(),
             busy: false,
+            link,
+            generation: 0,
+            failure: None,
+            checking: false,
+            reconnecting: false,
+            menu_open: false,
+            menu_seconds: 0,
+            failed_seen: 0,
             committing: false,
             sessions: None,
             _save_tabs: Task::ready(()),
@@ -406,6 +607,17 @@ impl Workspace {
                     let busy = now < until;
                     if busy != this.busy {
                         this.busy = busy;
+                        cx.notify();
+                    }
+                    // A failed request may mean the connection is gone.
+                    let failed = this.console.failed();
+                    if failed != this.failed_seen {
+                        this.failed_seen = failed;
+                        this.check_connection(cx);
+                    }
+                    let seconds = this.console.busy_for().map_or(0, |running| running.as_secs());
+                    if this.menu_open && seconds != this.menu_seconds {
+                        this.menu_seconds = seconds;
                         cx.notify();
                     }
                 });
@@ -657,23 +869,7 @@ impl Workspace {
             this.update_in(cx, |this, window, cx| {
                 this.switching = false;
                 match result {
-                    Ok(db) => {
-                        // Each database keeps its own tabs.
-                        this.save_tabs(cx);
-                        this.db = Arc::new(Logged::new(db, this.console.clone()));
-                        this.toggled = folds(&config, cx);
-                        this.config = config;
-                        this.tabs.clear();
-                        this.active = 0;
-                        this.tables.clear();
-                        this.table_keys.clear();
-                        this.objects.clear();
-                        this.object_keys.clear();
-                        this.load_tables(cx);
-                        this.focus_handle.focus(window, cx);
-                        this.restore_tabs(window, cx);
-                        window.set_window_title(&format!("{} — {} — TableMinus", name, this.config.name));
-                    }
+                    Ok(db) => this.use_connection(config, db, window, cx),
                     Err(err) => window.push_toast(Toast::error(format!("{}", super::error_text(&err))), cx),
                 }
                 cx.notify();
@@ -681,6 +877,248 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    /// Go on with `db`, a new connection made with `config`. Open tabs
+    /// stay on the same database; another one brings back its own.
+    pub fn use_connection(
+        &mut self,
+        config: ConnectionConfig,
+        db: Arc<dyn Database>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same = config.current_database() == self.config.current_database();
+        if !same {
+            // Each database keeps its own tabs.
+            self.save_tabs(cx);
+        }
+        self.link.replace(db);
+        self.generation += 1;
+        self.failure = None;
+        self.checking = false;
+        if same {
+            self.config = config;
+            self.load_tables(cx);
+        } else {
+            self.toggled = folds(&config, cx);
+            self.config = config;
+            self.tabs.clear();
+            self.active = 0;
+            self.tables.clear();
+            self.table_keys.clear();
+            self.objects.clear();
+            self.object_keys.clear();
+            self.load_tables(cx);
+            self.focus_handle.focus(window, cx);
+            self.restore_tabs(window, cx);
+            let database = self.config.current_database().to_string();
+            window.set_window_title(&format!("{} — {} — TableMinus", database, self.config.name));
+        }
+        cx.emit(WorkspaceEvent::Reconnected);
+        cx.notify();
+    }
+
+    /// Connect again with the same settings, keeping the tabs.
+    fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reconnecting {
+            return;
+        }
+        self.reconnecting = true;
+        cx.notify();
+        let task = cx.background_spawn({
+            let config = self.config.clone();
+            async move { tm_connect::connect(&config) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| {
+                this.reconnecting = false;
+                match result {
+                    Ok(db) => {
+                        let config = this.config.clone();
+                        this.use_connection(config, db, window, cx);
+                        window.push_toast(Toast::success(format!("Connected to {} again", this.config.name)), cx);
+                    }
+                    Err(err) => {
+                        let text = super::error_text(&err);
+                        window.push_toast(Toast::error(format!("Couldn't connect again: {text}")), cx);
+                        this.failure = Some(text.into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Ask the connection whether it still answers, without a line in the
+    /// console, for the address to show.
+    fn check_connection(&mut self, cx: &mut Context<Self>) {
+        if self.checking || self.reconnecting {
+            return;
+        }
+        self.checking = true;
+        cx.notify();
+        let (link, generation) = (self.link.clone(), self.generation);
+        let check = cx.background_spawn(async move { tm_connect::check(&*link.current()) });
+        cx.spawn(async move |this, cx| {
+            let answer = check.await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.checking = false;
+                this.failure = answer.err().map(|err| super::error_text(&err).into());
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Ask the server to stop the request running now.
+    fn stop_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let db = self.db.clone();
+        let stop = cx.background_spawn(async move { db.cancel() });
+        cx.spawn_in(window, async move |_, cx| {
+            if let Err(err) = stop.await {
+                let note = Toast::error(format!("Couldn't stop it: {}", super::error_text(&err)));
+                cx.update(|window, cx| window.push_toast(note, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn menu_toggled(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.menu_open = open;
+        // Fresh news of the connection, unless a request holds it.
+        if open && !self.console.is_busy() {
+            self.check_connection(cx);
+        }
+        cx.notify();
+    }
+
+    /// Where this window is connected, as TablePlus shows it: engine, name,
+    /// then the database (a file's name is enough). A click opens what can
+    /// be done about the connection: stop, connect again, edit, close.
+    fn render_address(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let driver = self.config.driver;
+        let tag = self.config.tag;
+        let tag_color = tag_color(tag, cx);
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let place = if driver.is_file_based() {
+            String::new()
+        } else {
+            match self.config.current_database() {
+                "" => self.config.host.clone(),
+                db => db.to_string(),
+            }
+        };
+        // Working, or not answering: at the pill's end, in a slot kept at
+        // both ends so the address stays centred and nothing covers it.
+        let status = if self.busy || self.reconnecting {
+            Some(Spinner::new().with_size(px(16.)).color(muted).into_any_element())
+        } else if self.failure.is_some() {
+            Some(Icon::new(IconName::TriangleAlert).size(px(16.)).text_color(theme.danger).into_any_element())
+        } else {
+            None
+        };
+        let tooltip = match &self.failure {
+            Some(_) => "The connection isn't answering. Click for what to do".to_string(),
+            None => self.config.subtitle(),
+        };
+        let pill = h_flex()
+            .id("address")
+            .relative()
+            .min_w(px(360.))
+            .max_w(px(640.))
+            .h(px(32.))
+            .px(px(ADDRESS_SLOT))
+            .gap_2()
+            .justify_center()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            // The environment tints the address, as TablePlus does.
+            .when_some(tag_color, |d, color| d.border_color(color.opacity(0.55)).bg(color.opacity(0.08)))
+            .cursor_pointer()
+            .text_sm()
+            .child(super::connections::driver_badge(driver, 20., cx))
+            .child(div().font_medium().whitespace_nowrap().child(self.config.name.clone()))
+            .when(!place.is_empty() && place != self.config.name, |d| {
+                d.child(div().text_color(muted).child("·"))
+                    .child(div().text_color(muted).overflow_hidden().whitespace_nowrap().text_ellipsis().child(place))
+            })
+            .when_some(tag_color, |d, color| d.child(super::connections::tag_chip(tag.label(), color)))
+            .when_some(status, |d, status| {
+                d.child(div().absolute().right(px(9.)).top_0().bottom_0().flex().items_center().child(status))
+            })
+            // Not over the open menu.
+            .when(!self.menu_open, |d| d.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)))
+            // While a request runs, a bar slides along the bottom edge, as
+            // in Safari's address field.
+            .when(self.busy, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left(px(6.))
+                        .right(px(6.))
+                        .h(px(2.))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .h_full()
+                                .w(relative(0.3))
+                                .rounded_full()
+                                .bg(theme.primary)
+                                .with_animation(
+                                    "address-progress",
+                                    Animation::new(std::time::Duration::from_millis(1100))
+                                        .repeat()
+                                        .with_easing(ease_in_out),
+                                    |bar, t| bar.left(relative(-0.3 + 1.3 * t)),
+                                ),
+                        ),
+                )
+            });
+        let menu = AddressMenu {
+            name: self.config.name.clone().into(),
+            subtitle: self.config.subtitle().into(),
+            driver,
+            id: self.config.id,
+            status: if self.reconnecting {
+                MenuStatus::Working("Connecting again…".into())
+            } else if self.console.is_busy() {
+                MenuStatus::Working(match self.console.busy_for().map(|running| running.as_secs()) {
+                    Some(seconds) if seconds > 0 => format!("Working for {}", running_text(seconds)).into(),
+                    _ => "Working…".into(),
+                })
+            } else if let Some(failure) = &self.failure {
+                MenuStatus::Failing(failure.clone())
+            } else if self.checking {
+                MenuStatus::Working("Checking the connection…".into())
+            } else {
+                MenuStatus::Fine
+            },
+            running: self.console.is_busy(),
+            reconnecting: self.reconnecting,
+        };
+        let view = cx.entity().downgrade();
+        let on_open = view.clone();
+        Popover::new("address-menu")
+            .anchor(Anchor::TopCenter)
+            .trigger(AddressTrigger { pill, open: false })
+            .on_open_change(move |open, _, cx| {
+                on_open.update(cx, |this, cx| this.menu_toggled(*open, cx)).ok();
+            })
+            .content(move |_, _, cx| menu.render(view.clone(), cx))
     }
 
     fn new_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1835,8 +2273,6 @@ impl Workspace {
     fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pending = self.pending_changes(cx);
         let driver = self.config.driver;
-        let tag = self.config.tag;
-        let tag_color = tag_color(tag, cx);
         let bar = h_flex()
             .id("toolbar")
             .h(px(super::chrome::BAR_HEIGHT))
@@ -1922,96 +2358,7 @@ impl Workspace {
                         )
                     })
             )
-            .child({
-                // Where this window is connected, as TablePlus shows it:
-                // engine, name, then the database (a file's name is enough).
-                let place = if driver.is_file_based() {
-                    String::new()
-                } else {
-                    match self.config.current_database() {
-                        "" => self.config.host.clone(),
-                        db => db.to_string(),
-                    }
-                };
-                h_flex()
-                    .id("address")
-                    .min_w(px(320.))
-                    .max_w(px(560.))
-                    .h(px(28.))
-                    .px_2()
-                    .gap_2()
-                    .justify_center()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
-                    // The environment tints the address, as TablePlus does.
-                    .when_some(tag_color, |d, color| {
-                        d.border_color(color.opacity(0.55)).bg(color.opacity(0.08))
-                    })
-                    .text_sm()
-                    .child(super::connections::driver_badge(driver, 18., cx))
-                    .child(div().font_medium().whitespace_nowrap().child(self.config.name.clone()))
-                    .when(!place.is_empty() && place != self.config.name, |d| {
-                        d.child(div().text_color(cx.theme().muted_foreground).child("·")).child(
-                            div()
-                                .text_color(cx.theme().muted_foreground)
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(place),
-                        )
-                    })
-                    .when_some(tag_color, |d, color| d.child(super::connections::tag_chip(tag.label(), color)))
-                    // A spinner at the pill's end while the database works,
-                    // laid over it so the address doesn't shift.
-                    .when(self.busy, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .right(px(8.))
-                                .top_0()
-                                .bottom_0()
-                                .flex()
-                                .items_center()
-                                .child(Spinner::new().small().color(cx.theme().muted_foreground)),
-                        )
-                    })
-                    .tooltip({
-                        let subtitle = self.config.subtitle();
-                        move |window, cx| gpui_kit::component::tooltip::Tooltip::new(subtitle.clone()).build(window, cx)
-                    })
-                    // While a request runs, a bar slides along the bottom
-                    // edge, as in Safari's address field.
-                    .relative()
-                    .when(self.busy, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .bottom_0()
-                                .left(px(6.))
-                                .right(px(6.))
-                                .h(px(2.))
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .top_0()
-                                        .h_full()
-                                        .w(relative(0.3))
-                                        .rounded_full()
-                                        .bg(cx.theme().primary)
-                                        .with_animation(
-                                            "address-progress",
-                                            Animation::new(std::time::Duration::from_millis(1100))
-                                                .repeat()
-                                                .with_easing(ease_in_out),
-                                            |bar, t| bar.left(relative(-0.3 + 1.3 * t)),
-                                        ),
-                                ),
-                        )
-                    })
-            })
+            .child(self.render_address(cx))
             .child(
                 h_flex()
                     .flex_1()

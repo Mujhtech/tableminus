@@ -151,6 +151,8 @@ pub fn to_reopen(cx: &App) -> Vec<Vec<tm_core::ConnectionConfig>> {
 /// One open connection: its workspace and what it reports.
 struct Session {
     workspace: Entity<Workspace>,
+    /// What agents know the connection by (see [`crate::agents::opened`]).
+    agent_token: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -162,6 +164,9 @@ pub struct AppView {
     /// The connections screen, while it shows.
     connections: Option<Entity<ConnectionsView>>,
     _connections: Option<Subscription>,
+    /// The open connection the connections screen edits: connecting from
+    /// there goes on in it, with its tabs.
+    editing: Option<WeakEntity<Workspace>>,
     /// The open connections as tabs, shown under each workspace's toolbar.
     tabs: Entity<sessions::SessionTabs>,
     _tabs: Subscription,
@@ -193,6 +198,7 @@ impl AppView {
             active: 0,
             connections: None,
             _connections: None,
+            editing: None,
             tabs,
             _tabs: tabs_events,
             _appearance: cx.observe_window_appearance(window, |_, window, cx| {
@@ -456,9 +462,21 @@ impl AppView {
     fn show_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<ConnectionsView> {
         let back = self.sessions.get(self.active).map(|s| SharedString::from(s.workspace.read(cx).name()));
         let view = cx.new(|cx| ConnectionsView::new(window, cx).with_back(back));
+        self.editing = None;
         self._connections = Some(cx.subscribe_in(&view, window, |this, _, event: &ConnectionsEvent, window, cx| {
             match event {
-                ConnectionsEvent::Connected(config, db) => this.add_session(config.clone(), db.clone(), window, cx),
+                ConnectionsEvent::Connected(config, db) => {
+                    let edited = this.editing.take().and_then(|w| w.upgrade());
+                    match edited.filter(|w| w.read(cx).config().id == config.id) {
+                        Some(workspace) => {
+                            workspace.update(cx, |w, cx| w.use_connection(config.clone(), db.clone(), window, cx));
+                            if let Some(ix) = this.sessions.iter().position(|s| s.workspace == workspace) {
+                                this.activate(ix, window, cx);
+                            }
+                        }
+                        None => this.add_session(config.clone(), db.clone(), window, cx),
+                    }
+                }
                 ConnectionsEvent::Back => this.hide_connections(window, cx),
             }
         }));
@@ -474,8 +492,22 @@ impl AppView {
         }
         self.connections = None;
         self._connections = None;
+        self.editing = None;
         let ix = self.active;
         self.activate(ix, window, cx);
+    }
+
+    /// The connections screen with the form of the connection at `ix`;
+    /// connecting from it goes on in the same session.
+    fn edit_session(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get(ix) else {
+            return;
+        };
+        let workspace = session.workspace.clone();
+        let id = workspace.read(cx).config().id;
+        let view = self.show_connections(window, cx);
+        self.editing = Some(workspace.downgrade());
+        view.update(cx, |view, cx| view.edit(id, window, cx));
     }
 
     fn open_another(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -485,9 +517,11 @@ impl AppView {
     }
 
     fn add_session(&mut self, config: tm_core::ConnectionConfig, db: std::sync::Arc<dyn tm_core::Database>, window: &mut Window, cx: &mut Context<Self>) {
-        // Agents use this connection while it is open, not one of their own.
-        let token = crate::agents::opened(&config, db.clone(), cx);
-        let workspace = cx.new(|cx| Workspace::new(config, db, window, cx));
+        // Agents use this connection while it is open, not one of their own,
+        // and the one it is replaced by when the window connects again.
+        let link = std::sync::Arc::new(tm_core::Swappable::new(db));
+        let token = crate::agents::opened(&config, link.clone(), cx);
+        let workspace = cx.new(|cx| Workspace::new(config, link, window, cx));
         workspace.update(cx, |_, cx| cx.on_release(move |_, cx| crate::agents::closed(token, cx)).detach());
         workspace.update(cx, |workspace, _| workspace.set_sessions(self.tabs.clone()));
         let events = cx.subscribe_in(&workspace, window, |this, workspace, event: &WorkspaceEvent, window, cx| {
@@ -497,12 +531,19 @@ impl AppView {
             match event {
                 WorkspaceEvent::Disconnect => this.close_session(ix, window, cx),
                 WorkspaceEvent::OpenAnother => this.open_another(window, cx),
+                WorkspaceEvent::Edit => this.edit_session(ix, window, cx),
+                WorkspaceEvent::Reconnected => {
+                    let config = workspace.read(cx).config().clone();
+                    crate::agents::moved(this.sessions[ix].agent_token, &config, cx);
+                    this.sync_tabs(cx);
+                }
             }
         });
         // Its pending changes show on its tab.
         let changes = cx.observe(&workspace, |this, _, cx| this.sync_tabs(cx));
         self.sessions.push(Session {
             workspace,
+            agent_token: token,
             _subscriptions: vec![events, changes],
         });
         self.connections = None;

@@ -350,6 +350,14 @@ pub fn opened(config: &ConnectionConfig, db: Arc<dyn Database>, cx: &mut App) ->
     token
 }
 
+/// The connection `token` names goes by `config` now: edited, or on another
+/// database.
+pub fn moved(token: u64, config: &ConnectionConfig, cx: &mut App) {
+    if let Some(open) = cx.global::<Agents>().host.open.lock().unwrap().get_mut(&token) {
+        open.0 = config.clone();
+    }
+}
+
 pub fn closed(token: u64, cx: &mut App) {
     cx.global::<Agents>().host.open.lock().unwrap().remove(&token);
 }

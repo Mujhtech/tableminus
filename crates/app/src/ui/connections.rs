@@ -984,6 +984,21 @@ impl ConnectionsView {
             )
     }
 
+    /// The form of saved connection `id`, from whichever source keeps it.
+    pub fn edit(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.connections.iter().any(|c| c.id == id) {
+            let store = AppState::store(cx);
+            let keeps = |folder: &std::path::PathBuf| store.connections_in(Some(folder)).iter().any(|c| c.id == id);
+            if let Some(folder) = store.sources().into_iter().find(keeps) {
+                self.show_source(Some(folder), cx);
+            }
+        }
+        if let Some(config) = self.connections.iter().find(|c| c.id == id).cloned() {
+            self.selected = Some(id);
+            self.open_form(config, true, window, cx);
+        }
+    }
+
     /// Read the list again from where it is kept.
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.connections = AppState::store(cx).connections_in(self.source.as_deref());

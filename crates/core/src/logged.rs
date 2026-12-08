@@ -28,38 +28,58 @@ pub struct ConsoleEntry {
     pub error: Option<String>,
 }
 
-/// A shared, bounded log, and counts of the requests started and still
-/// running. Cloning shares it.
+/// A shared, bounded log, and counts of the requests started, still
+/// running and failed. Cloning shares it.
 #[derive(Clone, Default)]
 pub struct Console {
     entries: Arc<Mutex<VecDeque<Arc<ConsoleEntry>>>>,
     /// Moves on at each entry added and at each clearing.
     version: Arc<AtomicUsize>,
-    running: Arc<AtomicUsize>,
+    /// The requests running, and since when one has been.
+    running: Arc<Mutex<(usize, Option<Instant>)>>,
     started: Arc<AtomicUsize>,
+    failed: Arc<AtomicUsize>,
 }
 
 /// Counts a request as running until dropped (on error and panic too).
-struct Running<'a>(&'a AtomicUsize);
+struct Running<'a>(&'a Console);
 
 impl<'a> Running<'a> {
     fn start(console: &'a Console) -> Self {
         console.started.fetch_add(1, Ordering::SeqCst);
-        console.running.fetch_add(1, Ordering::SeqCst);
-        Self(&console.running)
+        let mut running = console.running.lock().unwrap();
+        running.0 += 1;
+        running.1.get_or_insert_with(Instant::now);
+        Self(console)
     }
 }
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let mut running = self.0.running.lock().unwrap();
+        running.0 -= 1;
+        if running.0 == 0 {
+            running.1 = None;
+        }
     }
 }
 
 impl Console {
     /// Whether a request is running now, for a progress indicator.
     pub fn is_busy(&self) -> bool {
-        self.running.load(Ordering::SeqCst) > 0
+        self.running.lock().unwrap().0 > 0
+    }
+
+    /// How long requests have been running without a pause; None while
+    /// none is.
+    pub fn busy_for(&self) -> Option<Duration> {
+        self.running.lock().unwrap().1.map(|since| since.elapsed())
+    }
+
+    /// How many requests have failed: a change since the last look means
+    /// one did.
+    pub fn failed(&self) -> usize {
+        self.failed.load(Ordering::SeqCst)
     }
 
     /// How many requests have started: a change since the last look means
@@ -69,6 +89,9 @@ impl Console {
     }
 
     pub fn push(&self, entry: ConsoleEntry) {
+        if entry.error.is_some() {
+            self.failed.fetch_add(1, Ordering::SeqCst);
+        }
         let mut entries = self.entries.lock().unwrap();
         if entries.len() == KEEP {
             entries.pop_front();
@@ -409,9 +432,12 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(50));
         assert!(console.is_busy());
+        assert!(console.busy_for().unwrap() >= Duration::from_millis(50));
         worker.join().unwrap().unwrap();
+        assert_eq!(console.busy_for(), None);
         db.execute("bad").unwrap_err();
         assert!(!console.is_busy(), "a failed request stops counting too");
         assert_eq!(console.started(), 2);
+        assert_eq!(console.failed(), 1);
     }
 }
