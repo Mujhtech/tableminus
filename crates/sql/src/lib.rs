@@ -7,6 +7,7 @@
 
 mod commands;
 mod complete;
+mod fixes;
 mod filter;
 mod keywords;
 mod params;
@@ -17,6 +18,7 @@ use std::ops::Range;
 pub use commands::{MONGO_METHODS, MONGO_OPERATORS, REDIS_COMMANDS};
 pub use complete::{Completions, Fit, SchemaTable, Suggestion, SuggestionKind, complete, fit};
 pub use filter::{Filter, Operator, where_clause};
+pub use fixes::{missing_table, rename_table, similar_names};
 pub use keywords::KEYWORDS;
 pub use params::{Param, bind, params};
 pub use typing::keyword_before;

@@ -75,10 +75,15 @@ struct Failure {
     title: SharedString,
     statement: String,
     error: ErrorReport,
+    /// The table it named that the database doesn't have, and the ones
+    /// with names close to it.
+    meant: Option<(String, Vec<String>)>,
 }
 
 pub struct QueryTab {
     db: Arc<dyn Database>,
+    /// The connection's tables, for autocomplete and for "Did you mean".
+    schema: SharedSchema,
     config: ConnectionConfig,
     pub title: SharedString,
     pub editor: Entity<EditorState>,
@@ -128,6 +133,7 @@ impl QueryTab {
         let sql = sql.to_string();
         let dialect = db.dialect();
         let typing = AppState::settings(cx).editor;
+        let tables = schema.clone();
         let editor = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
                 .language(editor_language(dialect))
@@ -166,6 +172,7 @@ impl QueryTab {
         ];
         Self {
             db,
+            schema: tables,
             config,
             title: title.into(),
             editor,
@@ -374,6 +381,32 @@ impl QueryTab {
         };
         let sql = sql.trim().trim_end_matches(';').trim().to_string();
         (!sql.is_empty()).then_some(sql)
+    }
+
+    /// The table a server said doesn't exist, and those of the connection's
+    /// that might have been meant.
+    fn tables_meant(&self, message: &str) -> Option<(String, Vec<String>)> {
+        let missing = tm_sql::missing_table(message)?;
+        let schema = self.schema.borrow().clone();
+        let names: Vec<String> = tm_sql::similar_names(&missing, schema.iter().map(|t| t.table.name.as_str()))
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        (!names.is_empty()).then_some((missing, names))
+    }
+
+    /// Did you mean: the statement that failed, with `name` for the table
+    /// it named, in its place in the editor, to run again.
+    fn use_table(&mut self, missing: &str, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(failure) = self.failure.as_mut() else {
+            return;
+        };
+        let Some(fixed) = tm_sql::rename_table(&failure.statement, self.db.dialect(), missing, name) else {
+            return;
+        };
+        let old = std::mem::replace(&mut failure.statement, fixed.clone());
+        failure.meant = None;
+        self.put_query(&fixed, Some(&old), window, cx);
     }
 
     /// Fix with AI: the statement that failed, and the error.
@@ -620,7 +653,9 @@ impl QueryTab {
                         1 => "Query failed".to_string(),
                         n => format!("Statement {} of {n} failed", ix + 1),
                     };
-                    self.failure = Some(Failure { title: title.into(), statement: statement.trim().to_string(), error });
+                    let meant = self.tables_meant(&error.message);
+                    let statement = statement.trim().to_string();
+                    self.failure = Some(Failure { title: title.into(), statement, error, meant });
                 }
             }
         }
@@ -905,6 +940,26 @@ impl QueryTab {
             )
             .when_some(server.detail, |d, detail| d.child(note("Detail", detail)))
             .when_some(server.hint, |d, hint| d.child(note("Hint", hint)))
+            .when_some(failure.meant.clone(), |d, (missing, names)| {
+                d.child(
+                    h_flex()
+                        .gap_1p5()
+                        .text_sm()
+                        .child(div().text_color(muted).child("Did you mean"))
+                        .children(names.into_iter().enumerate().map(|(ix, name)| {
+                            let missing = missing.clone();
+                            Button::new(("meant", ix))
+                                .xsmall()
+                                .outline()
+                                .label(name.clone())
+                                .tooltip(format!("Use {name} in place of {missing}"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.use_table(&missing, &name, window, cx)
+                                }))
+                        }))
+                        .child(div().ml(px(-3.)).text_color(muted).child("?")),
+                )
+            })
             .child(
                 h_flex()
                     .gap_1p5()

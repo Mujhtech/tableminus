@@ -379,7 +379,7 @@ fn table_suggestion(table: &TableInfo, with_schema: bool, dialect: Dialect) -> S
 }
 
 /// An identifier, quoted only when it has to be.
-fn ident(name: &str, dialect: Dialect) -> String {
+pub(crate) fn ident(name: &str, dialect: Dialect) -> String {
     let plain = name
         .chars()
         .next()
@@ -396,7 +396,7 @@ fn ident(name: &str, dialect: Dialect) -> String {
 }
 
 /// True when the token before the cursor asks for a table name.
-fn wants_table(before: &[Token]) -> bool {
+pub(crate) fn wants_table(before: &[Token]) -> bool {
     match before.last() {
         Some(Token::Ident(word, false)) => TABLE_KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(word)),
         // `FROM a, |`
@@ -500,7 +500,7 @@ fn lookup<'a>(schema: &'a [SchemaTable], (in_schema, name): &(Option<String>, St
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Token {
+pub(crate) enum Token {
     /// An identifier or keyword; `true` when it was quoted.
     Ident(String, bool),
     Symbol(char),
@@ -509,7 +509,13 @@ enum Token {
 }
 
 /// Tokens of `sql`, or `None` when it ends inside a string or comment.
-fn tokens(sql: &str, dialect: Dialect) -> Option<Vec<Token>> {
+pub(crate) fn tokens(sql: &str, dialect: Dialect) -> Option<Vec<Token>> {
+    Some(spanned(sql, dialect)?.into_iter().map(|(token, _)| token).collect())
+}
+
+/// Tokens of `sql` and the bytes each takes, or `None` when it ends inside
+/// a string or comment.
+pub(crate) fn spanned(sql: &str, dialect: Dialect) -> Option<Vec<(Token, Range<usize>)>> {
     let mut out = Vec::new();
     let mut chars = sql.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
@@ -530,26 +536,24 @@ fn tokens(sql: &str, dialect: Dialect) -> Option<Vec<Token>> {
             '\'' | '"' | '`' => {
                 let backslash = dialect == Dialect::Mysql && c != '`';
                 let mut text = String::new();
-                let mut closed = false;
-                while let Some((_, d)) = chars.next() {
+                let mut closed = None;
+                while let Some((j, d)) = chars.next() {
                     if backslash && d == '\\' {
                         chars.next();
                     } else if d == c {
                         if chars.next_if(|(_, e)| *e == c).is_some() {
                             text.push(c);
                         } else {
-                            closed = true;
+                            closed = Some(j + 1);
                             break;
                         }
                     } else {
                         text.push(d);
                     }
                 }
-                if !closed {
-                    return None;
-                }
+                let end = closed?;
                 let is_ident = c == '`' || (c == '"' && dialect != Dialect::Mysql);
-                out.push(if is_ident { Token::Ident(text, true) } else { Token::Other });
+                out.push((if is_ident { Token::Ident(text, true) } else { Token::Other }, i..end));
             }
             c if is_ident_char(c) => {
                 let mut end = i + c.len_utf8();
@@ -557,13 +561,14 @@ fn tokens(sql: &str, dialect: Dialect) -> Option<Vec<Token>> {
                     end = j + d.len_utf8();
                 }
                 let word = &sql[i..end];
-                out.push(if c.is_ascii_digit() {
+                let token = if c.is_ascii_digit() {
                     Token::Other
                 } else {
                     Token::Ident(word.to_string(), false)
-                });
+                };
+                out.push((token, i..end));
             }
-            c => out.push(Token::Symbol(c)),
+            c => out.push((Token::Symbol(c), i..i + c.len_utf8())),
         }
     }
     Some(out)
