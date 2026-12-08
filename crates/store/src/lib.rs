@@ -56,6 +56,9 @@ pub struct UiState {
     pub diagram_positions: BTreeMap<String, BTreeMap<String, (i32, i32)>>,
     /// The tabs left open, per place, opened again on connecting.
     pub open_tabs: BTreeMap<String, OpenTabs>,
+    /// The connections each window had open when TableMinus quit, to open
+    /// again at launch. Without passwords: those are in the keychain.
+    pub reopen: Vec<Vec<ConnectionConfig>>,
 }
 
 /// One database's tabs, as they were left.
@@ -117,6 +120,8 @@ pub struct Settings {
     pub font_size: u8,
     /// Save queries that are run to the History list.
     pub record_history: bool,
+    /// Open the connections left open at quitting again at launch.
+    pub reopen_at_startup: bool,
     /// How the SQL editor helps while typing.
     pub editor: EditorSettings,
     /// The assistant's provider and model; its key is in the keychain.
@@ -228,6 +233,7 @@ impl Default for Settings {
             warn_without_where: true,
             font_size: 13,
             record_history: true,
+            reopen_at_startup: true,
             editor: EditorSettings::default(),
             ai: AiSettings::default(),
             agents: AgentSettings::default(),

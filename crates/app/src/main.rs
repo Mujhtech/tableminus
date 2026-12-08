@@ -21,11 +21,21 @@ fn main() {
             ui::picker::bind_keys(cx);
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
             cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.on_action(|_: &NewWindow, cx| open_main_window(false, cx));
+            cx.on_action(|_: &NewWindow, cx| open_main_window(false, Vec::new(), cx));
             cx.on_action(|_: &OpenSettings, cx| open_settings(cx));
             cx.on_action(|_: &ShowAgents, cx| open_agents(cx));
             cx.set_menus(menus());
-            open_main_window(true, cx);
+            cx.on_app_quit(|cx| {
+                ui::remember_open(cx);
+                async {}
+            })
+            .detach();
+            // The windows left open at quitting, with their connections.
+            let mut windows = ui::to_reopen(cx).into_iter();
+            open_main_window(true, windows.next().unwrap_or_default(), cx);
+            for sessions in windows {
+                open_main_window(false, sessions, cx);
+            }
             // Debug builds: `TM_DEV` scripts a run for screenshots without a
             // mouse (`settings` opens Preferences too). Such a run does not
             // push the frontmost app aside, so it takes no clicks meant for it.
@@ -39,15 +49,16 @@ fn main() {
 
 /// A window starting on the connections screen. Each window holds its own
 /// connection, so two databases can be open side by side. Only the `first`
-/// opens the file named on the command line and runs a `TM_DEV` script.
-fn open_main_window(first: bool, cx: &mut App) {
+/// opens the file named on the command line and runs a `TM_DEV` script;
+/// `reopen` are connections to open in it again, as left at quitting.
+fn open_main_window(first: bool, reopen: Vec<tm_core::ConnectionConfig>, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
     let options = WindowOptions {
         window_min_size: Some(size(px(800.), px(500.))),
         show: !shots_only(),
         ..ui::chrome::window_options("TableMinus", bounds, ui::chrome::BAR_HEIGHT)
     };
-    if let Err(err) = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| ui::AppView::new(first, window, cx))) {
+    if let Err(err) = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| ui::AppView::new(first, reopen, window, cx))) {
         eprintln!("could not open a window: {err:#}");
     }
 }

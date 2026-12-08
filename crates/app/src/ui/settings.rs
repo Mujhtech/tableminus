@@ -576,6 +576,13 @@ impl SettingsView {
                 cx,
             ),
             section(
+                Some("Startup"),
+                vec![Row::new("Reopen connections at startup")
+                    .description("Those open when TableMinus quit, each in its window, with its tabs")
+                    .control(switch("reopen-at-startup", settings.reopen_at_startup, |s, on| s.reopen_at_startup = on, cx))],
+                cx,
+            ),
+            section(
                 Some("Data"),
                 vec![
                     Row::new("Rows per page")

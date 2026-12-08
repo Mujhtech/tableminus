@@ -48,6 +48,8 @@ use toast::{Toast, ToastExt as _};
 use connections::{ConnectionsEvent, ConnectionsView};
 use workspace::{Workspace, WorkspaceEvent};
 
+use crate::state::AppState;
+
 /// A refresh button's turn: it spins from the click for at least one turn
 /// of its icon, so even a quick reload is seen to happen; the caller keeps it
 /// spinning while the work runs.
@@ -101,6 +103,51 @@ pub fn error_text(err: &anyhow::Error) -> String {
     parts.join(": ")
 }
 
+thread_local! {
+    /// Every main window's view, to remember what is open at quitting.
+    static VIEWS: std::cell::RefCell<Vec<WeakEntity<AppView>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keep the connections open in each window, to open again at the next
+/// launch (Preferences → General).
+pub fn remember_open(cx: &mut App) {
+    let windows: Vec<Vec<tm_core::ConnectionConfig>> = VIEWS.with(|views| {
+        views
+            .borrow()
+            .iter()
+            .filter_map(|view| view.upgrade())
+            .map(|view| {
+                let view = view.read(cx);
+                view.sessions
+                    .iter()
+                    .map(|session| {
+                        let mut config = session.workspace.read(cx).config().clone();
+                        config.password.clear();
+                        config
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|sessions| !sessions.is_empty())
+            .collect()
+    });
+    let store = AppState::store(cx);
+    let mut state = store.ui_state();
+    if state.reopen != windows {
+        state.reopen = windows;
+        store.save_ui_state(&state).ok();
+    }
+}
+
+/// The connections to open again at launch, a list per window: none when
+/// Preferences say not to, or in a scripted debug run (unless `TM_RESTORE`).
+pub fn to_reopen(cx: &App) -> Vec<Vec<tm_core::ConnectionConfig>> {
+    let scripted = dev::script().is_some() && std::env::var_os("TM_RESTORE").is_none();
+    if scripted || !AppState::settings(cx).reopen_at_startup {
+        return Vec::new();
+    }
+    AppState::store(cx).ui_state().reopen
+}
+
 /// One open connection: its workspace and what it reports.
 struct Session {
     workspace: Entity<Workspace>,
@@ -126,7 +173,13 @@ impl AppView {
     /// The `first` window takes the launch's arguments: `tableminus
     /// path/to/file.sqlite` opens the file straight away, and a debug
     /// script runs there. Later windows (⌘N) start on the connections.
-    pub fn new(first: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        first: bool,
+        reopen: Vec<tm_core::ConnectionConfig>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        VIEWS.with(|views| views.borrow_mut().push(cx.weak_entity()));
         let tabs = cx.new(|_| sessions::SessionTabs::default());
         let tabs_events = cx.subscribe_in(&tabs, window, |this, _, event: &sessions::SessionTabsEvent, window, cx| {
             match event {
@@ -153,7 +206,46 @@ impl AppView {
         if let Some(steps) = dev::script().filter(|_| first) {
             this.run_dev_script(steps, window, cx);
         }
+        this.reopen(reopen, window, cx);
         this
+    }
+
+    /// Connect to `configs` again, one after the other, a tab each: the
+    /// connections this window had open when TableMinus last quit.
+    fn reopen(&mut self, configs: Vec<tm_core::ConnectionConfig>, window: &mut Window, cx: &mut Context<Self>) {
+        if configs.is_empty() {
+            return;
+        }
+        let store = AppState::store(cx);
+        // Saved ones as saved now, with their passwords, in the database
+        // they were left in; files as they were.
+        let configs: Vec<_> = configs
+            .into_iter()
+            .map(|left| match store.connection(left.id) {
+                Some(saved) => saved.with_database(left.current_database()),
+                None => left,
+            })
+            .collect();
+        cx.spawn_in(window, async move |this, cx| {
+            for config in configs {
+                let connect = cx.background_spawn({
+                    let config = config.clone();
+                    async move { tm_connect::connect(&config).and_then(|db| db.tables().map(|_| db)) }
+                });
+                let connected = connect.await;
+                let alive = this.update_in(cx, |this, window, cx| match connected {
+                    Ok(db) => this.add_session(config, db, window, cx),
+                    Err(err) => window.push_toast(
+                        Toast::error(format!("Couldn't reopen {}: {}", config.name, error_text(&err))),
+                        cx,
+                    ),
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Run debug `TM_DEV` steps (see [`dev`]) a moment apart.
