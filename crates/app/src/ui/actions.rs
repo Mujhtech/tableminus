@@ -267,6 +267,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-c", gpui_kit::component::input::Copy, Some("TableTab")),
         KeyBinding::new("cmd-v", gpui_kit::component::input::Paste, Some("TableTab")),
         KeyBinding::new("cmd-c", gpui_kit::component::input::Copy, Some("QueryTab")),
+        // Suggestions where nothing's been typed yet, as in VS Code.
+        KeyBinding::new("ctrl-space", gpui_kit::component::input::ShowCompletions, Some("Input && mode == editor")),
         // As in drawing apps: ⇧1 fits, ⇧2 zooms to the selection, ⇧0 is
         // 100% (⌘0 is the sidebar's).
         KeyBinding::new("cmd-=", ZoomIn, Some("Diagram")),

@@ -8,7 +8,7 @@ use gpui_kit::{
     *,
 };
 use lsp_types::{
-    CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
+    CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit, CompletionTriggerKind,
     TextEdit,
 };
 use tm_core::Dialect;
@@ -31,13 +31,23 @@ impl CompletionProvider for SqlCompletions {
         &self,
         text: &Rope,
         offset: usize,
-        _: CompletionContext,
+        context: CompletionContext,
         _: &mut Window,
         _: &mut App,
     ) -> Task<Result<CompletionResponse>> {
         let sql = text.to_string();
+        // A space opens the menu only where a table comes next.
+        let typed_space = context.trigger_kind != CompletionTriggerKind::INVOKED
+            && sql[..offset.min(sql.len())].ends_with(' ');
+        if typed_space && !tm_sql::wants_table_at(&sql, offset, self.dialect) {
+            return Task::ready(Ok(CompletionResponse::Array(vec![])));
+        }
         let schema = self.schema.borrow().clone();
-        let completions = tm_sql::complete(&mut self.statements.borrow_mut(), &sql, offset, &schema, self.dialect);
+        let complete = match context.trigger_kind {
+            CompletionTriggerKind::INVOKED => tm_sql::complete_invoked,
+            _ => tm_sql::complete,
+        };
+        let completions = complete(&mut self.statements.borrow_mut(), &sql, offset, &schema, self.dialect);
         let range = lsp_types::Range {
             start: text.offset_to_position(completions.replace.start),
             end: text.offset_to_position(completions.replace.end),
@@ -69,13 +79,14 @@ impl CompletionProvider for SqlCompletions {
         Task::ready(Ok(CompletionResponse::Array(items)))
     }
 
-    /// Typing part of a word, or a `.`, asks for suggestions.
+    /// Typing part of a word, a `.`, or a space (which opens the menu after
+    /// FROM and JOIN) asks for suggestions.
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
         !new_text.is_empty()
             && new_text.chars().count() == 1
             && new_text
                 .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == ' ')
     }
 }
 

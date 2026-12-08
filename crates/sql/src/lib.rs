@@ -16,7 +16,9 @@ mod typing;
 use std::ops::Range;
 
 pub use commands::{MONGO_METHODS, MONGO_OPERATORS, REDIS_COMMANDS};
-pub use complete::{Completions, Fit, SchemaTable, Suggestion, SuggestionKind, complete, fit};
+pub use complete::{
+    Completions, Fit, SchemaTable, Suggestion, SuggestionKind, complete, complete_invoked, fit, wants_table_at,
+};
 pub use filter::{Filter, Operator, where_clause};
 pub use fixes::{missing_table, rename_table, similar_names};
 pub use keywords::KEYWORDS;

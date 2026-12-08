@@ -124,6 +124,29 @@ pub fn complete(
     schema: &[SchemaTable],
     dialect: Dialect,
 ) -> Completions {
+    suggest(statements, sql, offset, schema, dialect, false)
+}
+
+/// Suggestions asked for (Ctrl-Space), not prompted by typing: where no
+/// word's begun, the statement's columns and the tables too.
+pub fn complete_invoked(
+    statements: &mut Statements,
+    sql: &str,
+    offset: usize,
+    schema: &[SchemaTable],
+    dialect: Dialect,
+) -> Completions {
+    suggest(statements, sql, offset, schema, dialect, true)
+}
+
+fn suggest(
+    statements: &mut Statements,
+    sql: &str,
+    offset: usize,
+    schema: &[SchemaTable],
+    dialect: Dialect,
+    invoked: bool,
+) -> Completions {
     let offset = floor_boundary(sql, offset.min(sql.len()));
     // The word being typed: identifier characters back from the cursor.
     let word_start = sql[..offset]
@@ -157,7 +180,7 @@ pub fn complete(
     match dialect {
         Dialect::Redis => {
             // Command names, at the start of the line only.
-            let items = if before.is_empty() && !prefix.is_empty() {
+            let items = if before.is_empty() && (invoked || !prefix.is_empty()) {
                 words(REDIS_COMMANDS, prefix, SuggestionKind::Keyword)
             } else {
                 vec![]
@@ -262,10 +285,11 @@ pub fn complete(
         };
     }
 
-    if prefix.is_empty() {
+    if prefix.is_empty() && !invoked {
         return empty;
     }
-    // Columns of the tables in this statement first, then tables, then keywords.
+    // Columns of the tables in this statement first, then tables, then
+    // keywords (all of them would crowd out the rest).
     let several = referenced.len() > 1;
     let mut seen = std::collections::HashSet::new();
     for (_, table) in &referenced {
@@ -282,6 +306,7 @@ pub fn complete(
     // Typing a whole keyword shouldn't keep offering it.
     for keyword in KEYWORDS
         .iter()
+        .filter(|_| !prefix.is_empty())
         .filter(|k| k.to_lowercase().starts_with(&lower) && !k.eq_ignore_ascii_case(prefix))
     {
         let text = if lowercase {
@@ -308,6 +333,21 @@ pub fn complete(
 fn ranked(mut items: Vec<(Fit, Suggestion)>) -> Vec<Suggestion> {
     items.sort_by_key(|(fit, _)| *fit);
     truncate(items.into_iter().map(|(_, item)| item).collect())
+}
+
+/// Whether a space typed before `offset` should open the menu: after FROM,
+/// JOIN, UPDATE or INTO, or a comma in a FROM list, a table comes next.
+/// (Not after TABLE, where a new table is as likely to be named.)
+pub fn wants_table_at(sql: &str, offset: usize, dialect: Dialect) -> bool {
+    let offset = floor_boundary(sql, offset.min(sql.len()));
+    let Some(before) = tokens(&sql[statement_start(sql, offset)..offset], dialect) else {
+        return false;
+    };
+    match before.last() {
+        Some(Token::Ident(word, false)) => ["FROM", "JOIN", "UPDATE", "INTO"].iter().any(|k| k.eq_ignore_ascii_case(word)),
+        Some(Token::Symbol(',')) => wants_table(&before),
+        _ => false,
+    }
 }
 
 /// Upper-case command names matching `prefix`, in the case it was typed.
@@ -672,6 +712,28 @@ mod tests {
         let sql = "SELECT * FROM cu";
         let items = complete(&mut Statements::default(), sql, sql.len(), &schema(), Dialect::Postgres).items;
         assert_eq!(items[0].detail.as_deref(), Some("table"));
+    }
+
+    #[test]
+    fn asked_for_with_nothing_typed_the_statements_columns_then_tables() {
+        let sql = "SELECT * FROM orders WHERE ";
+        let items = complete_invoked(&mut Statements::default(), sql, sql.len(), &schema(), Dialect::Postgres).items;
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["id", "customer_id", "total", "created_at", "customers", "orders", "Order Items"]);
+        assert!(complete(&mut Statements::default(), sql, sql.len(), &schema(), Dialect::Postgres).items.is_empty());
+    }
+
+    #[test]
+    fn a_space_after_from_or_join_asks_for_a_table() {
+        let at = |sql: &str| wants_table_at(sql, sql.len(), Dialect::Postgres);
+        assert!(at("SELECT * FROM "));
+        assert!(at("select * from orders o left join "));
+        assert!(at("SELECT * FROM a, "));
+        assert!(at("SELECT 1; DELETE FROM "));
+        assert!(!at("SELECT "));
+        assert!(!at("SELECT a, "));
+        assert!(!at("CREATE TABLE "));
+        assert!(!at("SELECT 'FROM "));
     }
 
     #[test]
