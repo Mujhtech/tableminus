@@ -312,8 +312,10 @@ impl MigrateTab {
             let mut planned: Option<Arc<Plan>> = reuse.clone();
             let result = (|| -> anyhow::Result<Option<Outcome>> {
                 use anyhow::Context as _;
-                let source = tm_connect::connect(&source).context("connecting to MySQL")?;
-                let target = tm_connect::connect(&target).context("connecting to PostgreSQL")?;
+                // Each holds one session: the snapshot and the temporary
+                // tables of a run live in it.
+                let source = tm_connect::session(&source).context("connecting to MySQL")?;
+                let target = tm_connect::session(&target).context("connecting to PostgreSQL")?;
                 let plan = match reuse {
                     Some(plan) => plan,
                     None => {

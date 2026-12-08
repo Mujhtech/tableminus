@@ -25,7 +25,7 @@ fn mysql(database: &str) -> std::sync::Arc<dyn Database> {
     config.port = port("TM_LIVE_MYSQL_PORT");
     config.user = "root".into();
     config.database = database.into();
-    tm_connect::connect(&config).unwrap()
+    tm_connect::session(&config).unwrap()
 }
 
 fn postgres() -> std::sync::Arc<dyn Database> {
@@ -35,7 +35,7 @@ fn postgres() -> std::sync::Arc<dyn Database> {
     config.user = "postgres".into();
     config.password = "postgres".into();
     config.database = "postgres".into();
-    tm_connect::connect(&config).unwrap()
+    tm_connect::session(&config).unwrap()
 }
 
 fn one(db: &dyn Database, sql: &str) -> Value {

@@ -60,9 +60,10 @@ fn holds_one_session(driver: Driver) -> bool {
     )
 }
 
-/// One session: the tunnel, the driver's connection, its startup
-/// statements and keep-alive.
-fn session(config: &ConnectionConfig) -> Result<Arc<dyn Database>> {
+/// One session and never a second: the tunnel, the driver's connection,
+/// its startup statements and keep-alive. For work whose statements must
+/// all reach the same session, as a snapshot or a temporary table needs.
+pub fn session(config: &ConnectionConfig) -> Result<Arc<dyn Database>> {
     // Files, HTTPS APIs and sockets have no host of their own to tunnel to.
     let tunnels = !config.driver.is_file_based() && !config.driver.is_cloud_api() && config.option("socket").is_empty();
     if config.ssh.is_some() && config.driver == Driver::Mongo && !config.option("uri").is_empty() {
