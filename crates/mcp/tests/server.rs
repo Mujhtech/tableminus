@@ -2,14 +2,14 @@
 
 use std::{
     io::{Read as _, Write as _},
-    net::TcpStream,
+    net::{IpAddr, Ipv6Addr, TcpStream},
     sync::{Arc, Mutex},
 };
 
 use anyhow::Result;
 use serde_json::{Value, json};
 use tm_core::{ConnectionConfig, Database, Driver, disposable};
-use tm_mcp::{Call, DatabaseRequest, Event, Host, Server};
+use tm_mcp::{Call, DatabaseRequest, Event, Host, Server, Tailnet};
 
 struct TestHost {
     db: Arc<dyn Database>,
@@ -66,6 +66,10 @@ impl Host for TestHost {
 }
 
 fn start(allow: bool) -> (Server, Arc<TestHost>) {
+    start_on(allow, None)
+}
+
+fn start_on(allow: bool, tailnet: Option<Tailnet>) -> (Server, Arc<TestHost>) {
     let db = tm_driver_sqlite::Sqlite::in_memory().unwrap();
     db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, total REAL NOT NULL, note TEXT)").unwrap();
     db.execute("INSERT INTO orders (total, note) VALUES (9.5, 'gift'), (20, NULL), (3, 'express')").unwrap();
@@ -78,7 +82,7 @@ fn start(allow: bool) -> (Server, Arc<TestHost>) {
         made: Mutex::default(),
         dropped: Mutex::default(),
     });
-    (Server::start(0, host.clone()).unwrap(), host)
+    (Server::start_on(0, host.clone(), tailnet).unwrap(), host)
 }
 
 struct Response {
@@ -98,7 +102,11 @@ impl Response {
 }
 
 fn request(port: u16, method: &str, headers: &[(&str, &str)], body: &str) -> Response {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    request_to("127.0.0.1".parse().unwrap(), port, method, headers, body)
+}
+
+fn request_to(address: IpAddr, port: u16, method: &str, headers: &[(&str, &str)], body: &str) -> Response {
+    let mut stream = TcpStream::connect((address, port)).unwrap();
     let mut text = format!("{method} /mcp HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
     if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("host")) {
         text.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
@@ -398,4 +406,74 @@ fn stopping_frees_the_port() {
     });
     let again = Server::start(port, host).expect("the port is free again");
     assert_eq!(again.port(), port);
+}
+
+/// A JSON-RPC message from another machine: to the tailnet address (here
+/// IPv6's loopback stands in for it), naming this machine as there.
+fn post_far(port: u16, session: Option<&str>, extra: &[(&str, &str)], message: Value) -> Response {
+    let host = format!("mymac.tail1234.ts.net:{port}");
+    let mut headers = vec![("Content-Type", "application/json"), ("Host", host.as_str())];
+    if let Some(session) = session {
+        headers.push(("Mcp-Session-Id", session));
+    }
+    headers.extend_from_slice(extra);
+    request_to(Ipv6Addr::LOCALHOST.into(), port, "POST", &headers, &message.to_string())
+}
+
+fn tailnet(who: impl Fn(IpAddr) -> Result<String, String> + Send + Sync + 'static) -> Tailnet {
+    Tailnet {
+        address: Ipv6Addr::LOCALHOST.into(),
+        names: vec!["mymac.tail1234.ts.net".into(), "mymac".into()],
+        who: Box::new(who),
+    }
+}
+
+#[test]
+fn agents_elsewhere_are_let_in_only_as_the_app_says() {
+    let hello = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "claude-code", "title": "Claude Code" } },
+    });
+    let (server, host) = start_on(false, Some(tailnet(|_| Ok("on homebox".into()))));
+    let port = server.port();
+    assert_eq!(server.tailnet_url().unwrap(), format!("http://mymac.tail1234.ts.net:{port}/mcp"));
+    // This machine's own agents still come in on 127.0.0.1.
+    initialize(port);
+
+    let response = post_far(port, None, &[], hello.clone());
+    assert_eq!(response.status, 200, "{}", response.body);
+    let session = response.header("Mcp-Session-Id").unwrap().to_string();
+    let named = host.events.lock().unwrap().iter().rev().find_map(|e| match e {
+        Event::Connected(agent) => Some(agent.label().to_string()),
+        _ => None,
+    });
+    assert_eq!(named.as_deref(), Some("Claude Code on homebox"));
+
+    // Its changes say where they come from.
+    let delete = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": { "name": "run_query", "arguments": { "connection": "Shop", "sql": "DELETE FROM orders" } },
+    });
+    let response = post_far(port, Some(&session), &[], delete.clone());
+    assert_eq!(response.status, 200, "{}", response.body);
+    let asked = host.asked.lock().unwrap().last().cloned().expect("asked");
+    assert_eq!(asked.elsewhere.as_deref(), Some("on homebox"));
+
+    // One machine's session is no other's.
+    let mine = post(port, Some(&session), delete);
+    assert_eq!(mine.status, 404, "{}", mine.body);
+
+    // Not for pages, nor names that aren't this machine's.
+    let page = post_far(port, None, &[("Origin", "http://homebox:3000")], hello.clone());
+    assert_eq!(page.status, 403);
+    let headers = [("Host", "evil.example"), ("Content-Type", "application/json")];
+    let rebound = request_to(Ipv6Addr::LOCALHOST.into(), port, "POST", &headers, &hello.to_string());
+    assert_eq!(rebound.status, 403);
+
+    // Someone the app doesn't let in.
+    let (server, host) = start_on(false, Some(tailnet(|_| Err("alex@example.com on alex-laptop isn't let in".into()))));
+    let refused = post_far(server.port(), None, &[], hello);
+    let why = "Forbidden: alex@example.com on alex-laptop isn't let in";
+    assert_eq!((refused.status, refused.body.as_str()), (403, why));
+    assert!(host.events.lock().unwrap().is_empty());
 }

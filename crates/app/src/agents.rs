@@ -526,6 +526,7 @@ mod tests {
             tag: Default::default(),
             subject: Some("DELETE FROM orders".into()),
             changes,
+            elsewhere: None,
         }
     }
 

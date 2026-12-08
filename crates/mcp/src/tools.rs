@@ -194,6 +194,7 @@ pub(crate) fn perform(state: &State, session: &str, name: &str, args: &Value) ->
         tag: config.map(|c| c.tag).unwrap_or_default(),
         subject,
         changes,
+        elsewhere: state.elsewhere(session),
     };
     host.event(Event::Started(call.clone()));
     let mut start = Instant::now();

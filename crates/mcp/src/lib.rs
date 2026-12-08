@@ -12,9 +12,14 @@
 //! the `Host` must be the loopback address and an `Origin`, when there is
 //! one, must be too. Each agent gets a session, and everything it does is
 //! reported to the app as an [`Event`].
+//!
+//! It can listen on this machine's Tailscale address too ([`Tailnet`],
+//! [`tailnet`]), for agents on the user's other machines: each request's
+//! sender is looked up and let in only as the app says, and pages never.
 
 pub mod clients;
 mod http;
+pub mod tailnet;
 mod prompts;
 mod resources;
 mod tools;
@@ -24,7 +29,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Result;
 use tm_core::{ConnectionConfig, Database, Driver, Tag};
 
-pub use http::Server;
+pub use http::{Server, Tailnet};
 
 /// The protocol versions the server speaks, newest first.
 pub const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -107,6 +112,9 @@ pub struct Call {
     pub subject: Option<String>,
     /// Whether it changes data.
     pub changes: bool,
+    /// The machine the agent is on (as "on homebox"), when it isn't this
+    /// one.
+    pub elsewhere: Option<String>,
 }
 
 /// How a call ended.

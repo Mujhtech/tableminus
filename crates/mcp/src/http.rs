@@ -1,16 +1,21 @@
 //! MCP's Streamable HTTP transport: JSON-RPC messages POSTed to `/mcp`,
 //! each answered with one JSON response. The server never starts streams
 //! of its own (a GET is refused, as the transport allows).
+//!
+//! It listens on 127.0.0.1, and, when asked, on this machine's tailnet
+//! address too ([`Tailnet`]), where each request's sender is looked up and
+//! turned away unless the app lets them in.
 
 use std::{
     collections::HashMap,
     io::Read as _,
+    net::IpAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Result, anyhow};
@@ -31,40 +36,131 @@ SQL in that connection's dialect (add a LIMIT to big reads). A connection's whol
 is also the resource tableminus://connection/{name}/schema. The user sees each call in TableMinus. \
 Statements that change data run only if the user allows it there; if one is declined, don't retry it.";
 
+/// How long who is at a tailnet address is remembered: let in, and not.
+const KNOWN_FOR: Duration = Duration::from_secs(60);
+const REFUSED_FOR: Duration = Duration::from_secs(10);
+
 /// The server, listening until it is dropped.
 pub struct Server {
     http: Arc<tiny_http::Server>,
     port: u16,
     thread: Option<JoinHandle<()>>,
+    /// The tailnet listener, when there is one.
+    far: Option<(Arc<tiny_http::Server>, JoinHandle<()>)>,
+    /// The name agents elsewhere reach it by.
+    far_name: Option<String>,
+}
+
+/// Agents on the user's other machines, reached over Tailscale.
+pub struct Tailnet {
+    /// This machine's tailnet address, listened on beside 127.0.0.1.
+    pub address: IpAddr,
+    /// The names it goes by there (its MagicDNS name, its host name), for
+    /// the `Host` check; its address goes too.
+    pub names: Vec<String>,
+    /// Whether whoever is at an address may connect: `Ok` with how they're
+    /// shown after an agent's name ("on homebox"), or `Err` with why not.
+    pub who: Box<dyn Fn(IpAddr) -> Result<String, String> + Send + Sync>,
+}
+
+/// Where an agent's session came from.
+struct Session {
+    /// The tailnet address of an agent on another machine.
+    from: Option<IpAddr>,
+    /// That machine, as shown.
+    elsewhere: Option<String>,
 }
 
 pub(crate) struct State {
     pub(crate) host: Arc<dyn Host>,
-    sessions: Mutex<HashMap<String, Agent>>,
+    sessions: Mutex<HashMap<String, Session>>,
     next_call: AtomicU64,
     port: u16,
+    /// Who was at each tailnet address, and when that was asked.
+    seen: Mutex<HashMap<IpAddr, (Instant, Result<String, String>)>>,
 }
 
 impl State {
     pub(crate) fn next_call(&self) -> u64 {
         self.next_call.fetch_add(1, Ordering::Relaxed)
     }
+
+    /// The machine a session's agent is on, when it isn't this one.
+    pub(crate) fn elsewhere(&self, session: &str) -> Option<String> {
+        self.sessions.lock().unwrap().get(session).and_then(|s| s.elsewhere.clone())
+    }
+
+    /// Who is at `address`, asked at most once a minute.
+    fn who(&self, tailnet: &Tailnet, address: IpAddr) -> Result<String, String> {
+        if let Some((at, known)) = self.seen.lock().unwrap().get(&address)
+            && at.elapsed() < if known.is_ok() { KNOWN_FOR } else { REFUSED_FOR }
+        {
+            return known.clone();
+        }
+        let known = (tailnet.who)(address);
+        self.seen.lock().unwrap().insert(address, (Instant::now(), known.clone()));
+        known
+    }
+}
+
+/// The way a request came in.
+enum Door<'a> {
+    /// On 127.0.0.1, from this machine.
+    Here,
+    /// On the tailnet address, from the machine at `from`.
+    Far { tailnet: &'a Tailnet, from: IpAddr },
 }
 
 impl Server {
     /// Listen on 127.0.0.1:`port` (0: any free port). Each request is
     /// answered on a thread of its own, so a slow query holds up no one.
     pub fn start(port: u16, host: Arc<dyn Host>) -> Result<Server> {
-        let http = bind(port)?;
+        Server::start_on(port, host, None)
+    }
+
+    /// [`start`](Self::start), and listen on `tailnet`'s address too, on
+    /// the same port, for agents on the user's other machines.
+    pub fn start_on(port: u16, host: Arc<dyn Host>, tailnet: Option<Tailnet>) -> Result<Server> {
+        let http = bind("127.0.0.1".parse().expect("an address"), port)?;
         let port = http.server_addr().to_ip().map(|addr| addr.port()).unwrap_or(port);
+        let far = match &tailnet {
+            Some(tailnet) => Some(Arc::new(bind(tailnet.address, port)?)),
+            None => None,
+        };
         let http = Arc::new(http);
-        let state = Arc::new(State { host, sessions: Mutex::default(), next_call: AtomicU64::new(1), port });
+        let state = Arc::new(State {
+            host,
+            sessions: Mutex::default(),
+            next_call: AtomicU64::new(1),
+            port,
+            seen: Mutex::default(),
+        });
+        let far_name = tailnet.as_ref().map(|t| t.names.first().cloned().unwrap_or_else(|| t.address.to_string()));
+        let far = match (far, tailnet) {
+            (Some(listener), Some(tailnet)) => {
+                let (state, tailnet) = (state.clone(), Arc::new(tailnet));
+                let listening = listener.clone();
+                let thread = thread::Builder::new().name("mcp-tailnet".into()).spawn(move || {
+                    for request in listening.incoming_requests() {
+                        let (state, tailnet) = (state.clone(), tailnet.clone());
+                        thread::spawn(move || {
+                            let Some(from) = request.remote_addr().map(|at| at.ip()) else {
+                                return;
+                            };
+                            answer(&state, request, &Door::Far { tailnet: &tailnet, from });
+                        });
+                    }
+                })?;
+                Some((listener, thread))
+            }
+            _ => None,
+        };
         let thread = thread::Builder::new().name("mcp".into()).spawn({
             let http = http.clone();
             move || {
                 for request in http.incoming_requests() {
                     let state = state.clone();
-                    thread::spawn(move || answer(&state, request));
+                    thread::spawn(move || answer(&state, request, &Door::Here));
                 }
                 // Stopped: every agent is gone.
                 let sessions: Vec<String> = state.sessions.lock().unwrap().drain().map(|(session, _)| session).collect();
@@ -73,7 +169,7 @@ impl Server {
                 }
             }
         })?;
-        Ok(Server { http, port, thread: Some(thread) })
+        Ok(Server { http, port, thread: Some(thread), far, far_name })
     }
 
     pub fn port(&self) -> u16 {
@@ -84,10 +180,23 @@ impl Server {
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}{PATH}", self.port)
     }
+
+    /// The address agents on the user's other machines connect to, when
+    /// it listens on the tailnet.
+    pub fn tailnet_url(&self) -> Option<String> {
+        let name = self.far_name.as_ref()?;
+        let name = if name.contains(':') { format!("[{name}]") } else { name.clone() };
+        Some(format!("http://{name}:{}{PATH}", self.port))
+    }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
+        // The tailnet's first: its sessions end with the server's.
+        if let Some((far, thread)) = self.far.take() {
+            far.unblock();
+            thread.join().ok();
+        }
         self.http.unblock();
         if let Some(thread) = self.thread.take() {
             thread.join().ok();
@@ -120,8 +229,8 @@ impl Reply {
     }
 }
 
-fn answer(state: &State, mut request: tiny_http::Request) {
-    let reply = reply_to(state, &mut request);
+fn answer(state: &State, mut request: tiny_http::Request, door: &Door) {
+    let reply = reply_to(state, &mut request, door);
     let mut response = tiny_http::Response::from_string(reply.body).with_status_code(reply.status);
     for (name, value) in reply.headers {
         if let Ok(header) = tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()) {
@@ -131,14 +240,30 @@ fn answer(state: &State, mut request: tiny_http::Request) {
     request.respond(response).ok();
 }
 
-fn reply_to(state: &State, request: &mut tiny_http::Request) -> Reply {
+fn reply_to(state: &State, request: &mut tiny_http::Request, door: &Door) -> Reply {
     let headers: Vec<(String, String)> =
         request.headers().iter().map(|h| (h.field.to_string(), h.value.to_string())).collect();
     let header = |name: &str| headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
-    // A web page can reach a local port too; only local clients may.
-    if !local_host(header("host"), state.port) || header("origin").is_some_and(|origin| !local_origin(origin)) {
-        return Reply::text(403, "Forbidden: only clients on this machine may connect");
-    }
+    let (from, elsewhere) = match door {
+        // A web page can reach a local port too; only local clients may.
+        Door::Here => {
+            if !local_host(header("host"), state.port) || header("origin").is_some_and(|origin| !local_origin(origin))
+            {
+                return Reply::text(403, "Forbidden: only clients on this machine may connect");
+            }
+            (None, None)
+        }
+        // Agents only: a page, even one served on the tailnet, never.
+        Door::Far { tailnet, from } => {
+            if !tailnet_host(header("host"), tailnet, state.port) || header("origin").is_some() {
+                return Reply::text(403, "Forbidden: only agents may connect");
+            }
+            match state.who(tailnet, *from) {
+                Ok(shown) => (Some(*from), Some(shown)),
+                Err(why) => return Reply::text(403, &format!("Forbidden: {why}")),
+            }
+        }
+    };
     let path = request.url().split('?').next().unwrap_or_default();
     if path.trim_end_matches('/') != PATH {
         return Reply::text(404, "Not found: the MCP endpoint is /mcp");
@@ -150,7 +275,9 @@ fn reply_to(state: &State, request: &mut tiny_http::Request) -> Reply {
             let Some(session) = session else {
                 return Reply::text(400, "Missing Mcp-Session-Id");
             };
-            let ended = state.sessions.lock().unwrap().remove(&session).is_some();
+            let mut sessions = state.sessions.lock().unwrap();
+            let ended = sessions.get(&session).is_some_and(|s| s.from == from) && sessions.remove(&session).is_some();
+            drop(sessions);
             if !ended {
                 return Reply::text(404, "No such session");
             }
@@ -180,13 +307,14 @@ fn reply_to(state: &State, request: &mut tiny_http::Request) -> Reply {
     }
     if message.get("method").and_then(Value::as_str) == Some("initialize") {
         let id = message.get("id").cloned().unwrap_or(Value::Null);
-        let (session, result) = initialize(state, message.get("params").unwrap_or(&Value::Null));
+        let (session, result) = initialize(state, message.get("params").unwrap_or(&Value::Null), from, elsewhere);
         return Reply::json(200, json!({ "jsonrpc": "2.0", "id": id, "result": result })).header("Mcp-Session-Id", session);
     }
     let Some(session) = session else {
         return Reply::error(400, -32600, "Missing Mcp-Session-Id header: initialize first");
     };
-    if !state.sessions.lock().unwrap().contains_key(&session) {
+    // One machine's session is no other's.
+    if !state.sessions.lock().unwrap().get(&session).is_some_and(|s| s.from == from) {
         // The client starts a new session on a 404 (after a restart, say).
         return Reply::error(404, -32001, "Session not found: initialize again");
     }
@@ -227,21 +355,27 @@ fn handle(state: &State, session: &str, message: &Value) -> Option<Value> {
     })
 }
 
-/// Start a session: agree on a version, note who the agent is.
-fn initialize(state: &State, params: &Value) -> (String, Value) {
+/// Start a session: agree on a version, note who the agent is and, for one
+/// on another machine, where (`elsewhere`, "on homebox").
+fn initialize(state: &State, params: &Value, from: Option<IpAddr>, elsewhere: Option<String>) -> (String, Value) {
     let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or_default();
     let protocol = PROTOCOL_VERSIONS.iter().find(|v| **v == asked).copied().unwrap_or(PROTOCOL_VERSIONS[0]);
     let client = params.get("clientInfo").unwrap_or(&Value::Null);
     let text = |key: &str| client.get(key).and_then(Value::as_str).map(str::to_string);
     let session = session_id();
-    let agent = Agent {
+    let mut agent = Agent {
         session: session.clone(),
         name: text("name").filter(|n| !n.is_empty()).unwrap_or_else(|| "Unknown agent".into()),
         title: text("title"),
         version: text("version").unwrap_or_default(),
         protocol: protocol.to_string(),
     };
-    state.sessions.lock().unwrap().insert(session.clone(), agent.clone());
+    // Shown wherever the app names it.
+    if let Some(elsewhere) = &elsewhere {
+        agent.title = Some(format!("{} {elsewhere}", agent.label()));
+    }
+    let kept = Session { from, elsewhere };
+    state.sessions.lock().unwrap().insert(session.clone(), kept);
     state.host.event(Event::Connected(agent));
     let result = json!({
         "protocolVersion": protocol,
@@ -259,15 +393,15 @@ fn initialize(state: &State, params: &Value) -> (String, Value) {
 
 /// A server just stopped lets go of its port a moment later, from its
 /// accept thread; so a port in use is tried again for a little while.
-fn bind(port: u16) -> Result<tiny_http::Server> {
+fn bind(address: IpAddr, port: u16) -> Result<tiny_http::Server> {
     let mut tries = 0;
     loop {
-        match tiny_http::Server::http(("127.0.0.1", port)) {
+        match tiny_http::Server::http((address, port)) {
             Ok(server) => return Ok(server),
             Err(err) => {
                 let in_use = err.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse);
                 if !in_use || tries == 20 {
-                    return Err(anyhow!("can't listen on port {port}: {err}"));
+                    return Err(anyhow!("can't listen on {address} port {port}: {err}"));
                 }
                 tries += 1;
                 thread::sleep(Duration::from_millis(15));
@@ -309,6 +443,20 @@ fn local_host(host: Option<&str>, port: u16) -> bool {
     LOOPBACK.contains(&name.to_ascii_lowercase().as_str()) && at.is_none_or(|at| at == port.to_string())
 }
 
+/// The `Host` header names this machine's tailnet address or one of its
+/// names there, and this port: a page can't rebind a name of its own to
+/// the address.
+fn tailnet_host(host: Option<&str>, tailnet: &Tailnet, port: u16) -> bool {
+    let Some(host) = host else {
+        return true;
+    };
+    let (name, at) = split_port(host.trim());
+    let name = name.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    let known = name.parse::<IpAddr>().is_ok_and(|address| address == tailnet.address)
+        || tailnet.names.iter().any(|n| n.eq_ignore_ascii_case(&name));
+    known && at.is_none_or(|at| at == port.to_string())
+}
+
 /// An `Origin` of a page served from this machine.
 fn local_origin(origin: &str) -> bool {
     let Some((_, rest)) = origin.trim().split_once("://") else {
@@ -336,5 +484,20 @@ mod tests {
         assert!(!local_origin("null"));
         assert!(!local_origin("https://evil.example"));
         assert!(!local_origin("http://localhost.evil.example"));
+    }
+
+    #[test]
+    fn on_the_tailnet_only_its_names_are_let_in() {
+        let tailnet = Tailnet {
+            address: "100.101.102.103".parse().unwrap(),
+            names: vec!["mymac.tail1234.ts.net".into(), "mymac".into()],
+            who: Box::new(|_| Ok(String::new())),
+        };
+        assert!(tailnet_host(Some("100.101.102.103:7420"), &tailnet, 7420));
+        assert!(tailnet_host(Some("MyMac.tail1234.ts.net.:7420"), &tailnet, 7420));
+        assert!(tailnet_host(Some("mymac"), &tailnet, 7420));
+        assert!(!tailnet_host(Some("mymac:80"), &tailnet, 7420));
+        assert!(!tailnet_host(Some("evil.example:7420"), &tailnet, 7420));
+        assert!(!tailnet_host(Some("127.0.0.1:7420"), &tailnet, 7420));
     }
 }
