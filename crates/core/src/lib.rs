@@ -76,6 +76,15 @@ impl TableInfo {
     }
 }
 
+/// A table's columns by name and type, as autocomplete needs them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableColumns {
+    pub schema: Option<String>,
+    pub table: String,
+    /// `(name, type)`, in table order.
+    pub columns: Vec<(String, String)>,
+}
+
 /// One column of a table, as the Structure view and the editor need it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ColumnInfo {
@@ -86,6 +95,23 @@ pub struct ColumnInfo {
     pub primary_key: bool,
     /// The column's comment (description), on engines that keep one.
     pub comment: Option<String>,
+}
+
+/// `(schema, table, column, type)` rows, each table's in column order,
+/// gathered into each table's columns.
+pub fn group_columns(rows: impl IntoIterator<Item = (Option<String>, String, String, String)>) -> Vec<TableColumns> {
+    let mut tables: Vec<TableColumns> = Vec::new();
+    // Rows of two tables may come mixed: `Users` and `users` sort together
+    // where names compare without case.
+    let mut at: std::collections::HashMap<(Option<String>, String), usize> = std::collections::HashMap::new();
+    for (schema, table, name, data_type) in rows {
+        let ix = *at.entry((schema.clone(), table.clone())).or_insert_with(|| {
+            tables.push(TableColumns { schema, table, columns: vec![] });
+            tables.len() - 1
+        });
+        tables[ix].columns.push((name, data_type));
+    }
+    tables
 }
 
 /// A comment as an engine reports it: none when blank.
@@ -205,6 +231,13 @@ pub trait Database: Send + Sync {
 
     /// Column definitions, in table order.
     fn columns(&self, table: &TableInfo) -> Result<Vec<ColumnInfo>>;
+
+    /// Every table's columns in one request, for autocomplete, where the
+    /// engine can give them so; `None` where the caller should ask table
+    /// by table.
+    fn all_columns(&self) -> Result<Option<Vec<TableColumns>>> {
+        Ok(None)
+    }
 
     /// Indexes, primary key included.
     fn indexes(&self, _table: &TableInfo) -> Result<Vec<IndexInfo>> {
@@ -374,5 +407,21 @@ pub trait Database: Send + Sync {
         offset: usize,
     ) -> Result<QueryResult> {
         self.execute(&self.dialect().select_page(table, filter, order_by, limit, offset))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_gather_by_table_in_their_order() {
+        let row = |table: &str, name: &str| (None, table.to_string(), name.to_string(), "int".to_string());
+        let tables = group_columns([row("Users", "id"), row("users", "id"), row("Users", "name"), row("users", "email")]);
+        let names: Vec<(&str, Vec<&str>)> = tables
+            .iter()
+            .map(|t| (t.table.as_str(), t.columns.iter().map(|(name, _)| name.as_str()).collect()))
+            .collect();
+        assert_eq!(names, [("Users", vec!["id", "name"]), ("users", vec!["id", "email"])]);
     }
 }

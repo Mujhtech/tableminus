@@ -12,7 +12,7 @@ use postgres::{CancelToken, Client, SimpleQueryMessage, config::SslMode, types::
 use postgres_native_tls::MakeTlsConnector;
 use tm_core::{
     ColumnInfo, ConnectionConfig, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, ObjectKind, QueryResult,
-    TableInfo, TableKind, TableStats, TriggerInfo, Value,
+    TableColumns, TableInfo, TableKind, TableStats, TriggerInfo, Value,
 };
 
 /// `format('%I.%I', schema, name)::regclass`, for catalog queries.
@@ -208,6 +208,24 @@ impl Database for Postgres {
                 comment: tm_core::comment(row.get(5)),
             })
             .collect())
+    }
+
+    /// The tables and views `tables` lists.
+    fn all_columns(&self) -> Result<Option<Vec<TableColumns>>> {
+        let mut client = self.client.lock().unwrap();
+        let rows = client.query(
+            "SELECT n.nspname::text, c.relname::text, a.attname::text, format_type(a.atttypid, a.atttypmod) \
+             FROM pg_attribute a \
+             JOIN pg_class c ON c.oid = a.attrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND c.relispartition IS NOT TRUE \
+               AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension') \
+               AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%' \
+               AND a.attnum > 0 AND NOT a.attisdropped \
+             ORDER BY n.nspname, c.relname, a.attnum",
+            &[],
+        )?;
+        Ok(Some(tm_core::group_columns(rows.iter().map(|row| (Some(row.get(0)), row.get(1), row.get(2), row.get(3))))))
     }
 
     fn indexes(&self, table: &TableInfo) -> Result<Vec<IndexInfo>> {

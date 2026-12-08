@@ -10,7 +10,7 @@ use mysql::{
 };
 use tm_core::{
     ColumnInfo, ConnectionConfig, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, ObjectKind, QueryResult,
-    TableInfo, TableKind, TableStats, TriggerInfo, Value,
+    TableColumns, TableInfo, TableKind, TableStats, TriggerInfo, Value,
 };
 
 /// `character_set` of binary columns (BLOB, VARBINARY, BINARY).
@@ -167,6 +167,17 @@ impl Database for Mysql {
                 comment: tm_core::comment(comment),
             })
             .collect())
+    }
+
+    /// The current database's, as `tables` lists them.
+    fn all_columns(&self) -> Result<Option<Vec<TableColumns>>> {
+        let mut conn = self.conn.lock().unwrap();
+        let rows: Vec<(String, String, String)> = conn.query(
+            "SELECT CAST(TABLE_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR) \
+             FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
+             ORDER BY TABLE_NAME, ORDINAL_POSITION",
+        )?;
+        Ok(Some(tm_core::group_columns(rows.into_iter().map(|(table, name, data_type)| (None, table, name, data_type)))))
     }
 
     fn indexes(&self, table: &TableInfo) -> Result<Vec<IndexInfo>> {

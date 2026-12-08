@@ -5,8 +5,8 @@ use std::{sync::Mutex, time::Instant};
 use anyhow::{Context as _, Result};
 use rusqlite::{Connection, types::ValueRef};
 use tm_core::{
-    ColumnInfo, Database, Dialect, ForeignKey, IndexInfo, QueryResult, TableInfo, TableKind, TableStats, TriggerInfo,
-    Value,
+    ColumnInfo, Database, Dialect, ForeignKey, IndexInfo, QueryResult, TableColumns, TableInfo, TableKind, TableStats,
+    TriggerInfo, Value,
 };
 
 pub struct Sqlite {
@@ -129,6 +129,19 @@ impl Database for Sqlite {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(columns)
+    }
+
+    fn all_columns(&self) -> Result<Option<Vec<TableColumns>>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT m.name, p.name, p.type FROM sqlite_master m JOIN pragma_table_info(m.name) p \
+             WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite_%' \
+             ORDER BY m.name, p.cid",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(tm_core::group_columns(rows.into_iter().map(|(table, name, data_type)| (None, table, name, data_type)))))
     }
 
     fn indexes(&self, table: &TableInfo) -> Result<Vec<IndexInfo>> {
@@ -348,6 +361,29 @@ pub fn server_error(err: &(dyn std::error::Error + 'static)) -> Option<tm_core::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_tables_columns_in_one_request() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE b (id INTEGER, label TEXT); CREATE TABLE a (x REAL); CREATE VIEW v AS SELECT label FROM b",
+        )
+        .unwrap();
+        let interrupt = conn.get_interrupt_handle();
+        let db = Sqlite { conn: Mutex::new(conn), interrupt };
+        let lists = db.all_columns().unwrap().unwrap();
+        let tables: Vec<(&str, &[(String, String)])> =
+            lists.iter().map(|list| (list.table.as_str(), list.columns.as_slice())).collect();
+        let col = |name: &str, data_type: &str| (name.to_string(), data_type.to_string());
+        assert_eq!(
+            tables,
+            [
+                ("a", &[col("x", "REAL")][..]),
+                ("b", &[col("id", "INTEGER"), col("label", "TEXT")][..]),
+                ("v", &[col("label", "TEXT")][..]),
+            ]
+        );
+    }
 
     #[test]
     fn sqlites_refusals_read_as_it_said_them() {

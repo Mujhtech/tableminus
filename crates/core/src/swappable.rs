@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use anyhow::Result;
 
 use crate::{
-    ColumnInfo, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, QueryResult, TableInfo, TableStats,
+    ColumnInfo, Database, TableColumns, Dialect, ForeignKey, IndexInfo, ObjectInfo, QueryResult, TableInfo, TableStats,
     TableStructure, TriggerInfo, Value,
 };
 
@@ -40,6 +40,9 @@ impl Database for Swappable {
     }
     fn columns(&self, table: &TableInfo) -> Result<Vec<ColumnInfo>> {
         self.current().columns(table)
+    }
+    fn all_columns(&self) -> Result<Option<Vec<TableColumns>>> {
+        self.current().all_columns()
     }
     fn indexes(&self, table: &TableInfo) -> Result<Vec<IndexInfo>> {
         self.current().indexes(table)

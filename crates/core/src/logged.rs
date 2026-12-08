@@ -12,7 +12,7 @@ use std::{
 use anyhow::Result;
 
 use crate::{
-    ColumnInfo, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, QueryResult, TableInfo,
+    ColumnInfo, Database, TableColumns, Dialect, ForeignKey, IndexInfo, ObjectInfo, QueryResult, TableInfo,
     TableStats, TableStructure, TriggerInfo, Value,
 };
 
@@ -209,6 +209,9 @@ impl Database for Logged {
     }
     fn columns(&self, table: &TableInfo) -> Result<Vec<ColumnInfo>> {
         self.log(|| format!("-- columns of {}", table.display_name()), || self.db.columns(table))
+    }
+    fn all_columns(&self) -> Result<Option<Vec<TableColumns>>> {
+        self.log(|| "-- columns of every table".into(), || self.db.all_columns())
     }
     fn indexes(&self, table: &TableInfo) -> Result<Vec<IndexInfo>> {
         self.log(|| format!("-- indexes of {}", table.display_name()), || self.db.indexes(table))

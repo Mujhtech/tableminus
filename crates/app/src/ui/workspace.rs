@@ -1541,6 +1541,18 @@ impl Workspace {
         let db = self.db.clone();
         let tables = self.tables.clone();
         let task = cx.background_spawn(async move {
+            // In one request where the engine answers so, else table by table.
+            if let Ok(Some(lists)) = db.all_columns() {
+                let mut columns: std::collections::HashMap<_, _> =
+                    lists.into_iter().map(|list| ((list.schema, list.table), list.columns)).collect();
+                return tables
+                    .into_iter()
+                    .map(|table| {
+                        let columns = columns.remove(&(table.schema.clone(), table.name.clone())).unwrap_or_default();
+                        SchemaTable { table, columns }
+                    })
+                    .collect();
+            }
             tables
                 .into_iter()
                 .take(MAX_TABLES)
