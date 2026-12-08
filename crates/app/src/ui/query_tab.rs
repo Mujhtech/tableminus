@@ -1261,6 +1261,17 @@ impl Render for QueryTab {
             .key_context("QueryTab")
             .track_focus(&self.focus_handle)
             .size_full()
+            // Enter accepts a suggestion, but the completion menu lets the key
+            // go on and the editor would add a line after it too: hand Enter
+            // to the menu here, and stop it where the menu took it.
+            .capture_action(cx.listener(|this, enter: &gpui_kit::component::input::Enter, window, cx| {
+                let taken = this.editor.update(cx, |editor, cx| {
+                    editor.route_overlay_action(Box::new(enter.clone()), window, cx)
+                });
+                if taken {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &RunCurrent, window, cx| this.run(false, window, cx)))
             .on_action(cx.listener(|this, _: &RunAll, window, cx| this.run(true, window, cx)))
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| this.format(window, cx)))
