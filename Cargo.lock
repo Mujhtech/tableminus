@@ -9104,6 +9104,7 @@ dependencies = [
  "tm-connect",
  "tm-core",
  "tm-diagram",
+ "tm-disposable",
  "tm-dump",
  "tm-edit",
  "tm-export",

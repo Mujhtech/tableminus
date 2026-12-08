@@ -14,6 +14,10 @@ use crate::themes::{self, Palette, Syntax};
 pub struct AppState {
     pub store: Arc<Store>,
     pub settings: Settings,
+    /// Counts the changes to saved connections made away from the
+    /// connection list (a disposable database made or swept), which lists
+    /// them again when it changes.
+    pub connections: u64,
 }
 
 impl Global for AppState {}
@@ -23,7 +27,7 @@ impl AppState {
         let store = Arc::new(Store::open_default());
         let settings = store.settings();
         apply_connections(&settings);
-        cx.set_global(AppState { store, settings });
+        cx.set_global(AppState { store, settings, connections: 0 });
     }
 
     pub fn store(cx: &App) -> Arc<Store> {
@@ -32,6 +36,12 @@ impl AppState {
 
     pub fn settings(cx: &App) -> Settings {
         cx.global::<AppState>().settings.clone()
+    }
+
+    /// Saved connections changed away from the connection list: every list
+    /// reads them again.
+    pub fn connections_changed(cx: &mut App) {
+        cx.global_mut::<AppState>().connections += 1;
     }
 
     /// Save new preferences and apply them to every window.

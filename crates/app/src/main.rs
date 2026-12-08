@@ -1,5 +1,6 @@
 mod agents;
 mod assets;
+mod disposable;
 mod state;
 mod themes;
 mod ui;
@@ -16,6 +17,7 @@ fn main() {
             gpui_kit::init(cx);
             state::AppState::init(cx);
             agents::init(cx);
+            disposable::init(cx);
             state::apply_appearance(None, cx);
             ui::actions::bind_keys(cx);
             ui::picker::bind_keys(cx);

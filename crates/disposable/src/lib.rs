@@ -544,7 +544,7 @@ pub fn time_left(expires: SystemTime, now: SystemTime) -> String {
     match left.as_secs() {
         0 => "expired".into(),
         s if s < 3600 => format!("{} min left", s.div_ceil(60)),
-        s if s < 48 * 3600 => format!("{} h left", s / 3600),
+        s if s < 48 * 3600 => format!("{} h left", s.div_ceil(3600)),
         s => format!("{} days left", s / (24 * 3600)),
     }
 }
@@ -760,7 +760,7 @@ mod tests {
         let mut config = disposable(1, "c", Some(1_000_000 + 600));
         assert_eq!(time_left(expires_of(&config).unwrap(), now), "10 min left");
         extend(&mut config, Duration::from_secs(24 * 3600), now);
-        assert_eq!(time_left(expires_of(&config).unwrap(), now), "24 h left");
+        assert_eq!(time_left(expires_of(&config).unwrap(), now), "25 h left", "an hour is counted whole");
         assert_eq!(time_left(now + Duration::from_secs(3 * 24 * 3600 + 5), now), "3 days left");
         assert_eq!(time_left(now - Duration::from_secs(1), now), "expired");
         // Expired: counted from now.

@@ -263,6 +263,9 @@ pub struct ConnectionsView {
     drag: super::chrome::WindowDrag,
     /// The connection to go back to, when this screen opens another.
     back: Option<SharedString>,
+    /// The changes made away from the list when it was read
+    /// ([`AppState::connections`]).
+    revision: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -296,6 +299,11 @@ impl ConnectionsView {
                 }
             }),
             cx.observe_global::<AppState>(|this, cx| {
+                let revision = cx.global::<AppState>().connections;
+                if revision != this.revision {
+                    this.revision = revision;
+                    this.refresh(cx);
+                }
                 let settings = AppState::settings(cx);
                 // A folder no longer listed: back to this Mac's.
                 let gone = this.source.as_ref().is_some_and(|source| {
@@ -328,6 +336,7 @@ impl ConnectionsView {
             testing: false,
             folded: AppState::store(cx).ui_state().folded_groups.into_iter().collect(),
             drag: Default::default(),
+            revision: cx.global::<AppState>().connections,
             _subscriptions: subscriptions,
         }
     }
@@ -351,6 +360,7 @@ impl ConnectionsView {
     pub(super) fn run_dev_step(&mut self, step: &str, window: &mut Window, cx: &mut Context<Self>) {
         match step {
             "picker" => self.open_picker(window, cx),
+            "disposable" => self.new_disposable(window, cx),
             // `source:NAME`: the folder of connections named NAME, or
             // this Mac's for any other.
             _ if step.starts_with("source:") => {
@@ -626,6 +636,12 @@ impl ConnectionsView {
                 config.options.insert(key.to_string(), "true".into());
             }
         }
+        // A disposable database's container and expiry outlast any edit.
+        for key in tm_disposable::OPTIONS {
+            if let Some(value) = form.base.options.get(key).filter(|_| form.driver == form.base.driver) {
+                config.options.insert(key.to_string(), value.clone());
+            }
+        }
         // A password inside a URI goes to the keychain like any other.
         config.secure_uri();
         let tunnels = !form.driver.is_file_based() && !form.driver.is_cloud_api();
@@ -761,6 +777,11 @@ impl ConnectionsView {
     }
 
     fn delete(&mut self, id: u64, cx: &mut Context<Self>) {
+        // A disposable database goes with its connection.
+        if let Some(config) = self.connections.iter().find(|c| c.id == id && tm_disposable::container_of(c).is_some()) {
+            let config = config.clone();
+            cx.background_spawn(async move { crate::disposable::remove(&config) }).detach();
+        }
         self.connections.retain(|c| c.id != id);
         if self.selected == Some(id) {
             self.selected = None;
@@ -772,12 +793,26 @@ impl ConnectionsView {
         cx.notify();
     }
 
+    /// Keep a disposable database a day longer.
+    fn keep_longer(&mut self, config: &ConnectionConfig, cx: &mut Context<Self>) {
+        if let Some(saved) = self.connections.iter_mut().find(|c| c.id == config.id) {
+            let day = std::time::Duration::from_secs(24 * 3600);
+            tm_disposable::extend(saved, day, std::time::SystemTime::now());
+            self.persist(cx);
+            cx.notify();
+        }
+    }
+
     fn duplicate(&mut self, config: &ConnectionConfig, window: &mut Window, cx: &mut Context<Self>) {
-        let copy = ConnectionConfig {
+        let mut copy = ConnectionConfig {
             id: tm_store::new_id(),
             name: format!("{} copy", config.name),
             ..config.clone()
         };
+        // A disposable database's container stays the original's.
+        for key in tm_disposable::OPTIONS {
+            copy.options.remove(key);
+        }
         self.connections.push(copy.clone());
         self.persist(cx);
         self.open_form(copy, true, window, cx);
@@ -835,7 +870,11 @@ impl ConnectionsView {
         cx.notify();
         let task = cx.background_spawn({
             let config = config.clone();
-            async move { tm_connect::connect(&config).and_then(|db| db.tables().map(|_| db)) }
+            async move {
+                // A disposable database's container stops when Docker does.
+                crate::disposable::wake(&config)?;
+                tm_connect::connect(&config).and_then(|db| db.tables().map(|_| db))
+            }
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -970,6 +1009,10 @@ impl ConnectionsView {
                             .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx))),
                     )
                     .child(
+                        link("create-disposable", IconName::Container, "New disposable database…".into(), cx)
+                            .on_click(cx.listener(|this, _, window, cx| this.new_disposable(window, cx))),
+                    )
+                    .child(
                         link("open-file", IconName::FolderOpen, "Open a database file…".into(), cx)
                             .on_click(cx.listener(|this, _, window, cx| this.browse_file(None, window, cx))),
                     )
@@ -1005,6 +1048,37 @@ impl ConnectionsView {
         self.selected = None;
         self.form = None;
         cx.notify();
+    }
+
+    /// Saved connections changed away from the list (a disposable database
+    /// made or swept): read them again, keeping the form and the selection.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.connections = AppState::store(cx).connections_in(self.source.as_deref());
+        if self.selected.is_some_and(|id| !self.connections.iter().any(|c| c.id == id)) {
+            self.selected = None;
+        }
+        cx.notify();
+    }
+
+    /// The New Disposable Database dialog. The database made is listed,
+    /// selected and opened.
+    fn new_disposable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        let created = move |config: ConnectionConfig, _: &mut Window, cx: &mut App| {
+            view.update(cx, |this, cx| {
+                if this.source.is_some() {
+                    this.show_source(None, cx);
+                } else {
+                    this.refresh(cx);
+                }
+                this.revision = cx.global::<AppState>().connections;
+                this.folded.remove(tm_disposable::GROUP);
+                this.selected = Some(config.id);
+                this.connect(config, false, cx);
+            })
+            .ok();
+        };
+        super::disposable::open(created, window, cx);
     }
 
     /// List the connections of `source` (None: this Mac's).
@@ -1256,6 +1330,10 @@ impl ConnectionsView {
         let tag = tag_color(config.tag, cx);
         let weak = cx.entity().downgrade();
         let menu_config = config.clone();
+        // A disposable database's time left.
+        let disposable = tm_disposable::container_of(&config).is_some();
+        let now = std::time::SystemTime::now();
+        let left = tm_disposable::expires_of(&config).map(|at| tm_disposable::time_left(at, now));
         h_flex()
             .id(("connection", ix))
             .px_2()
@@ -1296,6 +1374,17 @@ impl ConnectionsView {
             .when(connecting, |d| {
                 d.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Connecting…"))
             })
+            .when_some(left.filter(|_| !connecting), |d, left| {
+                d.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(Icon::new(IconName::Timer).xsmall())
+                        .child(left),
+                )
+            })
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.selected = Some(id);
                 if event.click_count() >= 2 {
@@ -1310,14 +1399,22 @@ impl ConnectionsView {
                         weak.update(cx, |this, cx| action(this, &config, window, cx)).ok();
                     })
                 };
-                menu.item(item("Connect", |this, config, _, cx| this.connect(config.clone(), false, cx)))
+                let menu = menu
+                    .item(item("Connect", |this, config, _, cx| this.connect(config.clone(), false, cx)))
                     .item(item("Edit…", |this, config, window, cx| this.open_form(config.clone(), true, window, cx)))
                     .item(item("Duplicate", |this, config, window, cx| this.duplicate(config, window, cx)))
                     .item(item("Copy Address", |_, config, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(config.subtitle()))
+                    }));
+                let menu = if disposable {
+                    menu.item(item("Copy URL", |_, config, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(tm_disposable::url(config)))
                     }))
-                    .separator()
-                    .item(item("Delete", |this, config, _, cx| this.delete(config.id, cx)))
+                    .item(item("Keep One More Day", |this, config, _, cx| this.keep_longer(config, cx)))
+                } else {
+                    menu
+                };
+                menu.separator().item(item("Delete", |this, config, _, cx| this.delete(config.id, cx)))
             })
     }
 

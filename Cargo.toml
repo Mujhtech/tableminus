@@ -48,6 +48,7 @@ tm-dump = { path = "crates/dump" }
 tm-migrate = { path = "crates/migrate" }
 tm-mcp = { path = "crates/mcp" }
 tm-diagram = { path = "crates/diagram" }
+tm-disposable = { path = "crates/disposable" }
 tm-sql = { path = "crates/sql" }
 tm-ssh = { path = "crates/ssh" }
 tm-store = { path = "crates/store" }
