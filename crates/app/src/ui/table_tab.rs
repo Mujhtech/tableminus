@@ -151,7 +151,8 @@ impl TableTab {
             )
             .col_movable(false)
             .cell_selectable(true);
-            super::grid::follow_row_numbers(state, cx)
+            let state = super::grid::follow_row_numbers(state, cx);
+            super::grid::pick_rows(state, cx)
         });
         let structure = cx.new(|cx| StructureView::new(db.clone(), table.clone(), window, cx));
         let dialect = db.dialect();
@@ -643,14 +644,6 @@ impl TableTab {
         self.data.read(cx).target_data_cell()
     }
 
-    fn target_row(&self, cx: &App) -> Option<usize> {
-        let state = self.data.read(cx);
-        state
-            .right_clicked_row()
-            .or_else(|| state.selected_row())
-            .or_else(|| self.target_cell(cx).map(|(row, _)| row))
-    }
-
     fn set_target(&mut self, cell: Cell, cx: &mut Context<Self>) {
         let Some((row, col)) = self.target_cell(cx) else {
             return;
@@ -698,27 +691,33 @@ impl TableTab {
         });
     }
 
+    /// A copy of each row picked, or of the one row.
     fn duplicate_row(&mut self, cx: &mut Context<Self>) {
-        let Some(row) = self.target_row(cx) else {
-            return;
-        };
+        let rows = self.data.read(cx).target_rows();
         let primary_key = self.primary_key();
         self.data.update(cx, |state, cx| {
             let grid = state.delegate_mut();
-            // Keys are left to their defaults so the copy gets a new one.
-            let cells: Vec<Cell> = (0..grid.columns.len())
-                .map(|col| {
-                    if primary_key.contains(&grid.columns[col]) {
-                        Cell::Default
-                    } else {
-                        grid.current(row, col).map(Cell::Value).unwrap_or(Cell::Default)
-                    }
-                })
-                .collect();
-            let Some(changes) = &mut grid.changes else {
+            let mut new_row = None;
+            for row in rows {
+                // Keys are left to their defaults so the copy gets a new one.
+                let cells: Vec<Cell> = (0..grid.columns.len())
+                    .map(|col| {
+                        if primary_key.contains(&grid.columns[col]) {
+                            Cell::Default
+                        } else {
+                            grid.current(row, col).map(Cell::Value).unwrap_or(Cell::Default)
+                        }
+                    })
+                    .collect();
+                let Some(changes) = &mut grid.changes else {
+                    return;
+                };
+                new_row = Some(changes.insert_values(cells));
+            }
+            let Some(new_row) = new_row else {
                 return;
             };
-            let new_row = changes.insert_values(cells);
+            grid.unpick();
             state.refresh(cx);
             state.scroll_to_row(new_row, cx);
             state.set_selected_row(new_row, cx);
@@ -730,13 +729,20 @@ impl TableTab {
             self.structure.update(cx, |view, cx| view.delete(window, cx));
             return;
         }
-        let Some(row) = self.target_row(cx) else {
+        let rows = self.data.read(cx).target_rows();
+        if rows.is_empty() {
             return;
-        };
+        }
         self.data.update(cx, |state, cx| {
-            if let Some(changes) = &mut state.delegate_mut().changes {
-                changes.delete(row);
+            let grid = state.delegate_mut();
+            if let Some(changes) = &mut grid.changes {
+                // From the last: a new row deleted takes its place away.
+                for &row in rows.iter().rev() {
+                    changes.delete(row);
+                }
             }
+            // Shown struck through, not picked.
+            grid.unpick();
             state.refresh(cx);
             cx.notify();
         });
@@ -797,10 +803,11 @@ impl TableTab {
     }
 
     fn copy_rows(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.target_row(cx) else {
+        let rows = self.data.read(cx).target_rows();
+        if rows.is_empty() {
             return;
-        };
-        let source = self.export_source(Some(vec![row]), cx);
+        }
+        let source = self.export_source(Some(rows), cx);
         export::copy(&source, format, window, cx);
     }
 

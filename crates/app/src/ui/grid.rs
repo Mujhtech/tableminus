@@ -15,7 +15,7 @@ use gpui_kit::{
         input::{Input, InputEvent, InputState},
         v_flex,
         menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
-        table::{Column, DataTable, TableDelegate, TableState},
+        table::{Column, DataTable, TableDelegate, TableEvent, TableState},
     },
     prelude::FluentBuilder as _,
     *,
@@ -228,6 +228,14 @@ pub struct ResultGrid {
     numbers: bool,
     /// The number before the first row's: a table page's offset.
     pub first_row: usize,
+    /// Rows picked together by ⌘- and ⇧-clicks (see [`pick_rows`]); empty
+    /// while one row or cell is selected the table's own way.
+    picked: std::collections::BTreeSet<usize>,
+    /// The picked row the table holds as its selected one, the row clicked
+    /// last: the table moving its selection anywhere else ends the group.
+    picked_at: Option<usize>,
+    /// Where a ⇧-click's range starts: the row clicked last.
+    anchor: Option<usize>,
 }
 
 /// Number a grid's rows while Preferences → Table say so, and follow them
@@ -249,6 +257,24 @@ pub fn follow_row_numbers(
     }
     apply(&mut state, cx);
     cx.observe_global::<AppState>(apply).detach();
+    state
+}
+
+/// Let ⌘-clicks pick rows one by one and ⇧-clicks a run of them, as in
+/// TablePlus. A plain click, or the keys moving the selection, starts again.
+pub fn pick_rows(state: TableState<ResultGrid>, cx: &mut Context<TableState<ResultGrid>>) -> TableState<ResultGrid> {
+    cx.subscribe_self(|state: &mut TableState<ResultGrid>, event: &TableEvent, cx| {
+        let grid = state.delegate_mut();
+        let ends = match event {
+            TableEvent::SelectRow(row) => grid.picked_at != Some(*row),
+            TableEvent::SelectCell(..) | TableEvent::SelectColumn(_) | TableEvent::ClearSelection => true,
+            _ => false,
+        };
+        if ends && grid.unpick() {
+            cx.notify();
+        }
+    })
+    .detach();
     state
 }
 
@@ -309,12 +335,33 @@ impl ResultGrid {
             menu_cell: Default::default(),
             numbers: false,
             first_row: 0,
+            picked: Default::default(),
+            picked_at: None,
+            anchor: None,
         }
     }
 
     /// Where the data's columns start in the table: after the numbers.
     fn lead(&self) -> usize {
         self.numbers as usize
+    }
+
+    /// The rows picked by ⌘- and ⇧-clicks, in order; none unless two or
+    /// more are.
+    pub fn picked_rows(&self) -> Vec<usize> {
+        if self.picked.len() > 1 { self.picked.iter().copied().collect() } else { Vec::new() }
+    }
+
+    pub fn is_picked(&self, row: usize) -> bool {
+        self.picked.len() > 1 && self.picked.contains(&row)
+    }
+
+    /// Forget the rows picked; whether there were any.
+    pub fn unpick(&mut self) -> bool {
+        self.picked_at = None;
+        let had = !self.picked.is_empty();
+        self.picked.clear();
+        had
     }
 
     /// The table's column of row numbers.
@@ -582,6 +629,8 @@ impl ResultGrid {
             self.sort = None;
         }
         self.generation += 1;
+        self.unpick();
+        self.anchor = None;
         self.columns = result.columns;
         self.update_shown();
         self.rows = result.rows;
@@ -621,6 +670,8 @@ impl ResultGrid {
     /// as the table holds those) and the rows their sort.
     pub fn replace_rows(&mut self, rows: Vec<Vec<Value>>) {
         self.generation += 1;
+        self.unpick();
+        self.anchor = None;
         self.rows = rows;
         self.load_order.clear();
         self.editing = None;
@@ -850,6 +901,8 @@ impl ResultGrid {
         sort_rows(&mut grid.rows, &mut grid.load_order, order);
         // Row 3 is another row now.
         grid.generation += 1;
+        grid.unpick();
+        grid.anchor = None;
         cx.notify();
     }
 
@@ -1030,9 +1083,45 @@ impl TableDelegate for ResultGrid {
         // Pending rows in yellow, as in TablePlus: a new row all over, an
         // edited one faintly (its changed cells stronger).
         let pending = cx.theme().warning;
+        // Picked rows look selected, as the table draws its own selected
+        // one (the row clicked last); under the cells, over the stripes.
+        let picked = self.is_picked(row_ix) && self.picked_at != Some(row_ix);
+        let selected = if cx.theme().list.active_highlight {
+            cx.theme().tokens.table_active
+        } else {
+            cx.theme().tokens.accent
+        };
         div()
             .id(("row", row_ix))
             .group(ROW_GROUP)
+            .when(!filler, |d| {
+                d.capture_any_mouse_down(cx.listener(move |state, event: &MouseDownEvent, window, cx| {
+                    if event.button != MouseButton::Left {
+                        return;
+                    }
+                    let (toggle, range) = (event.modifiers.secondary(cx), event.modifiers.shift);
+                    if !toggle && !range {
+                        // A plain click: one row (or cell) again, and the
+                        // start of the next ⇧-click's run.
+                        let grid = state.delegate_mut();
+                        grid.anchor = Some(row_ix);
+                        if grid.unpick() {
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    // Neither the cell nor the row selects itself.
+                    cx.stop_propagation();
+                    state.pick_row(row_ix, range, cx);
+                    state.focus_handle(cx).focus(window, cx);
+                }))
+            })
+            .when(picked, |d| {
+                // On the table's own background, so a striped or hovered
+                // row looks like the rest.
+                let tint = div().size_full().bg(selected);
+                d.child(div().absolute().top_0().left_0().size_full().bg(cx.theme().table).child(tint))
+            })
             .on_hover(cx.listener(move |state, hovered: &bool, _, cx| {
                 let grid = state.delegate_mut();
                 let was = grid.hovered_row;
@@ -1154,7 +1243,11 @@ impl TableDelegate for ResultGrid {
                         return menu;
                     };
                     state.update(cx, |state, cx| {
-                        state.select_data_cell(row_ix, col_ix, cx);
+                        // On a picked row the menu is for all of them: they
+                        // stay picked.
+                        if !state.delegate().is_picked(row_ix) {
+                            state.select_data_cell(row_ix, col_ix, cx);
+                        }
                         // Its actions go to the grid, wherever focus was.
                         let menu = menu.action_context(state.focus_handle(cx));
                         state.delegate_mut().context_menu(row_ix, menu, window, cx)
@@ -1166,18 +1259,23 @@ impl TableDelegate for ResultGrid {
 
     fn context_menu(
         &mut self,
-        _row_ix: usize,
+        row_ix: usize,
         menu: PopupMenu,
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
+        // Opened on a picked row, the row actions are for every one picked.
+        let rows = match self.is_picked(row_ix) {
+            true => format!("{} Rows", self.picked.len()),
+            false => "Row".to_string(),
+        };
         let menu = if self.is_editable() {
             menu.menu("Set NULL", Box::new(SetNull))
                 .menu("Set Empty String", Box::new(SetEmpty))
                 .menu("Set DEFAULT", Box::new(SetDefault))
                 .separator()
-                .menu("Duplicate Row", Box::new(DuplicateRow))
-                .menu("Delete Row", Box::new(DeleteRows))
+                .menu(format!("Duplicate {rows}"), Box::new(DuplicateRow))
+                .menu(format!("Delete {rows}"), Box::new(DeleteRows))
                 .separator()
         } else {
             menu
@@ -1194,9 +1292,9 @@ impl TableDelegate for ResultGrid {
         let editable = self.is_editable();
         menu.menu("Copy", Box::new(gpui_kit::component::input::Copy))
             .when(editable, |menu| menu.menu("Paste", Box::new(gpui_kit::component::input::Paste)))
-            .menu("Copy Row as TSV", Box::new(CopyRowsTsv))
-            .menu("Copy Row as JSON", Box::new(CopyRowsJson))
-            .menu("Copy Row as SQL INSERT", Box::new(CopyRowsSql))
+            .menu(format!("Copy {rows} as TSV"), Box::new(CopyRowsTsv))
+            .menu(format!("Copy {rows} as JSON"), Box::new(CopyRowsJson))
+            .menu(format!("Copy {rows} as SQL INSERT"), Box::new(CopyRowsSql))
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
@@ -1277,6 +1375,13 @@ pub trait DataCells {
     fn target_data_cell(&self) -> Option<(usize, usize)>;
     /// Select the data's cell, when its column shows.
     fn select_data_cell(&mut self, row: usize, col: usize, cx: &mut Context<TableState<ResultGrid>>);
+    /// Pick `row` with the others (a ⌘-click), or the run of rows from the
+    /// last one clicked to it (`range`, a ⇧-click).
+    fn pick_row(&mut self, row: usize, range: bool, cx: &mut Context<TableState<ResultGrid>>);
+    /// The rows an action on rows is for: those picked, unless its menu
+    /// opened on a row apart from them; else the row right-clicked or
+    /// selected, or the one holding the cell right-clicked or selected.
+    fn target_rows(&self) -> Vec<usize>;
 }
 
 impl DataCells for TableState<ResultGrid> {
@@ -1294,12 +1399,60 @@ impl DataCells for TableState<ResultGrid> {
             self.set_selected_cell(row, col, cx);
         }
     }
+
+    fn pick_row(&mut self, row: usize, range: bool, cx: &mut Context<TableState<ResultGrid>>) {
+        // The row selected, or holding the selected cell, is the first.
+        let current = self.selected_row().or_else(|| self.selected_cell().map(|(row, _)| row));
+        let grid = self.delegate_mut();
+        if range {
+            let anchor = grid.anchor.or(current).unwrap_or(row);
+            grid.anchor = Some(anchor);
+            grid.picked = (anchor.min(row)..=anchor.max(row)).collect();
+        } else {
+            if grid.picked.is_empty() {
+                grid.picked.extend(current);
+            }
+            if !grid.picked.remove(&row) {
+                grid.picked.insert(row);
+            }
+            grid.anchor = Some(row);
+        }
+        // The table's own selection stays on the row clicked, or on one
+        // still picked.
+        let keep = match grid.picked.contains(&row) {
+            true => Some(row),
+            false => grid.picked.last().copied(),
+        };
+        grid.picked_at = keep;
+        match keep {
+            Some(keep) => self.set_selected_row(keep, cx),
+            None => self.clear_selection(cx),
+        }
+        cx.notify();
+    }
+
+    fn target_rows(&self) -> Vec<usize> {
+        let picked = self.delegate().picked_rows();
+        match self.right_clicked_row() {
+            Some(row) if !picked.contains(&row) => vec![row],
+            _ if !picked.is_empty() => picked,
+            _ => {
+                let cell = self.target_data_cell().map(|(row, _)| row);
+                self.selected_row().or(cell).into_iter().collect()
+            }
+        }
+    }
 }
 
 /// ⌘C in `grid`: the cell right-clicked or selected, as its whole value.
-/// Returns false when no cell is, so the caller can copy a selected row.
+/// Returns false when no cell is, or rows are picked, so the caller can
+/// copy the rows.
 pub fn copy_cell(grid: &Entity<TableState<ResultGrid>>, cx: &mut App) -> bool {
     let state = grid.read(cx);
+    // Rows picked are copied whole.
+    if !state.delegate().picked_rows().is_empty() {
+        return false;
+    }
     let Some((row, col)) = state.target_data_cell() else {
         return false;
     };

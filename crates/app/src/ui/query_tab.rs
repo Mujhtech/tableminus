@@ -38,7 +38,7 @@ use super::{
     actions::*,
     completion::{SharedSchema, SqlCompletions},
     export::{self, ExportSource},
-    grid::ResultGrid,
+    grid::{DataCells as _, ResultGrid},
     guard::Guard,
     inspector::{Inspector, Subject},
 };
@@ -598,7 +598,8 @@ impl QueryTab {
                         let mut grid = ResultGrid::new();
                         grid.set_result(result, false);
                         let state = TableState::new(grid, window, cx).col_movable(false).cell_selectable(true);
-                        super::grid::follow_row_numbers(state, cx)
+                        let state = super::grid::follow_row_numbers(state, cx);
+                        super::grid::pick_rows(state, cx)
                     });
                     results.push(ResultView {
                         title: format!("{} · {}", first_words(&statement), rows_text(rows, more)).into(),
@@ -808,16 +809,11 @@ impl QueryTab {
         let Some(grid) = self.active_grid() else {
             return;
         };
-        let state = grid.read(cx);
-        let row = state
-            .right_clicked_row()
-            .or_else(|| state.selected_row())
-            .or_else(|| state.right_clicked_cell().map(|(r, _)| r))
-            .or_else(|| state.selected_cell().map(|(r, _)| r));
-        let Some(row) = row else {
+        let rows = grid.read(cx).target_rows();
+        if rows.is_empty() {
             return;
-        };
-        if let Some(source) = self.export_source(Some(vec![row]), cx) {
+        }
+        if let Some(source) = self.export_source(Some(rows), cx) {
             export::copy(&source, format, window, cx);
         }
     }
