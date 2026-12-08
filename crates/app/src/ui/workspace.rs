@@ -1534,6 +1534,7 @@ impl Workspace {
             .map(|table| SchemaTable {
                 table: table.clone(),
                 columns: vec![],
+                foreign_keys: vec![],
             })
             .collect();
         *self.schema.borrow_mut() = Arc::new(tables_only);
@@ -1541,6 +1542,13 @@ impl Workspace {
         let db = self.db.clone();
         let tables = self.tables.clone();
         let task = cx.background_spawn(async move {
+            // Foreign keys, for join conditions, only where they come at
+            // once: a request a table would be too many.
+            let mut keys: std::collections::HashMap<_, Vec<_>> = std::collections::HashMap::new();
+            for (table, key) in db.all_foreign_keys().ok().flatten().unwrap_or_default() {
+                keys.entry((table.schema, table.name)).or_default().push(key);
+            }
+            let mut keys_of = |table: &TableInfo| keys.remove(&(table.schema.clone(), table.name.clone())).unwrap_or_default();
             // In one request where the engine answers so, else table by table.
             if let Ok(Some(lists)) = db.all_columns() {
                 let mut columns: std::collections::HashMap<_, _> =
@@ -1549,7 +1557,8 @@ impl Workspace {
                     .into_iter()
                     .map(|table| {
                         let columns = columns.remove(&(table.schema.clone(), table.name.clone())).unwrap_or_default();
-                        SchemaTable { table, columns }
+                        let foreign_keys = keys_of(&table);
+                        SchemaTable { table, columns, foreign_keys }
                     })
                     .collect();
             }
@@ -1563,7 +1572,8 @@ impl Workspace {
                         .into_iter()
                         .map(|c| (c.name, c.data_type))
                         .collect();
-                    SchemaTable { table, columns }
+                    let foreign_keys = keys_of(&table);
+                    SchemaTable { table, columns, foreign_keys }
                 })
                 .collect::<Vec<_>>()
         });

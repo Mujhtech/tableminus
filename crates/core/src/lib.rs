@@ -239,6 +239,12 @@ pub trait Database: Send + Sync {
         Ok(None)
     }
 
+    /// Every table's foreign keys in one request, for autocomplete's join
+    /// conditions; `None` where the engine can't give them so.
+    fn all_foreign_keys(&self) -> Result<Option<Vec<(TableInfo, ForeignKey)>>> {
+        Ok(None)
+    }
+
     /// Indexes, primary key included.
     fn indexes(&self, _table: &TableInfo) -> Result<Vec<IndexInfo>> {
         Ok(vec![])

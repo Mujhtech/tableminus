@@ -213,6 +213,9 @@ impl Database for Logged {
     fn all_columns(&self) -> Result<Option<Vec<TableColumns>>> {
         self.log(|| "-- columns of every table".into(), || self.db.all_columns())
     }
+    fn all_foreign_keys(&self) -> Result<Option<Vec<(TableInfo, ForeignKey)>>> {
+        self.log(|| "-- foreign keys of every table".into(), || self.db.all_foreign_keys())
+    }
     fn indexes(&self, table: &TableInfo) -> Result<Vec<IndexInfo>> {
         self.log(|| format!("-- indexes of {}", table.display_name()), || self.db.indexes(table))
     }

@@ -180,6 +180,39 @@ impl Database for Mysql {
         Ok(Some(tm_core::group_columns(rows.into_iter().map(|(table, name, data_type)| (None, table, name, data_type)))))
     }
 
+    /// The current database's tables', as `tables` lists them.
+    fn all_foreign_keys(&self) -> Result<Option<Vec<(TableInfo, ForeignKey)>>> {
+        let mut conn = self.conn.lock().unwrap();
+        let rows: Vec<(String, String, String, Option<String>, String, String)> = conn.query(
+            "SELECT CAST(TABLE_NAME AS CHAR), CAST(CONSTRAINT_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR), \
+                    CAST(IF(REFERENCED_TABLE_SCHEMA = DATABASE(), NULL, REFERENCED_TABLE_SCHEMA) AS CHAR), \
+                    CAST(REFERENCED_TABLE_NAME AS CHAR), CAST(REFERENCED_COLUMN_NAME AS CHAR) \
+             FROM information_schema.KEY_COLUMN_USAGE \
+             WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL \
+             ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION",
+        )?;
+        let mut keys: Vec<(TableInfo, ForeignKey)> = Vec::new();
+        // A key's columns, wherever its rows came (names may sort without case).
+        let mut at: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+        for (table, name, column, ref_schema, ref_table, ref_column) in rows {
+            let ix = *at.entry((table.clone(), name.clone())).or_insert_with(|| {
+                let key = ForeignKey {
+                    name,
+                    columns: vec![],
+                    ref_table: TableInfo { schema: ref_schema, ..TableInfo::new(ref_table) },
+                    ref_columns: vec![],
+                    on_update: None,
+                    on_delete: None,
+                };
+                keys.push((TableInfo::new(table), key));
+                keys.len() - 1
+            });
+            keys[ix].1.columns.push(column);
+            keys[ix].1.ref_columns.push(ref_column);
+        }
+        Ok(Some(keys))
+    }
+
     fn indexes(&self, table: &TableInfo) -> Result<Vec<IndexInfo>> {
         let mut conn = self.conn.lock().unwrap();
         let rows: Vec<(String, i64, String)> = conn.exec(

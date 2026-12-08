@@ -3,6 +3,8 @@
 //!
 //! - after `alias.` or `table.`: that table's columns;
 //! - after `FROM`, `JOIN`, `UPDATE`, `INTO`, `TABLE`: tables;
+//! - after `JOIN table ON`: conditions joining it to the tables before it,
+//!   from their foreign keys, or from names like `customer_id`;
 //! - elsewhere: columns of the tables the statement uses, then tables and
 //!   keywords.
 //!
@@ -13,7 +15,7 @@
 
 use std::ops::Range;
 
-use tm_core::{Dialect, TableInfo, TableKind};
+use tm_core::{Dialect, ForeignKey, TableInfo, TableKind};
 
 use crate::{KEYWORDS, MONGO_METHODS, MONGO_OPERATORS, REDIS_COMMANDS, Statements};
 
@@ -23,6 +25,9 @@ pub struct SchemaTable {
     pub table: TableInfo,
     /// Column names with their types.
     pub columns: Vec<(String, String)>,
+    /// Its foreign keys, for join conditions; none where the engine
+    /// couldn't list them at once.
+    pub foreign_keys: Vec<ForeignKey>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +36,8 @@ pub enum SuggestionKind {
     Table,
     View,
     Keyword,
+    /// A join condition: `c.id = o.customer_id`.
+    Join,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,6 +292,21 @@ fn suggest(
         };
     }
 
+    // After `JOIN table ON`: how it joins the tables before it, first.
+    if let Some((joined, others)) = joining(&before, schema) {
+        for condition in join_conditions(joined, &others, dialect) {
+            if let Some(fit) = fits(&condition.label) {
+                items.push((fit, condition));
+            }
+        }
+        if prefix.is_empty() {
+            return Completions {
+                replace: word_start..offset,
+                items: ranked(items),
+            };
+        }
+    }
+
     if prefix.is_empty() && !invoked {
         return empty;
     }
@@ -336,17 +358,145 @@ fn ranked(mut items: Vec<(Fit, Suggestion)>) -> Vec<Suggestion> {
 }
 
 /// Whether a space typed before `offset` should open the menu: after FROM,
-/// JOIN, UPDATE or INTO, or a comma in a FROM list, a table comes next.
-/// (Not after TABLE, where a new table is as likely to be named.)
-pub fn wants_table_at(sql: &str, offset: usize, dialect: Dialect) -> bool {
+/// JOIN, UPDATE or INTO, or a comma in a FROM list, a table comes next;
+/// after `JOIN table ON`, a condition. (Not after TABLE, where a new table
+/// is as likely to be named.)
+pub fn opens_on_space(sql: &str, offset: usize, dialect: Dialect) -> bool {
     let offset = floor_boundary(sql, offset.min(sql.len()));
     let Some(before) = tokens(&sql[statement_start(sql, offset)..offset], dialect) else {
         return false;
     };
     match before.last() {
+        Some(Token::Ident(word, false)) if word.eq_ignore_ascii_case("ON") => join_on(&before).is_some(),
         Some(Token::Ident(word, false)) => ["FROM", "JOIN", "UPDATE", "INTO"].iter().any(|k| k.eq_ignore_ascii_case(word)),
         Some(Token::Symbol(',')) => wants_table(&before),
         _ => false,
+    }
+}
+
+/// Where `before` ends `JOIN table [AS] [alias] ON`: the index of JOIN.
+fn join_on(before: &[Token]) -> Option<usize> {
+    let [rest @ .., Token::Ident(on, false)] = before else {
+        return None;
+    };
+    if !on.eq_ignore_ascii_case("ON") {
+        return None;
+    }
+    let join = rest
+        .iter()
+        .rposition(|token| matches!(token, Token::Ident(word, false) if word.eq_ignore_ascii_case("JOIN")))?;
+    // Only the table's name, and its alias, between them.
+    let between = &rest[join + 1..];
+    let named = !between.is_empty()
+        && between.len() <= 5
+        && between.iter().all(|token| matches!(token, Token::Ident(..) | Token::Symbol('.')));
+    named.then_some(join)
+}
+
+/// After `JOIN table ON`: that table and its alias, and the tables before
+/// it with theirs.
+#[allow(clippy::type_complexity)]
+fn joining<'a>(before: &[Token], schema: &'a [SchemaTable]) -> Option<((String, &'a SchemaTable), Vec<(String, &'a SchemaTable)>)> {
+    let join = join_on(before)?;
+    let ((_, name), _) = table_name(before, join + 1)?;
+    let mut tables = referenced_tables(before, schema);
+    let (alias, joined) = tables.pop()?;
+    // An unknown table leaves the last one before it last.
+    if !joined.table.name.eq_ignore_ascii_case(&name) {
+        return None;
+    }
+    let others = tables.into_iter().filter_map(|(alias, table)| Some((alias?, table))).collect();
+    Some(((alias?, joined), others))
+}
+
+/// Conditions joining `joined` to each of `others`: their foreign keys
+/// either way; where none, a column named for the other table (`customer_id`,
+/// `order_customer_id`) to its `id`.
+fn join_conditions(joined: (String, &SchemaTable), others: &[(String, &SchemaTable)], dialect: Dialect) -> Vec<Suggestion> {
+    let (alias, table) = joined;
+    let column = |alias: &str, name: &str| format!("{}.{}", ident(alias, dialect), ident(name, dialect));
+    let condition = |ours: &[String], other: &str, theirs: &[String], detail: &str| {
+        let text = ours
+            .iter()
+            .zip(theirs)
+            .map(|(ours, theirs)| format!("{} = {}", column(&alias, ours), column(other, theirs)))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        Suggestion {
+            label: text.clone(),
+            insert: text,
+            kind: SuggestionKind::Join,
+            detail: Some(detail.into()),
+        }
+    };
+    let mut out: Vec<Suggestion> = Vec::new();
+    for (other_alias, other) in others {
+        let mut keyed = false;
+        for key in table.foreign_keys.iter().filter(|key| same_table(&key.ref_table, &other.table)) {
+            out.push(condition(&key.columns, other_alias, &key.ref_columns, "foreign key"));
+            keyed = true;
+        }
+        for key in other.foreign_keys.iter().filter(|key| same_table(&key.ref_table, &table.table)) {
+            out.push(condition(&key.ref_columns, other_alias, &key.columns, "foreign key"));
+            keyed = true;
+        }
+        if keyed {
+            continue;
+        }
+        if let (Some(ours), Some(id)) = (pointing_at(table, &other.table.name), id_column(other)) {
+            out.push(condition(&[ours], other_alias, &[id], "by name"));
+        }
+        if let (Some(id), Some(theirs)) = (id_column(table), pointing_at(other, &table.table.name)) {
+            out.push(condition(&[id], other_alias, &[theirs], "by name"));
+        }
+    }
+    out.dedup_by(|a, b| a.label == b.label);
+    out
+}
+
+/// The table a foreign key names is `table`: by name, and by schema where
+/// both give one.
+fn same_table(named: &TableInfo, table: &TableInfo) -> bool {
+    named.name == table.name
+        && match (&named.schema, &table.schema) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+}
+
+/// A column of `table` named for `target`: `customer_id`, `customers_id`,
+/// `customerId`, or ending `_customer_id`.
+fn pointing_at(table: &SchemaTable, target: &str) -> Option<String> {
+    let target = target.to_lowercase();
+    let one = singular(&target);
+    let names = [format!("{one}_id"), format!("{target}_id"), format!("{one}id")];
+    let suffix = format!("_{one}_id");
+    table
+        .columns
+        .iter()
+        .map(|(name, _)| name)
+        .find(|name| {
+            let name = name.to_lowercase();
+            names.contains(&name) || name.ends_with(&suffix)
+        })
+        .cloned()
+}
+
+/// `table`'s `id` column, as it's spelt.
+fn id_column(table: &SchemaTable) -> Option<String> {
+    table.columns.iter().map(|(name, _)| name).find(|name| name.eq_ignore_ascii_case("id")).cloned()
+}
+
+/// `customers` → `customer`, `categories` → `category`, `boxes` → `box`.
+fn singular(name: &str) -> String {
+    if let Some(stem) = name.strip_suffix("ies") {
+        format!("{stem}y")
+    } else if let Some(stem) = name.strip_suffix("xes").or_else(|| name.strip_suffix("sses")) {
+        format!("{stem}{}", if name.ends_with("xes") { "x" } else { "ss" })
+    } else if name.ends_with('s') && !name.ends_with("ss") {
+        name[..name.len() - 1].to_string()
+    } else {
+        name.to_string()
     }
 }
 
@@ -638,6 +788,7 @@ mod tests {
         let table = |name: &str, columns: &[&str]| SchemaTable {
             table: TableInfo::new(name),
             columns: columns.iter().map(|c| (c.to_string(), "int".to_string())).collect(),
+            foreign_keys: vec![],
         };
         vec![
             table("customers", &["id", "name", "country"]),
@@ -715,6 +866,40 @@ mod tests {
     }
 
     #[test]
+    fn after_join_on_the_ways_the_tables_join() {
+        let mut schema = schema();
+        // orders.customer_id → customers.id, declared.
+        schema[1].foreign_keys.push(ForeignKey {
+            name: "fk".into(),
+            columns: vec!["customer_id".into()],
+            ref_table: TableInfo::new("customers"),
+            ref_columns: vec!["id".into()],
+            on_update: None,
+            on_delete: None,
+        });
+        let at = |sql_with_cursor: &str| {
+            let offset = sql_with_cursor.find('|').unwrap();
+            let sql = sql_with_cursor.replace('|', "");
+            complete(&mut Statements::default(), &sql, offset, &schema, Dialect::Postgres).items
+        };
+        let items = at("SELECT * FROM orders o JOIN customers c ON |");
+        assert_eq!(items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["c.id = o.customer_id"]);
+        assert_eq!((items[0].kind, items[0].detail.as_deref()), (SuggestionKind::Join, Some("foreign key")));
+        // Without aliases, by the tables' names; the other way, too.
+        let items = at("SELECT * FROM customers JOIN orders ON |");
+        assert_eq!(items[0].label, "orders.customer_id = customers.id");
+        // No key: by name, order_id to orders.id.
+        let items = at("SELECT * FROM orders o JOIN \"Order Items\" AS oi ON |");
+        assert_eq!((items[0].label.as_str(), items[0].detail.as_deref()), ("oi.order_id = o.id", Some("by name")));
+        // Typing narrows them, and columns follow.
+        let labels: Vec<String> = at("SELECT * FROM orders o JOIN customers c ON cu|").into_iter().map(|i| i.label).collect();
+        assert_eq!(&labels[..2], ["customer_id", "customers"]);
+        assert!(labels.contains(&"c.id = o.customer_id".to_string()), "{labels:?}");
+        assert_eq!(singular("categories"), "category");
+        assert_eq!(singular("boxes"), "box");
+    }
+
+    #[test]
     fn asked_for_with_nothing_typed_the_statements_columns_then_tables() {
         let sql = "SELECT * FROM orders WHERE ";
         let items = complete_invoked(&mut Statements::default(), sql, sql.len(), &schema(), Dialect::Postgres).items;
@@ -725,7 +910,9 @@ mod tests {
 
     #[test]
     fn a_space_after_from_or_join_asks_for_a_table() {
-        let at = |sql: &str| wants_table_at(sql, sql.len(), Dialect::Postgres);
+        let at = |sql: &str| opens_on_space(sql, sql.len(), Dialect::Postgres);
+        assert!(at("SELECT * FROM orders o JOIN customers c ON "));
+        assert!(!at("SELECT * FROM orders o JOIN customers c ON c.id = o.customer_id AND x ON "));
         assert!(at("SELECT * FROM "));
         assert!(at("select * from orders o left join "));
         assert!(at("SELECT * FROM a, "));

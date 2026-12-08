@@ -44,6 +44,9 @@ impl Database for Swappable {
     fn all_columns(&self) -> Result<Option<Vec<TableColumns>>> {
         self.current().all_columns()
     }
+    fn all_foreign_keys(&self) -> Result<Option<Vec<(TableInfo, ForeignKey)>>> {
+        self.current().all_foreign_keys()
+    }
     fn indexes(&self, table: &TableInfo) -> Result<Vec<IndexInfo>> {
         self.current().indexes(table)
     }

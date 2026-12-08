@@ -144,6 +144,44 @@ impl Database for Sqlite {
         Ok(Some(tm_core::group_columns(rows.into_iter().map(|(table, name, data_type)| (None, table, name, data_type)))))
     }
 
+    fn all_foreign_keys(&self) -> Result<Option<Vec<(TableInfo, ForeignKey)>>> {
+        let conn = self.conn.lock().unwrap();
+        let rows: Vec<(String, i64, String, String, Option<String>)> = conn
+            .prepare(
+                "SELECT m.name, p.id, p.\"table\", p.\"from\", p.\"to\" \
+                 FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) p \
+                 WHERE m.type = 'table' ORDER BY m.name, p.id, p.seq",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut keys: Vec<(TableInfo, i64, ForeignKey)> = Vec::new();
+        for (table, id, ref_table, from, to) in rows {
+            if !keys.last().is_some_and(|(last, last_id, _)| last.name == table && *last_id == id) {
+                let key = ForeignKey {
+                    name: format!("fk_{table}_{id}"),
+                    columns: vec![],
+                    ref_table: TableInfo::new(ref_table.clone()),
+                    ref_columns: vec![],
+                    on_update: None,
+                    on_delete: None,
+                };
+                keys.push((TableInfo::new(table), id, key));
+            }
+            let key = &mut keys.last_mut().unwrap().2;
+            key.columns.push(from);
+            // No target column means the parent's primary key.
+            let to = match to {
+                Some(to) => to,
+                None => conn
+                    .prepare("SELECT name FROM pragma_table_info(?1) WHERE pk = ?2")?
+                    .query_row(rusqlite::params![ref_table, key.columns.len() as i64], |row| row.get(0))
+                    .unwrap_or_default(),
+            };
+            key.ref_columns.push(to);
+        }
+        Ok(Some(keys.into_iter().map(|(table, _, key)| (table, key)).collect()))
+    }
+
     fn indexes(&self, table: &TableInfo) -> Result<Vec<IndexInfo>> {
         let conn = self.conn.lock().unwrap();
         let list: Vec<(String, bool, String)> = conn
@@ -381,6 +419,37 @@ mod tests {
                 ("a", &[col("x", "REAL")][..]),
                 ("b", &[col("id", "INTEGER"), col("label", "TEXT")][..]),
                 ("v", &[col("label", "TEXT")][..]),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_tables_foreign_keys_in_one_request() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE customers (id INTEGER PRIMARY KEY); \
+             CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers); \
+             CREATE TABLE lines (a INTEGER, b INTEGER, FOREIGN KEY (a, b) REFERENCES pairs (x, y))",
+        )
+        .unwrap();
+        let interrupt = conn.get_interrupt_handle();
+        let db = Sqlite { conn: Mutex::new(conn), interrupt };
+        let keys = db.all_foreign_keys().unwrap().unwrap();
+        fn names(list: &[String]) -> Vec<&str> {
+            list.iter().map(String::as_str).collect()
+        }
+        let read: Vec<(&str, Vec<&str>, &str, Vec<&str>)> = keys
+            .iter()
+            .map(|(table, key)| {
+                (table.name.as_str(), names(&key.columns), key.ref_table.name.as_str(), names(&key.ref_columns))
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("lines", vec!["a", "b"], "pairs", vec!["x", "y"]),
+                // No target column: the parent's primary key.
+                ("orders", vec!["customer_id"], "customers", vec!["id"]),
             ]
         );
     }

@@ -296,6 +296,49 @@ impl Database for Postgres {
             .collect())
     }
 
+    fn all_foreign_keys(&self) -> Result<Option<Vec<(TableInfo, ForeignKey)>>> {
+        let mut client = self.client.lock().unwrap();
+        let columns = |key: &str, rel: &str| {
+            format!(
+                "ARRAY(SELECT a.attname::text FROM unnest(con.{key}) WITH ORDINALITY k(n, o) \
+                       JOIN pg_attribute a ON a.attrelid = con.{rel} AND a.attnum = k.n ORDER BY k.o)"
+            )
+        };
+        let rows = client.query(
+            &format!(
+                "SELECT n.nspname::text, c.relname::text, con.conname::text, {}, \
+                        rn.nspname::text, rc.relname::text, {} \
+                 FROM pg_constraint con \
+                 JOIN pg_class c ON c.oid = con.conrelid \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 JOIN pg_class rc ON rc.oid = con.confrelid \
+                 JOIN pg_namespace rn ON rn.oid = rc.relnamespace \
+                 WHERE con.contype = 'f' \
+                   AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension') \
+                 ORDER BY n.nspname, c.relname, con.conname",
+                columns("conkey", "conrelid"),
+                columns("confkey", "confrelid"),
+            ),
+            &[],
+        )?;
+        Ok(Some(
+            rows.iter()
+                .map(|row| {
+                    let table = TableInfo { schema: Some(row.get(0)), ..TableInfo::new(row.get::<_, String>(1)) };
+                    let key = ForeignKey {
+                        name: row.get(2),
+                        columns: row.get(3),
+                        ref_table: TableInfo { schema: Some(row.get(4)), ..TableInfo::new(row.get::<_, String>(5)) },
+                        ref_columns: row.get(6),
+                        on_update: None,
+                        on_delete: None,
+                    };
+                    (table, key)
+                })
+                .collect(),
+        ))
+    }
+
     /// Postgres has no `SHOW CREATE TABLE`; this rebuilds one from the
     /// catalog: columns, constraints, then the other indexes.
     fn ddl(&self, table: &TableInfo) -> Result<Option<String>> {

@@ -36,10 +36,11 @@ impl CompletionProvider for SqlCompletions {
         _: &mut App,
     ) -> Task<Result<CompletionResponse>> {
         let sql = text.to_string();
-        // A space opens the menu only where a table comes next.
+        // A space opens the menu only where a table or a join condition
+        // comes next.
         let typed_space = context.trigger_kind != CompletionTriggerKind::INVOKED
             && sql[..offset.min(sql.len())].ends_with(' ');
-        if typed_space && !tm_sql::wants_table_at(&sql, offset, self.dialect) {
+        if typed_space && !tm_sql::opens_on_space(&sql, offset, self.dialect) {
             return Task::ready(Ok(CompletionResponse::Array(vec![])));
         }
         let schema = self.schema.borrow().clone();
@@ -64,6 +65,7 @@ impl CompletionProvider for SqlCompletions {
                     SuggestionKind::Table => CompletionItemKind::STRUCT,
                     SuggestionKind::View => CompletionItemKind::INTERFACE,
                     SuggestionKind::Keyword => CompletionItemKind::KEYWORD,
+                    SuggestionKind::Join => CompletionItemKind::SNIPPET,
                 }),
                 detail: item.detail,
                 // Keep tm_sql's order: statement columns first.

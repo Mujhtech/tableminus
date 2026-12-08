@@ -239,6 +239,9 @@ impl Database for Held {
     fn all_columns(&self) -> Result<Option<Vec<tm_core::TableColumns>>> {
         self.db.all_columns()
     }
+    fn all_foreign_keys(&self) -> Result<Option<Vec<(TableInfo, ForeignKey)>>> {
+        self.db.all_foreign_keys()
+    }
     fn indexes(&self, table: &TableInfo) -> Result<Vec<IndexInfo>> {
         self.db.indexes(table)
     }
