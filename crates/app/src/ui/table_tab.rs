@@ -137,7 +137,7 @@ impl TableTab {
                 });
                 match (place, kind, lookup) {
                     (_, _, Some(lookup)) => [lookup, super::grid::value_choices(dialect, kind)].concat(),
-                    (MenuIn::Grid, None | Some(TypeKind::Text), None) => vec![],
+                    (MenuIn::Grid, None | Some(TypeKind::Text | TypeKind::Binary), None) => vec![],
                     _ => super::grid::value_choices(dialect, kind),
                 }
             }

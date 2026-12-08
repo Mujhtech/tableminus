@@ -3,9 +3,10 @@
 //! index or foreign key of a table's structure, shows as one field per
 //! column. Fields can be edited where the grid they come from can, by
 //! typing or from their menu of values (NULL, DEFAULT, NOW()…). JSON shows
-//! indented, in the monospaced font.
+//! indented, in the monospaced font; bytes as a picture when they are one,
+//! else in hex, and they save to a file or load from one.
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use gpui_kit::{
     assets::IconName,
@@ -154,6 +155,14 @@ fn field_menu(
             super::lookup::open(lookup.clone(), pick, window, cx);
             return;
         }
+        if *choice == Choice::LoadFile {
+            super::grid::load_file(grid.downgrade(), row, col, window, cx);
+            return;
+        }
+        if *choice == Choice::SaveFile {
+            super::grid::save_file(&grid, row, col, window, cx);
+            return;
+        }
         if let Choice::Calendar(kind) = *choice {
             let current = grid.read(cx).delegate().current(row, col).filter(|v| !v.is_null());
             let (grid, input) = (grid.clone(), input.clone());
@@ -185,6 +194,38 @@ fn field_menu(
             .dropdown_menu_with_anchor(Anchor::TopRight, menu)
             .into_any_element(),
     )
+}
+
+/// Bytes of the hex dump a binary field shows.
+const DUMP: usize = 256;
+
+/// What a binary field shows, made once for the row: what the bytes are,
+/// and a picture of them or their first bytes in hex.
+struct Blob {
+    bytes: Rc<Vec<u8>>,
+    label: SharedString,
+    image: Option<Arc<Image>>,
+    dump: SharedString,
+    /// How many bytes the dump leaves out.
+    more: Option<SharedString>,
+}
+
+impl Blob {
+    fn new(bytes: &[u8]) -> Self {
+        let kind = super::binary::kind(bytes);
+        let size = super::structure_view::human_bytes(bytes.len() as u64);
+        let label = format!("{} · {size}", kind.map_or("Binary", |kind| kind.label)).into();
+        let image = kind.and_then(|kind| kind.image).map(|format| Arc::new(Image::from_bytes(format, bytes.to_vec())));
+        let (dump, more) = match image {
+            Some(_) => (SharedString::default(), None),
+            None => {
+                let more = bytes.len().checked_sub(DUMP).filter(|&more| more > 0);
+                let more = more.map(|more| format!("{} more", super::structure_view::human_bytes(more as u64)).into());
+                (super::binary::hex_dump(bytes, DUMP).into(), more)
+            }
+        };
+        Self { bytes: Rc::new(bytes.to_vec()), label, image, dump, more }
+    }
 }
 
 /// What the panel shows: the selected row of `grid`.
@@ -225,6 +266,8 @@ struct Fields {
     json: Rc<Vec<bool>>,
     /// What the fields show, where the row can't be edited.
     shown: Rc<Vec<Shown>>,
+    /// The fields that hold bytes.
+    blobs: Rc<Vec<Option<Blob>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -237,6 +280,7 @@ struct Items {
     inputs: Rc<Vec<Entity<TextareaState>>>,
     json: Rc<Vec<bool>>,
     shown: Rc<Vec<Shown>>,
+    blobs: Rc<Vec<Option<Blob>>>,
 }
 
 impl Items {
@@ -275,6 +319,7 @@ impl Items {
                     ),
             )
             .map(|d| match self.inputs.get(col) {
+                _ if self.blobs.get(col).is_some_and(Option::is_some) => d.child(self.blob(col, window, cx)),
                 Some(input) => {
                     let menu = field_menu(&self.grid, input, row, col, cx);
                     // The menu's chevron shows on the field under the
@@ -325,6 +370,81 @@ impl Items {
     }
 }
 
+impl Items {
+    /// A binary field: what it holds, a picture of it or its first bytes in
+    /// hex; Save… and, where the grid is editable, Load… and the menu of
+    /// values.
+    fn blob(&self, col: usize, window: &mut Window, cx: &mut App) -> AnyElement {
+        let Some(Some(blob)) = self.blobs.get(col) else {
+            return div().into_any_element();
+        };
+        let (row, theme) = (self.row, cx.theme());
+        let delegate = self.grid.read(cx).delegate();
+        let name = delegate.columns.get(col).cloned().unwrap_or_default();
+        let editable = self.inputs.get(col).is_some() && delegate.changes.as_ref().is_some_and(|c| !c.is_deleted(row));
+        let input = self.inputs.get(col).filter(|_| editable);
+        let menu = input.and_then(|input| field_menu(&self.grid, input, row, col, cx));
+        let bytes = blob.bytes.clone();
+        let save = Button::new(("blob-save", col))
+            .ghost()
+            .xsmall()
+            .label("Save…")
+            .tooltip("Save to a file")
+            .on_click(move |_, window, cx| super::binary::save((*bytes).clone(), &name, window, cx));
+        let grid = self.grid.downgrade();
+        let load = Button::new(("blob-load", col))
+            .ghost()
+            .xsmall()
+            .label("Load…")
+            .tooltip("Put a file's bytes here instead")
+            .on_click(move |_, window, cx| super::grid::load_file(grid.clone(), row, col, window, cx));
+        let _ = window;
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(blob.label.clone()),
+                    )
+                    .child(save)
+                    .when(editable, |d| d.child(load))
+                    .children(menu),
+            )
+            .child(match &blob.image {
+                Some(image) => div()
+                    .flex()
+                    .justify_center()
+                    .p_1()
+                    .rounded(px(5.))
+                    .bg(theme.secondary)
+                    .child(img(image.clone()).max_w_full().max_h(px(220.)).object_fit(ObjectFit::Contain))
+                    .into_any_element(),
+                None => div()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(5.))
+                    .bg(theme.secondary)
+                    .font_family(theme.mono_font_family.clone())
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .overflow_x_hidden()
+                    .child(blob.dump.clone())
+                    .into_any_element(),
+            })
+            .children(blob.more.clone().map(|more| {
+                div().text_xs().italic().text_color(theme.muted_foreground).child(more)
+            }))
+            .into_any_element()
+    }
+}
+
 impl Inspector {
     /// The panel's content for `subject`, or `empty` when there is nothing
     /// to show.
@@ -358,6 +478,7 @@ impl Inspector {
             inputs: fields.inputs.clone(),
             json: fields.json.clone(),
             shown: fields.shown.clone(),
+            blobs: fields.blobs.clone(),
         };
         list(self.list.clone(), move |ix, window, cx| items.render(ix, window, cx))
             .size_full()
@@ -381,6 +502,12 @@ impl Inspector {
         }) {
             return;
         }
+        let blobs: Vec<Option<Blob>> = (0..delegate.columns.len())
+            .map(|col| match delegate.current_ref(row, col) {
+                Some(Value::Blob(bytes)) => Some(Blob::new(bytes)),
+                _ => None,
+            })
+            .collect();
         let mut inputs = Vec::new();
         let mut json = Vec::new();
         let mut shown = Vec::new();
@@ -451,6 +578,7 @@ impl Inspector {
             inputs: Rc::new(inputs),
             json: Rc::new(json),
             shown: Rc::new(shown),
+            blobs: Rc::new(blobs),
             _subscriptions: subscriptions,
         });
     }

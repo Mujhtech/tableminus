@@ -62,6 +62,19 @@ pub enum TypeKind {
     DateTime,
     /// Characters: `text`, `varchar(255)`, `String` and the like.
     Text,
+    /// Bytes: `bytea`, `blob`, `varbinary(16)` and the like.
+    Binary,
+}
+
+/// Whether `data_type` holds bytes, on any engine.
+pub fn is_binary(data_type: &str) -> bool {
+    let ty = data_type.trim().to_ascii_lowercase();
+    let base = ty.split(['(', ' ']).next().unwrap_or("");
+    matches!(
+        base,
+        "bytea" | "blob" | "tinyblob" | "mediumblob" | "longblob" | "binary" | "varbinary" | "image" | "raw" | "bytes"
+    ) || ty == "long raw"
+        || ty.starts_with("binary varying")
 }
 
 /// What kind of column `data_type` makes, if it is one with menu choices.
@@ -86,6 +99,7 @@ pub fn type_kind(d: Dialect, data_type: &str) -> Option<TypeKind> {
         "text" | "tinytext" | "mediumtext" | "longtext" | "varchar" | "char" | "character" | "nvarchar" | "nchar"
         | "varchar2" | "nvarchar2" | "bpchar" | "citext" | "string" | "fixedstring" | "clob" | "nclob" | "ascii"
         | "ntext" => Some(TypeKind::Text),
+        _ if is_binary(&ty) => Some(TypeKind::Binary),
         _ => None,
     }
 }
@@ -119,7 +133,7 @@ pub fn default_suggestions(d: Dialect, data_type: &str) -> Vec<&'static str> {
         }
         Some(TypeKind::Bool) if d == Dialect::SqlServer => return vec!["1", "0"],
         Some(TypeKind::Bool) => return vec!["true", "false"],
-        Some(TypeKind::Text) | None => {}
+        Some(TypeKind::Text | TypeKind::Binary) | None => {}
     }
     let ty = data_type.trim().to_ascii_lowercase();
     let base = ty.split(['(', ' ']).next().unwrap_or("");
@@ -182,5 +196,10 @@ mod tests {
         assert_eq!(type_kind(Dialect::Postgres, "character varying(40)"), Some(TypeKind::Text));
         assert_eq!(type_kind(Dialect::ClickHouse, "LowCardinality(String)"), Some(TypeKind::Text));
         assert_eq!(type_kind(Dialect::Postgres, "uuid"), None);
+        for binary in ["bytea", "BLOB", "longblob", "varbinary(16)", "binary(16)", "image", "RAW(2000)", "BYTES"] {
+            assert_eq!(type_kind(Dialect::Mysql, binary), Some(TypeKind::Binary), "{binary}");
+        }
+        assert_eq!(type_kind(Dialect::Oracle, "LONG RAW"), Some(TypeKind::Binary));
+        assert!(!is_binary("bit(8)") && !is_binary("binarytext"));
     }
 }

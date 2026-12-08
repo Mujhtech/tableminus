@@ -104,6 +104,9 @@ actions!(
         FilterByValue,
         FilterExcludingValue,
         FilterContainingValue,
+        /// A binary cell's bytes saved to a file, or a file's loaded into it.
+        SaveCellToFile,
+        LoadCellFromFile,
     ]
 );
 

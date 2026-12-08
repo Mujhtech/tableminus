@@ -28,7 +28,7 @@ use tm_schema::TypeKind;
 
 use super::actions::{
     CancelCellEdit, NextCell, PrevCell, CopyRowsJson, CopyRowsSql, CopyRowsTsv, DeleteRows, DuplicateRow, SetDefault, SetEmpty,
-    SetNull, FilterByValue, FilterContainingValue, FilterExcludingValue,
+    SetNull, FilterByValue, FilterContainingValue, FilterExcludingValue, LoadCellFromFile, SaveCellToFile,
 };
 
 /// One entry in a cell's menu of values.
@@ -49,6 +49,9 @@ pub enum Choice {
     Manual,
     /// A foreign key: pick a row of the table it references.
     Lookup(Rc<super::lookup::Lookup>),
+    /// Binary columns: a file's bytes, or the value's saved to a file.
+    LoadFile,
+    SaveFile,
     Separator,
 }
 
@@ -64,6 +67,8 @@ impl Choice {
             Choice::Calendar(_) => "Date Picker…".into(),
             Choice::Manual => "Manual input…".into(),
             Choice::Lookup(lookup) => format!("Choose from {}…", lookup.table.display_name()).into(),
+            Choice::LoadFile => "Load from File…".into(),
+            Choice::SaveFile => "Save to File…".into(),
             Choice::Separator => "".into(),
         }
     }
@@ -100,7 +105,7 @@ pub fn now_text(kind: TypeKind) -> String {
     let format = match kind {
         TypeKind::Date => "%Y-%m-%d",
         TypeKind::Time => "%H:%M:%S",
-        TypeKind::DateTime | TypeKind::Bool | TypeKind::Text => "%Y-%m-%d %H:%M:%S",
+        TypeKind::DateTime | TypeKind::Bool | TypeKind::Text | TypeKind::Binary => "%Y-%m-%d %H:%M:%S",
     };
     jiff::ZonedDateTime::now().strftime(format).to_string()
 }
@@ -113,6 +118,7 @@ pub fn value_kind(dialect: Dialect, data_type: Option<&str>, original: Option<&V
         None => match original {
             Some(Value::Bool(_)) => Some(TypeKind::Bool),
             Some(Value::Text(_)) => Some(TypeKind::Text),
+            Some(Value::Blob(_)) => Some(TypeKind::Binary),
             _ => None,
         },
     }
@@ -120,8 +126,8 @@ pub fn value_kind(dialect: Dialect, data_type: Option<&str>, original: Option<&V
 
 /// A data cell's menu, as TablePlus has it: NULL and DEFAULT for every
 /// column, EMPTY for text, NOW() for dates and times, TRUE and FALSE for
-/// booleans. Engines without column defaults leave DEFAULT out; Redis keys
-/// get no menu.
+/// booleans, and a file's bytes for binary columns. Engines without column
+/// defaults leave DEFAULT out; Redis keys get no menu.
 pub fn value_choices(dialect: Dialect, kind: Option<TypeKind>) -> Vec<Choice> {
     if dialect == Dialect::Redis {
         return vec![];
@@ -138,6 +144,7 @@ pub fn value_choices(dialect: Dialect, kind: Option<TypeKind>) -> Vec<Choice> {
                 .concat()
         }
         Some(TypeKind::Text) => [common, vec![Choice::Separator, Choice::Value("EMPTY".into(), Value::from(""))]].concat(),
+        Some(TypeKind::Binary) => [common, vec![Choice::Separator, Choice::LoadFile, Choice::SaveFile]].concat(),
         None => common,
     }
 }
@@ -495,10 +502,34 @@ impl ResultGrid {
 
     /// A cell's menu of values, opening `place`; empty when it has none.
     pub fn choices(&self, row: usize, col: usize, place: MenuIn) -> Vec<Choice> {
-        match &self.choices {
+        let mut choices = match &self.choices {
             Some(choices) if self.changes.as_ref().is_some_and(|c| !c.is_deleted(row)) => choices(self, row, col, place),
             _ => vec![],
+        };
+        // Only bytes save to a file.
+        if !self.has_bytes(row, col) {
+            choices.retain(|c| *c != Choice::SaveFile);
         }
+        choices
+    }
+
+    /// Whether the cell holds bytes now.
+    pub fn has_bytes(&self, row: usize, col: usize) -> bool {
+        matches!(self.current_ref(row, col), Some(Value::Blob(_)))
+    }
+
+    /// Whether the cell's column holds bytes, by its type or its value.
+    pub fn takes_bytes(&self, row: usize, col: usize) -> bool {
+        self.has_bytes(row, col) || self.type_of(col).is_some_and(tm_schema::is_binary)
+    }
+
+    /// The cell a binary action is for: `col` when `test` says so, else
+    /// the first of the row's that does.
+    fn binary_cell(&self, row: usize, col: usize, test: impl Fn(&Self, usize, usize) -> bool) -> Option<usize> {
+        if test(self, row, col) {
+            return Some(col);
+        }
+        (0..self.columns.len()).find(|&col| test(self, row, col))
     }
 
     /// The type of the column at `col`, when known.
@@ -523,7 +554,12 @@ impl ResultGrid {
             Choice::Null => Cell::Value(Value::Null),
             Choice::Default => Cell::Default,
             Choice::Now(kind) => Cell::Value(Value::Text(now_text(*kind))),
-            Choice::Calendar(_) | Choice::Manual | Choice::Lookup(_) | Choice::Separator => return,
+            Choice::Calendar(_)
+            | Choice::Manual
+            | Choice::Lookup(_)
+            | Choice::LoadFile
+            | Choice::SaveFile
+            | Choice::Separator => return,
         };
         self.set_cell(row, col, cell);
     }
@@ -574,6 +610,14 @@ impl ResultGrid {
                     .ok();
                 };
                 super::lookup::open(lookup.clone(), pick, window, cx);
+                return;
+            }
+            if *choice == Choice::LoadFile {
+                load_file(grid.downgrade(), row, col, window, cx);
+                return;
+            }
+            if *choice == Choice::SaveFile {
+                save_file(&grid, row, col, window, cx);
                 return;
             }
             if *choice == Choice::Manual {
@@ -920,9 +964,34 @@ impl ResultGrid {
             None => ("DEFAULT".into(), true),
             Some(Value::Null) => ("NULL".into(), true),
             Some(Value::Text(text)) => (cell_preview(text), false),
+            Some(Value::Blob(bytes)) => (super::binary::summary(bytes), false),
             Some(value) => (cell_preview(&value.to_string()), false),
         }
     }
+}
+
+/// Ask for a file and put its bytes in the data's cell.
+pub fn load_file(grid: WeakEntity<TableState<ResultGrid>>, row: usize, col: usize, window: &mut Window, cx: &mut App) {
+    let done = move |bytes: Vec<u8>, _: &mut Window, cx: &mut App| {
+        grid.update(cx, |state, cx| {
+            state.select_data_cell(row, col, cx);
+            state.delegate_mut().set_cell(row, col, Cell::Value(Value::Blob(bytes)));
+            state.refresh(cx);
+            cx.notify();
+        })
+        .ok();
+    };
+    super::binary::load(done, window, cx);
+}
+
+/// Ask where to save the bytes in the data's cell, named for its column.
+pub fn save_file(grid: &Entity<TableState<ResultGrid>>, row: usize, col: usize, window: &mut Window, cx: &mut App) {
+    let grid = grid.read(cx).delegate();
+    let Some(Value::Blob(bytes)) = grid.current(row, col) else {
+        return;
+    };
+    let name = grid.columns.get(col).cloned().unwrap_or_default();
+    super::binary::save(bytes, &name, window, cx);
 }
 
 /// The most of a value a cell shows: its first line, up to 300 bytes, and
@@ -947,6 +1016,7 @@ fn cell_preview(text: &str) -> String {
 fn shown_chars(value: &Value) -> usize {
     match value {
         Value::Text(text) => text.chars().take(60).count(),
+        Value::Blob(bytes) => super::binary::summary(bytes).chars().count().min(60),
         value => value.to_string().chars().count().min(60),
     }
 }
@@ -1289,6 +1359,13 @@ impl TableDelegate for ResultGrid {
         } else {
             menu
         };
+        // A row with bytes: they save to a file, and a file loads into it.
+        let saves = (0..self.columns.len()).any(|col| self.has_bytes(row_ix, col));
+        let loads = self.is_editable() && (0..self.columns.len()).any(|col| self.takes_bytes(row_ix, col));
+        let menu = menu
+            .when(saves, |menu| menu.menu("Save Value to File…", Box::new(SaveCellToFile)))
+            .when(loads, |menu| menu.menu("Load Value from File…", Box::new(LoadCellFromFile)))
+            .when(saves || loads, |menu| menu.separator());
         let editable = self.is_editable();
         menu.menu("Copy", Box::new(gpui_kit::component::input::Copy))
             .when(editable, |menu| menu.menu("Paste", Box::new(gpui_kit::component::input::Paste)))
@@ -1337,7 +1414,36 @@ pub fn data_table(state: &Entity<TableState<ResultGrid>>, cx: &App) -> impl Into
     // Text at the "Font size" preference, rows just tall enough for it:
     // 24 points at the default 13, as compact as TablePlus's.
     let text = crate::state::data_font_size(cx);
-    div().size_full().text_size(text).child(
+    // For the cell right-clicked or selected, or its row's first with bytes.
+    let target = |state: &Entity<TableState<ResultGrid>>, test: fn(&ResultGrid, usize, usize) -> bool, cx: &App| {
+        let state = state.read(cx);
+        let (row, col) = state.target_data_cell()?;
+        Some((row, state.delegate().binary_cell(row, col, test)?))
+    };
+    let (save, load) = (state.downgrade(), state.downgrade());
+    div()
+        .size_full()
+        .text_size(text)
+        .on_action(move |_: &SaveCellToFile, window, cx| {
+            let Some(state) = save.upgrade() else {
+                return;
+            };
+            if let Some((row, col)) = target(&state, ResultGrid::has_bytes, cx) {
+                save_file(&state, row, col, window, cx);
+            }
+        })
+        .on_action(move |_: &LoadCellFromFile, window, cx| {
+            let Some(state) = load.upgrade() else {
+                return;
+            };
+            if !state.read(cx).delegate().is_editable() {
+                return;
+            }
+            if let Some((row, col)) = target(&state, ResultGrid::takes_bytes, cx) {
+                load_file(state.downgrade(), row, col, window, cx);
+            }
+        })
+        .child(
         DataTable::new(state)
             .focus_ring(false)
             .stripe(true)

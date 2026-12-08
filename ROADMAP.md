@@ -99,6 +99,7 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [x] Quick filters from a cell's menu: equal to its value, not equal, containing it
 - [x] Hide columns from their header's menu or the footer's list; they stay hidden as the rows reload
 - [x] JSON values in Details indented and monospaced, written back as compactly as they were stored
+- [x] Binary values: cells say what they hold (`PNG image · 7.9 KB`, short ones in hex); Details shows pictures, else a hex dump; save a value to a file, or load a file into a cell (up to 16 MB), from the cell's menu, its right-click menu or Details
 
 ### M4: Connections like TablePlus
 - [x] SSH tunnel (key, agent or password via system `ssh`; tested live against an OpenSSH server)

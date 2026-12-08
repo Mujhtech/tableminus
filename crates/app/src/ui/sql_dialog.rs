@@ -13,6 +13,10 @@ use tm_core::{Database, Dialect};
 /// Lines of SQL a review shows before eliding the rest.
 const PREVIEW_LINES: usize = 400;
 
+/// Bytes of one line a review shows: a file loaded into a cell is a line
+/// of hex, megabytes long.
+const PREVIEW_LINE: usize = 2000;
+
 /// The statements as a script, cut short when very long.
 pub fn script(statements: &[String], dialect: Dialect) -> String {
     let end = match dialect {
@@ -20,7 +24,10 @@ pub fn script(statements: &[String], dialect: Dialect) -> String {
         Dialect::SqlServer => "\nGO",
         _ => ";",
     };
-    let text: String = statements.iter().map(|s| format!("{s}{end}\n")).collect();
+    let mut text: String = statements.iter().map(|s| format!("{s}{end}\n")).collect();
+    if text.lines().any(|line| line.len() > PREVIEW_LINE) {
+        text = text.lines().map(|line| format!("{}\n", short_line(line))).collect();
+    }
     let lines = text.lines().count();
     if lines <= PREVIEW_LINES {
         return text;
@@ -28,6 +35,19 @@ pub fn script(statements: &[String], dialect: Dialect) -> String {
     let mut short: String = text.lines().take(PREVIEW_LINES).collect::<Vec<_>>().join("\n");
     short.push_str(&format!("\n-- … {} more lines", lines - PREVIEW_LINES));
     short
+}
+
+/// `line`, its end left out past [`PREVIEW_LINE`] bytes.
+fn short_line(line: &str) -> std::borrow::Cow<'_, str> {
+    if line.len() <= PREVIEW_LINE {
+        return line.into();
+    }
+    let mut cut = PREVIEW_LINE;
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let more = super::structure_view::human_bytes((line.len() - cut) as u64);
+    format!("{}… -- {more} more", &line[..cut]).into()
 }
 
 /// A scrolling block of monospaced SQL.
@@ -148,5 +168,8 @@ mod tests {
         assert_eq!(script(&statements, Dialect::Redis), "SELECT 1\nSELECT 2\n");
         let many: Vec<String> = (0..500).map(|n| format!("SELECT {n}")).collect();
         assert!(script(&many, Dialect::Mysql).ends_with("-- … 100 more lines"));
+        let blob = vec![format!("UPDATE files SET data = X'{}' WHERE id = 1", "AB".repeat(5000))];
+        let shown = script(&blob, Dialect::Sqlite);
+        assert!(shown.len() < 2100 && shown.ends_with("… -- 7.9 KB more\n"), "{}", &shown[shown.len() - 40..]);
     }
 }

@@ -3,6 +3,7 @@ mod agent_setup;
 pub mod agents;
 mod assistant;
 mod backup;
+mod binary;
 mod changes;
 pub mod chrome;
 mod column_editor;

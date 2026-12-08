@@ -25,7 +25,7 @@ pub use users::{
 pub use processes::{cancels_queries, ends_sessions, kill_process, process_list};
 pub use foreign::{Rebuild, add_foreign_key, alters_foreign_keys, drop_foreign_key, foreign_key_actions, has_on_update};
 pub use tables::{duplicate_table, rename_table};
-pub use types::{TypeKind, column_types, default_suggestions, type_kind};
+pub use types::{TypeKind, column_types, default_suggestions, is_binary, type_kind};
 
 /// A column as the editor holds it. `default` is an SQL expression, written
 /// as the engine wants it (`'draft'`, `now()`, `0`).
