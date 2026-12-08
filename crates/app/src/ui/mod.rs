@@ -334,6 +334,17 @@ impl AppView {
                         .ok();
                     }
                     true
+                } else if let Some(at) = step.strip_prefix("scroll-other:") {
+                    let here = cx.window_handle();
+                    let other = cx.update(|_, cx| cx.windows()).unwrap_or_default().into_iter().find(|h| *h != here);
+                    if let Some(handle) = other {
+                        cx.update_window(handle, |_, window, cx| {
+                            dev::draw(window, cx);
+                            dev::scroll(at, false, window, cx);
+                        })
+                        .ok();
+                    }
+                    true
                 } else if let Some(keys) = step.strip_prefix("key-other:") {
                     let here = cx.window_handle();
                     let other = cx.update(|_, cx| cx.windows()).unwrap_or_default().into_iter().find(|h| *h != here);

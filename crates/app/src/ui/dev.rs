@@ -14,8 +14,9 @@
 //!   (`dblclick:X,Y` double-clicks, `rclick:X,Y` right-clicks for a context
 //!   menu, `cmd-click:X,Y` and `shift-click:X,Y` click holding ⌘ or ⇧;
 //!   `click-other:X,Y` clicks in the first
-//!   other window, such as Preferences, and `key-other:KEYS` presses keys
-//!   there; `hover:X,Y` only moves there, for
+//!   other window, such as Preferences, `key-other:KEYS` presses keys
+//!   there and `scroll-other:X,Y,DX,DY` scrolls it; `hover:X,Y` only moves
+//!   there, for
 //!   a tooltip; `drag:X,Y,X2,Y2` presses at one point and lets go at the
 //!   other, and `timed-drag:X,Y,X2,Y2` does so drawing a frame per move
 //!   and prints the frames' times (`timed-type:TEXT` types TEXT a key a
