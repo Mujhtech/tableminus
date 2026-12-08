@@ -13,6 +13,7 @@ use tm_core::{ColumnInfo, Dialect, TableInfo, TableKind};
 mod checks;
 mod databases;
 mod ddl;
+mod enums;
 mod foreign;
 mod processes;
 mod users;
@@ -27,6 +28,7 @@ pub use users::{
     privileges_of, read_privileges, rename_account, scopes as privilege_scopes, set_password,
 };
 pub use processes::{cancels_queries, ends_sessions, kill_process, process_list};
+pub use enums::enum_type_edits;
 pub use foreign::{Rebuild, add_foreign_key, alters_foreign_keys, drop_foreign_key, foreign_key_actions, has_on_update};
 pub use tables::{duplicate_table, rename_table};
 pub use triggers::{drop_trigger, edit_trigger, makes_triggers, new_trigger};

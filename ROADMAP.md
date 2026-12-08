@@ -124,6 +124,7 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [x] Add and drop foreign keys (SQLite by rebuilding the table)
 - [x] CHECK constraints: listed in a Checks section (PostgreSQL, MySQL 8.0.16+ / MariaDB, SQL Server, DuckDB, Oracle, and SQLite from its CREATE TABLE), added and dropped (SQLite by rebuilding the table); tested live on PostgreSQL 17, MySQL 8.4, MariaDB 11.4 and SQL Server 2022
 - [x] Views and triggers written as SQL: New View… and Edit View… (a `CREATE OR REPLACE`, `CREATE OR ALTER` on SQL Server, or drop and create) from the sidebar; the Triggers section makes one from a template, edits one the same way and drops one
+- [x] PostgreSQL enum types under Types in the sidebar, opened as `CREATE TYPE … AS ENUM` with the `ALTER TYPE` statements that add and rename values; dumps write types before tables
 - [x] Process List (PostgreSQL, MySQL / MariaDB, SQL Server, ClickHouse): sessions refreshed every two seconds; cancel a query, kill a session
 - [x] Users and privileges (PostgreSQL, MySQL / MariaDB): create, rename and drop users, set passwords, grant privileges scope by scope
 - [x] Functions, procedures and sequences in the sidebar, opening their definition (checked on screen with DuckDB macros and sequences)

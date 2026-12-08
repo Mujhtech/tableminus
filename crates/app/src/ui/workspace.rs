@@ -764,7 +764,7 @@ impl Workspace {
         .detach();
     }
 
-    /// Open a routine's or sequence's definition in a query tab.
+    /// Open a routine's, sequence's or type's definition in a query tab.
     fn open_object(&mut self, object: ObjectInfo, window: &mut Window, cx: &mut Context<Self>) {
         let db = self.db.clone();
         let task = cx.background_spawn({
@@ -775,9 +775,12 @@ impl Workspace {
             let definition = task.await;
             this.update_in(cx, |this, window, cx| match definition {
                 Ok(definition) => {
-                    let sql = definition.unwrap_or_else(|| {
+                    let mut sql = definition.unwrap_or_else(|| {
                         format!("-- The server doesn't show the definition of {}", object.display_name())
                     });
+                    if object.kind == ObjectKind::Type {
+                        sql.push_str(&tm_schema::enum_type_edits(object.schema.as_deref(), &object.name));
+                    }
                     this.open_query(object.display_name(), &sql, window, cx);
                 }
                 Err(err) => window.push_toast(Toast::error(format!("{}", super::error_text(&err))), cx),
@@ -3751,6 +3754,7 @@ fn item_rows<'a>(
             (ObjectKind::Function, "Functions"),
             (ObjectKind::Procedure, "Procedures"),
             (ObjectKind::Sequence, "Sequences"),
+            (ObjectKind::Type, "Types"),
         ];
         for (kind, label) in kinds {
             let ixs = held.objects.iter().map(|&at| objects[at]).filter(|(_, o)| o.kind == kind).map(|(ix, _)| ix);
@@ -3765,6 +3769,7 @@ fn object_icon(kind: ObjectKind) -> IconName {
         ObjectKind::Function => IconName::SquareFunction,
         ObjectKind::Procedure => IconName::Workflow,
         ObjectKind::Sequence => IconName::ListOrdered,
+        ObjectKind::Type => IconName::Braces,
     }
 }
 

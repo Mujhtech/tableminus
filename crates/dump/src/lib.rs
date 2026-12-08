@@ -156,7 +156,8 @@ pub fn dump(
 
     if options.structure {
         let objects = db.objects().unwrap_or_default();
-        for kind in [ObjectKind::Sequence, ObjectKind::Function, ObjectKind::Procedure] {
+        // Types first: tables' columns may be of them.
+        for kind in [ObjectKind::Type, ObjectKind::Sequence, ObjectKind::Function, ObjectKind::Procedure] {
             for object in objects.iter().filter(|o| o.kind == kind) {
                 progress(&format!("{} {}", kind.label(), object.display_name()));
                 if let Some(definition) = db.object_definition(object)? {

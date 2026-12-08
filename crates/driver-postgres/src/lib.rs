@@ -767,6 +767,25 @@ impl Database for Postgres {
             signature: String::new(),
             id: row.get(2),
         }));
+        let enums = client
+            .query(
+                &format!(
+                    "SELECT n.nspname::text, t.typname::text, t.oid::int8::text, \
+                     (SELECT string_agg(quote_literal(e.enumlabel), ', ' ORDER BY e.enumsortorder) \
+                      FROM pg_enum e WHERE e.enumtypid = t.oid) \
+                     FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
+                     WHERE t.typtype = 'e' AND {USER_SCHEMAS} ORDER BY 1, 2"
+                ),
+                &[],
+            )
+            .unwrap_or_default();
+        objects.extend(enums.iter().map(|row| ObjectInfo {
+            schema: Some(row.get(0)),
+            name: row.get(1),
+            kind: ObjectKind::Type,
+            signature: format!("({})", row.get::<_, Option<String>>(3).unwrap_or_default()),
+            id: row.get(2),
+        }));
         Ok(objects)
     }
 
@@ -794,6 +813,20 @@ impl Database for Postgres {
                     if row.get::<_, bool>(4) { " CYCLE" } else { "" }
                 )
             }));
+        }
+        if object.kind == ObjectKind::Type {
+            let name = Dialect::Postgres.qualified(&TableInfo {
+                schema: object.schema.clone(),
+                ..TableInfo::new(object.name.clone())
+            });
+            let labels: Option<String> = client
+                .query_one(
+                    "SELECT string_agg(quote_literal(enumlabel), ', ' ORDER BY enumsortorder) \
+                     FROM pg_enum WHERE enumtypid = $1::int8::oid",
+                    &[&oid],
+                )?
+                .get(0);
+            return Ok(Some(format!("CREATE TYPE {name} AS ENUM ({});", labels.unwrap_or_default())));
         }
         let row = client.query_opt("SELECT pg_get_functiondef($1::int8::oid)", &[&oid])?;
         Ok(row.map(|row| row.get::<_, String>(0).trim().to_string()))
@@ -941,6 +974,27 @@ mod tests {
         assert_eq!(decode(Some("12.50"), Some(&Type::NUMERIC)), Value::from("12.50"));
         assert_eq!(decode(Some("x"), None), Value::from("x"));
         assert_eq!(decode(None, Some(&Type::INT4)), Value::Null);
+    }
+
+    /// Enum types listed with their labels in order, and defined again,
+    /// against `TM_TEST_POSTGRES`.
+    #[test]
+    fn enum_types_against_a_live_server() {
+        let Some(url) = std::env::var("TM_TEST_POSTGRES").ok() else {
+            return;
+        };
+        let db = Postgres::connect(&ConnectionConfig::from_url(&url).unwrap()).unwrap();
+        db.execute(
+            "DROP TYPE IF EXISTS tm_mood; CREATE TYPE tm_mood AS ENUM ('sad', 'ok'); \
+             ALTER TYPE tm_mood ADD VALUE 'it''s fine' BEFORE 'ok'",
+        )
+        .unwrap();
+        let objects = db.objects().unwrap();
+        let mood = objects.iter().find(|o| o.kind == ObjectKind::Type && o.name == "tm_mood").unwrap();
+        assert_eq!(mood.signature, "('sad', 'it''s fine', 'ok')");
+        let definition = db.object_definition(mood).unwrap().unwrap();
+        assert_eq!(definition, "CREATE TYPE \"public\".\"tm_mood\" AS ENUM ('sad', 'it''s fine', 'ok');");
+        db.execute(&format!("DROP TYPE tm_mood; {definition} DROP TYPE tm_mood")).unwrap();
     }
 
     /// Checks listed, added and dropped as the Structure view does, against

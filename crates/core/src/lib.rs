@@ -278,6 +278,8 @@ pub enum ObjectKind {
     Function,
     Procedure,
     Sequence,
+    /// A PostgreSQL enum type.
+    Type,
 }
 
 impl ObjectKind {
@@ -286,11 +288,12 @@ impl ObjectKind {
             ObjectKind::Function => "Function",
             ObjectKind::Procedure => "Procedure",
             ObjectKind::Sequence => "Sequence",
+            ObjectKind::Type => "Type",
         }
     }
 }
 
-/// A function, procedure or sequence, for the sidebar.
+/// A function, procedure, sequence or enum type, for the sidebar.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ObjectInfo {
     pub schema: Option<String>,
