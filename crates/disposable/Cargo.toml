@@ -1,0 +1,15 @@
+[package]
+name = "tm-disposable"
+description = "Disposable databases: Postgres, MySQL or Redis in a Docker container, for a while"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+tm-connect = { path = "../connect", default-features = false, features = ["mysql", "postgres", "redis"] }
+tm-core.workspace = true
+tm-dump.workspace = true
+
+[dev-dependencies]

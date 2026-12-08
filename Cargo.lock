@@ -9470,6 +9470,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tm-disposable"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "tm-connect",
+ "tm-core",
+ "tm-dump",
+]
+
+[[package]]
 name = "tm-driver-bigquery"
 version = "0.1.0"
 dependencies = [
