@@ -371,16 +371,30 @@ fn copy_table(run: &Run, table: &TablePlan, checkpoint: &mut Checkpoint, save: &
     let mut copied_now = 0u64;
     let mut changed = Changed::default();
 
+    // The reader encodes as it goes: writing is the slow half (PostgreSQL's
+    // COPY takes rows about a third as fast as MySQL hands them over), so
+    // it does nothing else.
     let outcome = std::thread::scope(|scope| -> Result<Outcome> {
-        let (tx, rx) = mpsc::sync_channel::<Result<Vec<Vec<Value>>>>(2);
+        let (tx, rx) = mpsc::sync_channel::<Result<Batch>>(2);
         let (source, stop) = (run.source, run.stop);
-        let (select, key) = (&select, &key);
+        let (select, key, kinds) = (&select, &key, &kinds);
         scope.spawn(move || {
+            let encode = |rows: &[Vec<Value>]| -> Result<Batch> {
+                let mut batch = Batch { rows: rows.len() as u64, ..Default::default() };
+                copy::encode(rows, kinds, &mut batch.data, &mut batch.changed)
+                    .with_context(|| format!("converting a row of {name}"))?;
+                if let Some(last) = rows.last().filter(|_| !keyless) {
+                    batch.last = Some(table.key.iter().map(|&ix| Key::from(&last[ix])).collect());
+                }
+                Ok(batch)
+            };
             if keyless {
                 let sql = format!("SELECT {select} FROM {}", quote_my(name));
-                let read = source.stream(&sql, batch_size, &mut |rows| Ok(!stop.load(Ordering::SeqCst) && tx.send(Ok(rows)).is_ok()));
+                let read = source.stream(&sql, batch_size, &mut |rows| {
+                    Ok(!stop.load(Ordering::SeqCst) && tx.send(encode(&rows)).is_ok())
+                });
                 if let Err(err) = read {
-                    let _ = tx.send(Err(err));
+                    let _ = tx.send(Err(err.context(format!("reading {name}"))));
                 }
                 return;
             }
@@ -390,39 +404,37 @@ fn copy_table(run: &Run, table: &TablePlan, checkpoint: &mut Checkpoint, save: &
                 let rows = match source.execute(&sql) {
                     Ok(result) => result.rows,
                     Err(err) => {
-                        let _ = tx.send(Err(err));
+                        let _ = tx.send(Err(err.context(format!("reading {name}"))));
                         return;
                     }
                 };
                 let Some(last) = rows.last() else { return };
                 let full = rows.len() == batch_size;
                 after = Some(table.key.iter().map(|&ix| last[ix].clone()).collect());
-                if tx.send(Ok(rows)).is_err() || !full {
+                if tx.send(encode(&rows)).is_err() || !full {
                     return;
                 }
             }
         });
-        let mut data = Vec::new();
-        for rows in rx {
-            let rows = match rows {
+        for batch in rx {
+            let batch = match batch {
                 // Stop may have cancelled the read.
                 Err(_) if run.stopped() => return Ok(Outcome::Stopped),
-                rows => rows.with_context(|| format!("reading {name}"))?,
+                batch => batch?,
             };
-            data.clear();
-            copy::encode(&rows, &kinds, &mut data, &mut changed).with_context(|| format!("converting a row of {name}"))?;
             if replay {
-                write_replayed(run.target, &target, &columns, &data).with_context(|| format!("writing {name}"))?;
+                write_replayed(run.target, &target, &columns, &batch.data).with_context(|| format!("writing {name}"))?;
                 replay = false;
             } else {
-                run.target.copy_in(&copy_sql, &data).with_context(|| format!("writing {name}"))?;
+                run.target.copy_in(&copy_sql, &batch.data).with_context(|| format!("writing {name}"))?;
             }
-            let n = rows.len() as u64;
+            changed.add(&batch.changed);
+            let n = batch.rows;
             copied_now += n;
             let saved = checkpoint.tables.get_mut(name).unwrap();
             saved.copied += n;
-            if !keyless && let Some(last) = rows.last() {
-                saved.after = Some(table.key.iter().map(|&ix| Key::from(&last[ix])).collect());
+            if batch.last.is_some() {
+                saved.after = batch.last;
             }
             // A keyless table resumes from the start: its count is all a
             // checkpoint would add.
@@ -473,6 +485,16 @@ fn copy_table(run: &Run, table: &TablePlan, checkpoint: &mut Checkpoint, save: &
         run.fail(format!("{name} wasn't analyzed: {err:#}"));
     }
     Ok(Outcome::Finished)
+}
+
+/// Rows read and encoded for `COPY`, on their way to be written.
+#[derive(Default)]
+struct Batch {
+    data: Vec<u8>,
+    rows: u64,
+    /// The key of the last row, for the checkpoint; none without a key.
+    last: Option<Vec<Key>>,
+    changed: Changed,
 }
 
 /// A batch that may be partly in the table already: staged in a temporary

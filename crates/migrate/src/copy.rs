@@ -29,6 +29,16 @@ pub struct Changed {
     pub zero_dates: Vec<u64>,
 }
 
+impl Changed {
+    /// Count `other`'s changes in too.
+    pub fn add(&mut self, other: &Changed) {
+        for (mine, theirs) in [(&mut self.nul_bytes, &other.nul_bytes), (&mut self.zero_dates, &other.zero_dates)] {
+            mine.resize(mine.len().max(theirs.len()), 0);
+            mine.iter_mut().zip(theirs).for_each(|(n, m)| *n += m);
+        }
+    }
+}
+
 /// Append `rows` to `out`, one line each.
 pub fn encode(rows: &[Vec<Value>], kinds: &[Kind], out: &mut Vec<u8>, changed: &mut Changed) -> Result<()> {
     changed.nul_bytes.resize(kinds.len(), 0);
