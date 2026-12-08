@@ -6,6 +6,7 @@
 
 mod config;
 mod dialect;
+pub mod disposable;
 mod logged;
 mod param_style;
 mod safe_mode;

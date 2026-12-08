@@ -11,8 +11,7 @@
 //! and lets anyone on this Mac in without a password (Postgres's `trust`,
 //! MySQL's empty root password): nothing else reaches it, and nothing in it
 //! is worth a secret. It is saved as a connection tagged Testing whose
-//! options name its container ([`CONTAINER`]) and when it expires
-//! ([`EXPIRES`]).
+//! options name its container and when it expires ([`tm_core::disposable`]).
 
 use std::{
     io::Read as _,
@@ -25,6 +24,9 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::Value;
+pub use tm_core::disposable::{
+    AGENT, CONTAINER, EXPIRES, GROUP, OPTIONS, container_of, expires_of, extend, time_left, url,
+};
 use tm_core::{ConnectionConfig, Database, Dialect, Driver, TableKind, Tag};
 
 /// The label every disposable container carries.
@@ -33,16 +35,6 @@ pub const LABEL: &str = "dev.tableminus.disposable";
 const EXPIRES_LABEL: &str = "dev.tableminus.expires";
 const ENGINE_LABEL: &str = "dev.tableminus.engine";
 
-/// The connection option naming its container.
-pub const CONTAINER: &str = "disposable";
-/// The connection option saying when it expires, in Unix seconds.
-pub const EXPIRES: &str = "expires";
-/// The connection option naming the agent that asked for it, when one did.
-pub const AGENT: &str = "agent";
-/// The options a disposable connection keeps however it is edited.
-pub const OPTIONS: [&str; 3] = [CONTAINER, EXPIRES, AGENT];
-/// The group disposable connections are listed in.
-pub const GROUP: &str = "Disposable";
 
 /// How long `docker` may take to answer a question.
 const SHORT: Duration = Duration::from_secs(30);
@@ -518,37 +510,6 @@ fn postgres_prelude(source: &dyn Database, tables: &[tm_core::TableInfo]) -> Res
     Ok(statements)
 }
 
-/// The container of a disposable connection.
-pub fn container_of(config: &ConnectionConfig) -> Option<&str> {
-    config.options.get(CONTAINER).map(String::as_str).filter(|name| !name.is_empty())
-}
-
-/// When a disposable connection expires.
-pub fn expires_of(config: &ConnectionConfig) -> Option<SystemTime> {
-    let seconds: u64 = config.option(EXPIRES).parse().ok()?;
-    Some(UNIX_EPOCH + Duration::from_secs(seconds))
-}
-
-/// Keep `config` `longer`, counted from now when its time is already up.
-pub fn extend(config: &mut ConnectionConfig, longer: Duration, now: SystemTime) {
-    let from = expires_of(config).filter(|at| *at > now).unwrap_or(now);
-    config.options.insert(EXPIRES.into(), unix(from + longer).to_string());
-}
-
-/// The time left, to show: "40 min left", "23 h left", "3 days left",
-/// "expired".
-pub fn time_left(expires: SystemTime, now: SystemTime) -> String {
-    let Ok(left) = expires.duration_since(now) else {
-        return "expired".into();
-    };
-    match left.as_secs() {
-        0 => "expired".into(),
-        s if s < 3600 => format!("{} min left", s.div_ceil(60)),
-        s if s < 48 * 3600 => format!("{} h left", s.div_ceil(3600)),
-        s => format!("{} days left", s / (24 * 3600)),
-    }
-}
-
 /// `base`, or `base 2`, `base 3`… whichever no saved connection is named.
 pub fn unique_name(base: &str, connections: &[ConnectionConfig]) -> String {
     let taken = |name: &str| connections.iter().any(|c| c.name.eq_ignore_ascii_case(name));
@@ -556,16 +517,6 @@ pub fn unique_name(base: &str, connections: &[ConnectionConfig]) -> String {
         return base.to_string();
     }
     (2..).map(|n| format!("{base} {n}")).find(|name| !taken(name)).expect("a free name")
-}
-
-/// Where a program reaches it: `postgres://postgres@127.0.0.1:55432/app`.
-pub fn url(config: &ConnectionConfig) -> String {
-    let scheme = Engine::of(config.driver).map_or("", Engine::name);
-    match (config.user.as_str(), config.database.as_str()) {
-        ("", "") => format!("{scheme}://{}:{}", config.host, config.port),
-        (user, "") => format!("{scheme}://{user}@{}:{}", config.host, config.port),
-        (user, database) => format!("{scheme}://{user}@{}:{}/{database}", config.host, config.port),
-    }
 }
 
 /// Which containers have expired, and which connections have lost theirs
@@ -755,21 +706,6 @@ mod tests {
     }
 
     #[test]
-    fn time_is_extended_and_told() {
-        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let mut config = disposable(1, "c", Some(1_000_000 + 600));
-        assert_eq!(time_left(expires_of(&config).unwrap(), now), "10 min left");
-        extend(&mut config, Duration::from_secs(24 * 3600), now);
-        assert_eq!(time_left(expires_of(&config).unwrap(), now), "25 h left", "an hour is counted whole");
-        assert_eq!(time_left(now + Duration::from_secs(3 * 24 * 3600 + 5), now), "3 days left");
-        assert_eq!(time_left(now - Duration::from_secs(1), now), "expired");
-        // Expired: counted from now.
-        let mut late = disposable(1, "c", Some(10));
-        extend(&mut late, Duration::from_secs(3600), now);
-        assert_eq!(time_left(expires_of(&late).unwrap(), now), "1 h left");
-    }
-
-    #[test]
     fn a_copy_counts_from_the_start() {
         let table = "CREATE TABLE `t` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`id`)\n)";
         let ddl = format!("{table} ENGINE=InnoDB AUTO_INCREMENT=42 DEFAULT CHARSET=utf8mb4");
@@ -777,15 +713,10 @@ mod tests {
     }
 
     #[test]
-    fn names_and_urls() {
+    fn names_and_engines() {
         let saved = [ConnectionConfig { name: "Scratch".into(), ..Default::default() }];
         assert_eq!(unique_name("scratch", &saved), "scratch 2");
         assert_eq!(unique_name("Other", &saved), "Other");
-        let mut config = ConnectionConfig::new(Driver::Mysql);
-        (config.user, config.port, config.database) = ("root".into(), 53306, "shop".into());
-        assert_eq!(url(&config), "mysql://root@127.0.0.1:53306/shop");
-        let redis = ConnectionConfig { user: String::new(), port: 56379, ..ConnectionConfig::new(Driver::Redis) };
-        assert_eq!(url(&redis), "redis://127.0.0.1:56379");
         assert_eq!(Engine::parse(" PostgreSQL "), Some(Engine::Postgres));
         assert_eq!(Engine::parse("sqlite"), None);
     }
