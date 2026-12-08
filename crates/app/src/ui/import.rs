@@ -1,5 +1,5 @@
-//! Import a CSV file into a table: pick the file, match its columns to the
-//! table's, review, insert.
+//! Import a CSV or JSON file into a table: pick the file, match its columns
+//! (a JSON file's keys) to the table's, review, insert.
 
 use std::{path::PathBuf, rc::Rc, sync::Arc};
 
@@ -26,7 +26,7 @@ pub type Done = Rc<dyn Fn(&mut Window, &mut App)>;
 type ColumnSelect = SelectState<Vec<SharedString>>;
 const SKIP: &str = "(skip)";
 
-/// Ask for a CSV file, then show the import dialog for it.
+/// Ask for a CSV or JSON file, then show the import dialog for it.
 pub fn open(
     db: Arc<dyn Database>,
     table: TableInfo,
@@ -55,7 +55,7 @@ pub fn open(
         .detach();
 }
 
-/// The import dialog for the CSV file at `path`.
+/// The import dialog for the CSV or JSON file at `path`.
 #[allow(clippy::too_many_arguments)]
 pub fn open_file(
     db: Arc<dyn Database>,
@@ -78,11 +78,15 @@ pub fn open_file(
             cx.update(|window, cx| match read {
                 Ok(bytes) => {
                     let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).into_owned();
-                    let view = cx.new(|cx| ImportView::new(db, table, columns, path, text, confirm, on_done, window, cx));
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let json = tm_import::looks_like_json(&name, &text);
+                    let view =
+                        cx.new(|cx| ImportView::new(db, table, columns, path, text, json, confirm, on_done, window, cx));
+                    let title = if json { "Import JSON" } else { "Import CSV" };
                     window.open_dialog(cx, move |dialog, _, _| {
                         // Enter imports, as the Import button does.
                         let on_enter = view.clone();
-                        dialog.title("Import CSV").w(px(560.)).child(view.clone()).on_ok(move |_, window, cx| {
+                        dialog.title(title).w(px(560.)).child(view.clone()).on_ok(move |_, window, cx| {
                             on_enter.update(cx, |this, cx| this.import(window, cx));
                             false
                         })
@@ -101,6 +105,8 @@ struct ImportView {
     columns: Vec<ColumnInfo>,
     path: PathBuf,
     text: String,
+    /// JSON (or NDJSON), not CSV.
+    json: bool,
     csv: Result<Csv, String>,
     has_header: bool,
     empty_as_null: bool,
@@ -119,6 +125,7 @@ impl ImportView {
         columns: Vec<ColumnInfo>,
         path: PathBuf,
         text: String,
+        json: bool,
         confirm: bool,
         on_done: Done,
         window: &mut Window,
@@ -130,6 +137,7 @@ impl ImportView {
             columns,
             path,
             text,
+            json,
             csv: Err(String::new()),
             has_header: true,
             empty_as_null: true,
@@ -148,12 +156,14 @@ impl ImportView {
             delimiter: None,
             has_header: self.has_header,
         };
-        self.csv = tm_import::parse(&self.text, options).map_err(|e| super::error_text(&e));
+        let read = if self.json { tm_import::parse_json(&self.text) } else { tm_import::parse(&self.text, options) };
+        self.csv = read.map_err(|e| super::error_text(&e));
         self.selects.clear();
         let Ok(csv) = &self.csv else {
             return;
         };
-        let mapping = tm_import::auto_map(csv, &self.columns, self.has_header);
+        // A JSON file's keys are its header.
+        let mapping = tm_import::auto_map(csv, &self.columns, self.has_header || self.json);
         let mut labels: Vec<SharedString> = vec![SKIP.into()];
         labels.extend(self.columns.iter().map(|c| SharedString::from(c.name.clone())));
         for target in mapping {
@@ -186,7 +196,8 @@ impl ImportView {
             table: &self.table,
             columns: &self.columns,
             mapping: &mapping,
-            empty_as_null: self.empty_as_null,
+            // JSON says what's null; "" stays text.
+            empty_as_null: self.empty_as_null && !self.json,
         };
         let statements = match tm_import::statements(csv, &plan) {
             Ok(statements) => statements,
@@ -260,38 +271,52 @@ impl Render for ImportView {
             .csv
             .as_ref()
             .ok()
-            .and_then(|c| c.rows.first().cloned())
+            .and_then(|c| {
+                let row = c.rows.first()?;
+                let sample = |(ix, s): (usize, &String)| if c.is_null(0, ix) { "NULL".into() } else { s.clone() };
+                Some(row.iter().enumerate().map(sample).collect())
+            })
             .unwrap_or_default();
+        let muted = cx.theme().muted_foreground;
+        let source = if self.json { "JSON key (first row)" } else { "CSV column (first row)" };
         v_flex()
             .gap_2()
             .child(div().text_sm().child(summary))
-            .child(
-                h_flex()
-                    .gap_4()
-                    .child(
-                        Checkbox::new("has-header").focus_ring(false)
-                            .label("First row is a header")
-                            .checked(self.has_header)
-                            .on_click(cx.listener(|this, on: &bool, window, cx| {
-                                this.has_header = *on;
-                                this.parse(window, cx);
-                            })),
-                    )
-                    .child(
-                        Checkbox::new("empty-null").focus_ring(false)
-                            .label("Empty fields are NULL")
-                            .checked(self.empty_as_null)
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                this.empty_as_null = *on;
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .when(self.json, |this| {
+                this.child(div().text_xs().text_color(muted).child(
+                    "Each object is a row and its keys are columns. null and missing keys are NULL; nested objects \
+                     and arrays go in as JSON text.",
+                ))
+            })
+            .when(!self.json, |this| {
+                this.child(
+                    h_flex()
+                        .gap_4()
+                        .child(
+                            Checkbox::new("has-header").focus_ring(false)
+                                .label("First row is a header")
+                                .checked(self.has_header)
+                                .on_click(cx.listener(|this, on: &bool, window, cx| {
+                                    this.has_header = *on;
+                                    this.parse(window, cx);
+                                })),
+                        )
+                        .child(
+                            Checkbox::new("empty-null").focus_ring(false)
+                                .label("Empty fields are NULL")
+                                .checked(self.empty_as_null)
+                                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                    this.empty_as_null = *on;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .child(
                 h_flex()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(div().w(px(200.)).child("CSV column (first row)"))
+                    .child(div().w(px(200.)).child(source))
                     .child("Table column"),
             )
             .child(

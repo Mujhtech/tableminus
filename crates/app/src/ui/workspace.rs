@@ -1538,7 +1538,7 @@ impl Workspace {
             .item(item("Back Up…", |this, table, window, cx| this.backup(Some(vec![table]), window, cx)));
         if editable {
             menu = menu
-                .item(item("Import CSV…", |this, table, window, cx| {
+                .item(item("Import CSV or JSON…", |this, table, window, cx| {
                     this.open_table(table, window, cx);
                     if let Some(TabItem::Table(tab)) = this.tabs.get(this.active) {
                         tab.update(cx, |tab, cx| tab.import(window, cx));

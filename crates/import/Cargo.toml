@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 csv = "1.4.0"
+# Keys in the order a file writes them.
+serde_json = { workspace = true, features = ["preserve_order"] }
 tm-core.workspace = true
 
 [dev-dependencies]

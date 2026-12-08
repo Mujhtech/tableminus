@@ -1,23 +1,37 @@
-//! CSV import: read a file, match its columns to a table's, and write the
-//! statements that insert its rows.
+//! CSV and JSON import: read a file, match its columns to a table's, and
+//! write the statements that insert its rows.
 //!
 //! Values are typed by the table column they go to: numbers into numeric
 //! columns stay numbers, `true`/`false` into boolean columns become
 //! booleans, everything else is text (the server converts dates and the
-//! like). Empty fields can mean NULL.
+//! like). Empty CSV fields can mean NULL; JSON says so itself.
 
-use std::path::Path;
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::Path,
+};
 
 use anyhow::{Context as _, Result, bail};
+use serde_json::Value as Json;
 use tm_core::{ColumnInfo, Dialect, TableInfo, Value};
 
 /// Rows per INSERT on engines that take several (`VALUES (…), (…)`).
 pub const BATCH: usize = 500;
 
+/// A file's rows, as text, under its column names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Csv {
     pub headers: Vec<String>,
     pub rows: Vec<Vec<String>>,
+    /// Cells that are NULL whatever the options (JSON's `null`, a key a row
+    /// lacks), as (row, column).
+    pub nulls: BTreeSet<(usize, usize)>,
+}
+
+impl Csv {
+    pub fn is_null(&self, row: usize, column: usize) -> bool {
+        self.nulls.contains(&(row, column))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,7 +94,87 @@ pub fn parse(text: &str, options: ReadOptions) -> Result<Csv> {
     } else {
         headers
     };
-    Ok(Csv { headers, rows })
+    Ok(Csv { headers, rows, nulls: BTreeSet::new() })
+}
+
+/// Whether `text` (from a file named `name`) is JSON: by the file's
+/// extension, else by its first character.
+pub fn looks_like_json(name: &str, text: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if [".json", ".ndjson", ".jsonl"].iter().any(|ext| name.ends_with(ext)) {
+        return true;
+    }
+    if name.ends_with(".csv") || name.ends_with(".tsv") {
+        return false;
+    }
+    text.trim_start_matches('\u{feff}').trim_start().starts_with(['[', '{'])
+}
+
+/// A JSON file's rows: an array of objects, an object holding one such
+/// array (`{"data": […]}`), a single object, or an object a line (NDJSON).
+/// Keys become columns in the order they first appear; arrays of values
+/// fill `column 1`, `column 2`…, and lone values `value`. Nested objects
+/// and arrays stay JSON text; `null` and missing keys are NULL.
+pub fn parse_json(text: &str) -> Result<Csv> {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if text.is_empty() {
+        bail!("the file is empty");
+    }
+    let items: Vec<Json> = match serde_json::from_str::<Json>(text) {
+        Ok(Json::Array(items)) => items,
+        Ok(Json::Object(object)) => {
+            let mut lists = object.values().filter(|v| v.as_array().is_some_and(|a| a.iter().any(Json::is_object)));
+            match (lists.next(), lists.next()) {
+                (Some(Json::Array(items)), None) => items.clone(),
+                _ => vec![Json::Object(object)],
+            }
+        }
+        Ok(value) => vec![value],
+        Err(err) if text.starts_with('[') => return Err(err).context("reading the JSON"),
+        // Not one document: a document a line.
+        Err(_) => text
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| !line.trim().is_empty())
+            .map(|(at, line)| serde_json::from_str(line).with_context(|| format!("line {}", at + 1)))
+            .collect::<Result<_>>()?,
+    };
+    let mut headers: Vec<String> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut column = |name: String, headers: &mut Vec<String>| -> usize {
+        *at.entry(name.clone()).or_insert_with(|| {
+            headers.push(name);
+            headers.len() - 1
+        })
+    };
+    let mut cells: Vec<Vec<(usize, &Json)>> = Vec::with_capacity(items.len());
+    for item in &items {
+        cells.push(match item {
+            Json::Object(object) => object.iter().map(|(key, v)| (column(key.clone(), &mut headers), v)).collect(),
+            Json::Array(values) => {
+                let mut at = |ix: usize, headers: &mut Vec<String>| column(format!("column {}", ix + 1), headers);
+                values.iter().enumerate().map(|(ix, v)| (at(ix, &mut headers), v)).collect()
+            }
+            value => vec![(column("value".into(), &mut headers), value)],
+        });
+    }
+    let mut rows = Vec::with_capacity(cells.len());
+    let mut nulls = BTreeSet::new();
+    for (row, values) in cells.into_iter().enumerate() {
+        let mut fields: Vec<Option<String>> = vec![None; headers.len()];
+        for (ix, value) in values {
+            fields[ix] = match value {
+                Json::Null => None,
+                Json::String(s) => Some(s.clone()),
+                Json::Bool(b) => Some(b.to_string()),
+                Json::Number(n) => Some(n.to_string()),
+                nested => Some(nested.to_string()),
+            };
+        }
+        nulls.extend(fields.iter().enumerate().filter(|(_, f)| f.is_none()).map(|(ix, _)| (row, ix)));
+        rows.push(fields.into_iter().map(Option::unwrap_or_default).collect());
+    }
+    Ok(Csv { headers, rows, nulls })
 }
 
 /// For each CSV column, the table column it goes to: same name (any
@@ -159,27 +253,29 @@ pub fn statements(csv: &Csv, plan: &Plan) -> Result<Vec<String>> {
         bail!("no CSV column is matched to a table column");
     }
     let d = plan.dialect;
-    let value = |row: &[String], csv_col: usize, column: &ColumnInfo| {
+    let value = |at: usize, row: &[String], csv_col: usize, column: &ColumnInfo| {
+        if csv.is_null(at, csv_col) {
+            return Value::Null;
+        }
         let field = row.get(csv_col).map(String::as_str).unwrap_or_default();
         typed(field, &column.data_type, plan.empty_as_null)
     };
+    let rows: Vec<(usize, &Vec<String>)> = csv.rows.iter().enumerate().collect();
 
     match d {
         Dialect::Mongo => {
             let collection = format!("db.getCollection({})", Dialect::Redis.literal(&Value::Text(plan.table.name.clone())));
-            return Ok(csv
-                .rows
+            return Ok(rows
                 .chunks(BATCH)
                 .map(|chunk| {
                     let docs: Vec<String> = chunk
                         .iter()
-                        .map(|row| {
+                        .map(|(at, row)| {
                             let fields: Vec<String> = pairs
                                 .iter()
                                 .map(|(csv_col, column)| {
-                                    let field = row.get(*csv_col).map(String::as_str).unwrap_or_default();
                                     // Untyped fields: numbers stay numbers.
-                                    let value = typed(field, &column.data_type, plan.empty_as_null);
+                                    let value = value(*at, row, *csv_col, column);
                                     format!("{}: {}", Dialect::Redis.literal(&Value::Text(column.name.clone())), d.literal(&value))
                                 })
                                 .collect();
@@ -211,14 +307,13 @@ pub fn statements(csv: &Csv, plan: &Plan) -> Result<Vec<String>> {
 
     let names = pairs.iter().map(|(_, c)| d.quote_ident(&c.name)).collect::<Vec<_>>().join(", ");
     let table = d.qualified(plan.table);
-    let tuple = |row: &Vec<String>| {
-        let values: Vec<String> = pairs.iter().map(|(i, c)| d.literal(&value(row, *i, c))).collect();
+    let tuple = |(at, row): &(usize, &Vec<String>)| {
+        let values: Vec<String> = pairs.iter().map(|(i, c)| d.literal(&value(*at, row, *i, c))).collect();
         format!("({})", values.join(", "))
     };
     // Oracle (before 23ai) and CQL take one row per INSERT.
     let batch = if matches!(d, Dialect::Oracle | Dialect::Cassandra) { 1 } else { BATCH };
-    Ok(csv
-        .rows
+    Ok(rows
         .chunks(batch)
         .map(|chunk| {
             let tuples: Vec<String> = chunk.iter().map(tuple).collect();
@@ -251,6 +346,52 @@ mod tests {
         assert_eq!(bare.headers, vec!["column 1", "column 2"]);
         assert_eq!(bare.rows.len(), 2);
         assert_eq!(sniff_delimiter("a\tb\tc"), b'\t');
+    }
+
+    #[test]
+    fn json_keys_become_columns() {
+        let text = r#"[
+            {"id": 1, "name": "Ada", "tags": ["math"], "meta": {"born": 1815}, "note": ""},
+            {"id": 2, "name": null, "active": true}
+        ]"#;
+        let json = parse_json(text).unwrap();
+        assert_eq!(json.headers, ["id", "name", "tags", "meta", "note", "active"]);
+        assert_eq!(json.rows[0], ["1", "Ada", r#"["math"]"#, r#"{"born":1815}"#, "", ""]);
+        assert_eq!(json.rows[1][5], "true");
+        // `null` and missing keys are NULL; "" stays text.
+        assert!(json.is_null(1, 1) && json.is_null(1, 4) && json.is_null(0, 5) && !json.is_null(0, 4));
+
+        let columns =
+            vec![column("id", "integer"), column("name", "text"), column("meta", "jsonb"), column("note", "text")];
+        let mapping = auto_map(&json, &columns, true);
+        let table = TableInfo::new("people");
+        // JSON says what's null: "" stays empty text.
+        let (dialect, empty_as_null) = (Dialect::Postgres, false);
+        let plan = Plan { dialect, table: &table, columns: &columns, mapping: &mapping, empty_as_null };
+        let values = r#"(1, 'Ada', '{"born":1815}', ''), (2, NULL, NULL, NULL)"#;
+        let insert = r#"INSERT INTO "people" ("id", "name", "meta", "note") VALUES"#;
+        assert_eq!(statements(&json, &plan).unwrap(), [format!("{insert} {values}")]);
+    }
+
+    #[test]
+    fn json_comes_in_several_shapes() {
+        let lines = parse_json("{\"a\": 1}\n\n{\"b\": \"x\", \"a\": 2}\n").unwrap();
+        assert_eq!((lines.headers.clone(), lines.rows.clone()), (vec!["a".into(), "b".into()], vec![
+            vec!["1".to_string(), String::new()],
+            vec!["2".into(), "x".into()]
+        ]));
+        let wrapped = parse_json(r#"{"count": 2, "data": [{"a": 1}, {"a": 2}]}"#).unwrap();
+        assert_eq!(wrapped.rows, [["1"], ["2"]]);
+        let one = parse_json(r#"{"count": 2, "next": null}"#).unwrap();
+        assert_eq!((one.headers.len(), one.rows.len()), (2, 1));
+        let arrays = parse_json("[[1, \"a\"], [2]]").unwrap();
+        assert_eq!(arrays.headers, ["column 1", "column 2"]);
+        assert!(arrays.is_null(1, 1));
+        let err = parse_json("{\"a\": 1}\n{\"a\": }\n").unwrap_err();
+        assert_eq!(err.to_string(), "line 2");
+        assert!(parse_json("[1, 2").is_err());
+        assert!(looks_like_json("rows.ndjson", "") && looks_like_json("export", " [1]"));
+        assert!(!looks_like_json("a.csv", "[x]"));
     }
 
     #[test]

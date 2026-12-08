@@ -20,7 +20,7 @@ Each concern is its own crate, so it can be tested and reused without the UI.
 | `tm-edit` | Pending grid changes (updates, inserts, deletes) and the statements that commit them (SQL, ClickHouse mutations, Mongo and Redis commands) |
 | `tm-schema` | Structure changes: ALTER / CREATE / DROP / TRUNCATE and indexes, per engine |
 | `tm-export` | Export of result sets: CSV, TSV, JSON, SQL `INSERT`, Markdown |
-| `tm-import` | CSV import: parsing, column matching, typed batched INSERTs |
+| `tm-import` | CSV and JSON import: parsing, column matching, typed batched INSERTs |
 | `tm-dump` | Backup to SQL (through any driver, or pg_dump / mysqldump / sqlite3) and restore |
 | `tm-store` | Saved connections, query history, favourites, settings; passwords and AI keys in the system keychain |
 | `tm-ssh` | SSH tunnels that local drivers connect through |
@@ -137,6 +137,7 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [x] Export the loaded rows, or every row of the table, read page by page (⌘E)
 - [x] Export Tables…: several tables at once, a file each, into a folder
 - [x] Import CSV into a table: delimiter sniffing, header matching, typed values
+- [x] Import JSON into a table: an array of objects, `{"data": […]}` or NDJSON; keys are matched to columns, `null` and missing keys are NULL, nested values go in as JSON text
 - [x] Back up to SQL and restore from SQL (round trip tested live on Postgres and MySQL, and on screen with SQLite; pg_dump / mysqldump / sqlite3 used when installed)
 - [x] Migrate a MySQL or MariaDB database to PostgreSQL, after pgstream: dry-run check, data-decided types, one-snapshot keyset copy with COPY, stop and resume from a checkpoint, SQL left for review (tested live: MySQL 8.4 and MariaDB 11.4 into PostgreSQL 17)
 - [x] Migrate: views, functions, procedures and triggers translated to PostgreSQL (PL/pgSQL), made after the data; those that can't be listed with the reason (tested live)

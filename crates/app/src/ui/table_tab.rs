@@ -1087,7 +1087,7 @@ impl TableTab {
                         .ghost()
                         .small()
                         .icon(IconName::Import)
-                        .tooltip("Import CSV…")
+                        .tooltip("Import CSV or JSON…")
                         .on_click(cx.listener(|this, _, window, cx| this.import_csv(window, cx))),
                 )
             })
