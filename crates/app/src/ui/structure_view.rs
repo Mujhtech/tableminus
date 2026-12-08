@@ -840,7 +840,7 @@ fn render_storage(stats: &TableStats, cx: &App) -> impl IntoElement {
 }
 
 /// `5000` → `5,000`.
-fn grouped(n: u64) -> String {
+pub(super) fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (ix, c) in digits.chars().enumerate() {

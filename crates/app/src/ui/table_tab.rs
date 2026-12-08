@@ -298,6 +298,56 @@ impl TableTab {
         });
     }
 
+    /// Hold `size` rows a page in this tab, from the page with the first
+    /// row shown.
+    fn set_page_size(&mut self, size: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if size == self.page_size {
+            return;
+        }
+        self.confirm_discard(window, cx, move |this, _, cx| {
+            let first = this.page * this.page_size;
+            this.page_size = size;
+            this.page = first / size;
+            this.load(false, cx);
+        });
+    }
+
+    /// How many rows a page holds, for this tab only: Preferences → Table
+    /// sets the number a tab starts with.
+    fn page_size_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let size = self.page_size;
+        let default = AppState::settings(cx).page_size;
+        let tab = cx.entity().downgrade();
+        Button::new("page-size")
+            .ghost()
+            .xsmall()
+            .label(format!("Limit {}", super::structure_view::grouped(size as u64)))
+            .dropdown_caret(true)
+            .tooltip("Rows a page holds, in this tab")
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                let mut sizes = vec![50, 100, 300, 500, 1_000, 5_000, 10_000];
+                for n in [default, size] {
+                    if !sizes.contains(&n) {
+                        sizes.push(n);
+                    }
+                }
+                sizes.sort_unstable();
+                let mut menu = menu.label("Rows per page");
+                for n in sizes {
+                    let mut label = super::structure_view::grouped(n as u64);
+                    if n == default {
+                        label.push_str(" (default)");
+                    }
+                    let tab = tab.clone();
+                    let pick = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                        tab.update(cx, |tab, cx| tab.set_page_size(n, window, cx)).ok();
+                    };
+                    menu = menu.item(PopupMenuItem::new(label).checked(n == size).on_click(pick));
+                }
+                menu
+            })
+    }
+
     /// Fetch a page (and the column definitions when `with_columns`).
     fn load(&mut self, with_columns: bool, cx: &mut Context<Self>) {
         self.error = None;
@@ -1035,7 +1085,8 @@ impl TableTab {
             })
             // Rows and pages are the data's: Structure shows neither.
             .when(self.mode == Mode::Data, |d| {
-                d.child(
+                d.child(self.page_size_button(cx))
+                .child(
                     Button::new("prev")
                         .ghost()
                         .small()
