@@ -41,6 +41,8 @@ pub struct AgentsView {
     selected: Option<u64>,
     /// How to connect an agent, shown in place of the calls.
     help: bool,
+    /// The agents on this Mac, for that page.
+    setup: Entity<super::agent_setup::AgentSetup>,
     drag: super::chrome::WindowDrag,
     _observe: Subscription,
     _tick: Task<()>,
@@ -67,7 +69,17 @@ impl AgentsView {
                 }
             }
         });
-        Self { activity, agent: None, selected: None, help: false, drag: Default::default(), _observe: observe, _tick: tick }
+        let setup = cx.new(super::agent_setup::AgentSetup::new);
+        Self {
+            activity,
+            agent: None,
+            selected: None,
+            help: false,
+            setup,
+            drag: Default::default(),
+            _observe: observe,
+            _tick: tick,
+        }
     }
 
     fn save(&mut self, change: impl FnOnce(&mut AgentSettings), window: &mut Window, cx: &mut Context<Self>) {
@@ -174,10 +186,13 @@ impl AgentsView {
                     Button::new("agents-help")
                         .ghost()
                         .xsmall()
-                        .label("How to connect")
+                        .label("Connect an agent")
                         .selected(self.help)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.help = !this.help;
+                            if this.help {
+                                this.setup.update(cx, |setup, cx| setup.refresh(cx));
+                            }
                             cx.notify();
                         })),
                 )
@@ -390,7 +405,7 @@ impl AgentsView {
             .children(asking.into_iter().map(|entry| self.render_ask(entry, cx)))
             .map(|this| {
                 if self.help || empty {
-                    this.child(render_help(activity.url.as_deref(), settings.port, cx))
+                    this.child(render_help(activity.url.as_deref(), settings.port, &self.setup, cx))
                 } else {
                     this.child(
                         v_flex()
@@ -770,23 +785,21 @@ fn render_preview(outcome: &Outcome, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// How to point agents at the server.
-fn render_help(url: Option<&str>, port: u16, cx: &Context<AgentsView>) -> AnyElement {
+/// How to point agents at the server: those on this Mac with a click, any
+/// other by hand.
+fn render_help(
+    url: Option<&str>,
+    port: u16,
+    setup: &Entity<super::agent_setup::AgentSetup>,
+    cx: &Context<AgentsView>,
+) -> AnyElement {
     let theme = cx.theme();
     let url = url.map(str::to_string).unwrap_or_else(|| format!("http://127.0.0.1:{port}/mcp"));
-    let snippets = [
-        ("Claude Code", "In a terminal:", format!("claude mcp add --transport http tableminus {url}")),
-        (
-            "Cursor, Windsurf and others",
-            "In their mcp.json:",
-            format!("{{ \"mcpServers\": {{ \"tableminus\": {{ \"url\": \"{url}\" }} }} }}"),
-        ),
-        (
-            "VS Code",
-            "In .vscode/mcp.json:",
-            format!("{{ \"servers\": {{ \"tableminus\": {{ \"type\": \"http\", \"url\": \"{url}\" }} }} }}"),
-        ),
-    ];
+    let snippets = [(
+        "Other agents",
+        "In their MCP settings:",
+        format!("{{ \"mcpServers\": {{ \"tableminus\": {{ \"type\": \"http\", \"url\": \"{url}\" }} }} }}"),
+    )];
     v_flex()
         .id("agents-help-page")
         .flex_1()
@@ -804,6 +817,7 @@ fn render_help(url: Option<&str>, port: u16, cx: &Context<AgentsView>) -> AnyEle
                      your data; its calls show here as they happen.",
                 )),
         )
+        .child(setup.clone())
         .children(snippets.into_iter().enumerate().map(|(ix, (title, hint, text))| {
             let copy = text.clone();
             v_flex()

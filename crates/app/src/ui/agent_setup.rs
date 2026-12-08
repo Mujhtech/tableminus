@@ -1,0 +1,220 @@
+//! The agents on this Mac and whether TableMinus is among their MCP
+//! servers, each with a button that adds it to the agent's own settings,
+//! points it at the current address, or takes it out again. Shown in Agent
+//! Activity and in Preferences → Agents.
+
+use std::path::PathBuf;
+
+use gpui_kit::{
+    assets::IconName,
+    component::{
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+        button::{Button, ButtonVariants as _},
+        h_flex, v_flex,
+    },
+    prelude::FluentBuilder as _,
+    *,
+};
+use tm_mcp::clients::{Client, Status};
+
+use super::toast::{Toast, ToastExt as _};
+use crate::state::AppState;
+
+pub struct AgentSetup {
+    home: PathBuf,
+    /// Each agent and where it stands; `None` while the settings are read.
+    statuses: Option<Vec<(Client, Status)>>,
+    /// The agent whose settings are being written.
+    busy: Option<Client>,
+    _read: Option<Task<()>>,
+}
+
+enum Change {
+    Add,
+    /// Point its entry at the current address.
+    Update,
+    Remove,
+}
+
+impl AgentSetup {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let mut this = Self { home, statuses: None, busy: None, _read: None };
+        this.refresh(cx);
+        this
+    }
+
+    /// Read the agents' settings again (in the background: Claude Code's
+    /// can run to megabytes).
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let home = self.home.clone();
+        let read = cx.background_spawn(async move {
+            let mut statuses: Vec<(Client, Status)> =
+                Client::ALL.into_iter().map(|client| (client, client.status(&home))).collect();
+            // Those on this Mac first.
+            statuses.sort_by_key(|(_, status)| *status == Status::NotInstalled);
+            statuses
+        });
+        self._read = Some(cx.spawn(async move |this, cx| {
+            let statuses = read.await;
+            this.update(cx, |this, cx| {
+                this.statuses = Some(statuses);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Where the server is (or will be, once it is on).
+    fn url(cx: &App) -> String {
+        let activity = crate::agents::activity(cx).read(cx).url.clone();
+        activity.unwrap_or_else(|| format!("http://127.0.0.1:{}/mcp", AppState::settings(cx).agents.port))
+    }
+
+    fn change(&mut self, client: Client, change: Change, window: &mut Window, cx: &mut Context<Self>) {
+        let (home, url) = (self.home.clone(), Self::url(cx));
+        self.busy = Some(client);
+        cx.notify();
+        let done = match change {
+            Change::Add => format!("Added to {}. {}.", client.label(), client.takes_effect()),
+            Change::Update => format!("Updated {}. {}.", client.label(), client.takes_effect()),
+            Change::Remove => format!("Removed from {}", client.label()),
+        };
+        let write = cx.background_spawn(async move {
+            match change {
+                Change::Add | Change::Update => client.add(&home, &url),
+                Change::Remove => client.remove(&home),
+            }
+            .map(|_| client.status(&home))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let written = write.await;
+            this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                match written {
+                    Ok(status) => {
+                        if let Some(entry) = this.statuses.iter_mut().flatten().find(|(c, _)| *c == client) {
+                            entry.1 = status;
+                        }
+                        window.push_toast(Toast::success(done), cx);
+                    }
+                    Err(err) => window.push_toast(
+                        Toast::error(format!("{}: {}", client.label(), super::error_text(&err))),
+                        cx,
+                    ),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+/// A file's path with the home folder as `~`.
+fn tilde(path: &std::path::Path, home: &std::path::Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+fn icon(client: Client) -> IconName {
+    match client {
+        Client::ClaudeCode | Client::Codex | Client::Gemini => IconName::SquareTerminal,
+        Client::Cursor => IconName::MousePointer2,
+        Client::Windsurf => IconName::Wind,
+        Client::Copilot => IconName::Github,
+    }
+}
+
+impl Render for AgentSetup {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let url = Self::url(cx);
+        let theme = cx.theme();
+        let (muted, border, fill) = (theme.muted_foreground, theme.border, theme.foreground.opacity(0.025));
+        let (foreground, tile) = (theme.foreground, theme.secondary);
+        let (success, warning, danger) = (theme.success, theme.warning, theme.danger);
+        let statuses = self.statuses.clone().unwrap_or_default();
+        let rows: Vec<AnyElement> = statuses.into_iter().enumerate().map(|(ix, (client, status))| {
+            let busy = self.busy == Some(client);
+            let path = tilde(&client.config_path(&self.home), &self.home);
+            let (text, color): (SharedString, Hsla) = match &status {
+                Status::NotInstalled => ("Not on this Mac".into(), muted),
+                Status::Missing => (path.clone().into(), muted),
+                Status::Added { url: added } if *added == url => (format!("Added · {path}").into(), success),
+                Status::Added { .. } => ("Added for another address: update it".into(), warning),
+                Status::Unreadable(why) => (why.clone().into(), danger),
+            };
+            let button = |id: &'static str, label: &'static str| {
+                Button::new((id, ix)).small().label(label).loading(busy).disabled(self.busy.is_some())
+            };
+            let action = match &status {
+                Status::NotInstalled => None,
+                Status::Missing => Some(button("agent-add", "Add").on_click(
+                    cx.listener(move |this, _, window, cx| this.change(client, Change::Add, window, cx)),
+                )),
+                Status::Added { url: added } if *added == url => Some(button("agent-remove", "Remove").ghost().on_click(
+                    cx.listener(move |this, _, window, cx| this.change(client, Change::Remove, window, cx)),
+                )),
+                Status::Added { .. } => Some(button("agent-update", "Update").on_click(
+                    cx.listener(move |this, _, window, cx| this.change(client, Change::Update, window, cx)),
+                )),
+                // Its file stays as it is: the lines to add by hand.
+                Status::Unreadable(_) => {
+                    let snippet = client.snippet(&url);
+                    Some(button("agent-copy", "Copy Settings").on_click(move |_, window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(snippet.clone()));
+                        window.push_toast(Toast::success("Copied: add it to the agent's settings"), cx);
+                    }))
+                }
+            };
+            let installed = status != Status::NotInstalled;
+            h_flex()
+                .min_h(px(46.))
+                .px_3()
+                .py_2()
+                .gap_3()
+                .when(ix > 0, |this| this.border_t_1().border_color(border))
+                .child(
+                    div()
+                        .size(px(28.))
+                        .flex_shrink_0()
+                        .rounded(px(7.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(tile)
+                        .child(Icon::new(icon(client)).small().text_color(if installed { foreground } else { muted })),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(div().text_sm().when(!installed, |d| d.text_color(muted)).child(client.label()))
+                        .child(div().text_xs().text_color(color).truncate().child(text)),
+                )
+                .children(action)
+                .into_any_element()
+        }).collect();
+        v_flex()
+            .flex_shrink_0()
+            .gap_1p5()
+            .child(div().px_1().text_xs().font_semibold().text_color(muted).child("Agents on this Mac"))
+            .child(
+                v_flex()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(fill)
+                    .children(rows)
+                    .when(self.statuses.is_none(), |this| {
+                        this.child(div().px_3().py_3().text_xs().text_color(muted).child("Looking for agents…"))
+                    }),
+            )
+            .child(div().px_1().text_xs().text_color(muted).child(
+                "Add writes TableMinus into the agent's own MCP settings; everything else in them stays as it was.",
+            ))
+    }
+}

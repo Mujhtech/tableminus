@@ -13,6 +13,7 @@
 //! one, must be too. Each agent gets a session, and everything it does is
 //! reported to the app as an [`Event`].
 
+pub mod clients;
 mod http;
 mod prompts;
 mod resources;

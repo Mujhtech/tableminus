@@ -71,6 +71,8 @@ pub struct SettingsView {
     query_rows: Entity<InputState>,
     font_size: Entity<InputState>,
     agents_port: Entity<InputState>,
+    /// The agents on this Mac, on the Agents pane.
+    agent_setup: Entity<super::agent_setup::AgentSetup>,
     ai_key: Entity<InputState>,
     ai_url: Entity<InputState>,
     ai_model: Entity<InputState>,
@@ -177,6 +179,7 @@ impl SettingsView {
             query_rows,
             font_size,
             agents_port,
+            agent_setup: cx.new(super::agent_setup::AgentSetup::new),
             ai_key,
             ai_url,
             ai_model,
@@ -195,6 +198,9 @@ impl SettingsView {
         if self.page != page {
             // The window fits the new page as it draws.
             self.page = page;
+            if page == Page::Agents {
+                self.agent_setup.update(cx, |setup, cx| setup.refresh(cx));
+            }
             window.blur(cx);
             cx.notify();
         }
@@ -627,6 +633,7 @@ impl SettingsView {
                 ],
                 cx,
             ),
+            self.agent_setup.clone().into_any_element(),
             section(
                 Some("Permissions"),
                 vec![Row::new("Changes to data").description(changes_hint).control(changes)],

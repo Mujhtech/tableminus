@@ -8,10 +8,12 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 getrandom = "0.3.4"
-serde_json.workspace = true
+# Agents' settings keep their order when TableMinus is added to them.
+serde_json = { workspace = true, features = ["preserve_order"] }
 tiny_http = "0.12.0"
 tm-core.workspace = true
 tm-sql.workspace = true
+toml_edit = "0.25"
 
 [dev-dependencies]
 tm-driver-sqlite.workspace = true

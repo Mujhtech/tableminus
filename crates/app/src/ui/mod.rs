@@ -1,4 +1,5 @@
 pub mod actions;
+mod agent_setup;
 pub mod agents;
 mod assistant;
 mod backup;
