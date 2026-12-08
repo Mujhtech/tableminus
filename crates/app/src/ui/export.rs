@@ -26,7 +26,10 @@ use gpui_kit::{
 };
 use super::toast::{Toast, ToastExt as _};
 use tm_core::{Database, Dialect, TableInfo, Value};
-use tm_export::{Format, Options, SqlTarget};
+use tm_export::{CsvStyle, Format, Options, Quoting, SqlTarget};
+use tm_store::{CsvQuoting, DecimalMark};
+
+use crate::state::AppState;
 
 /// Rows read per request when exporting a whole table.
 const EXPORT_PAGE: usize = 5000;
@@ -70,20 +73,36 @@ pub struct ExportSource {
 }
 
 impl ExportSource {
-    pub fn render(&self, format: Format) -> String {
-        render(self, &self.columns, &self.rows, format)
+    pub fn render(&self, format: Format, csv: CsvStyle) -> String {
+        render(self, &self.columns, &self.rows, format, csv)
     }
 }
 
-fn render(source: &ExportSource, columns: &[String], rows: &[Vec<Value>], format: Format) -> String {
+fn render(source: &ExportSource, columns: &[String], rows: &[Vec<Value>], format: Format, csv: CsvStyle) -> String {
     let options = Options {
         include_header: true,
         sql: source.table.as_ref().map(|table| SqlTarget {
             dialect: source.dialect,
             table,
         }),
+        csv,
     };
     tm_export::export(format, columns, rows, &options)
+}
+
+/// CSV as Preferences → Table spell it.
+pub fn csv_style(cx: &App) -> CsvStyle {
+    let csv = AppState::settings(cx).csv;
+    CsvStyle {
+        delimiter: csv.delimiter.char(),
+        quoting: match csv.quoting {
+            CsvQuoting::IfNeeded => Quoting::IfNeeded,
+            CsvQuoting::Text => Quoting::Text,
+            CsvQuoting::All => Quoting::All,
+        },
+        line_break: csv.line_break.text(),
+        decimal_comma: csv.decimal == DecimalMark::Comma,
+    }
 }
 
 fn plural(n: usize) -> &'static str {
@@ -95,10 +114,10 @@ pub fn copy(source: &ExportSource, format: Format, window: &mut Window, cx: &mut
     let text = if format == Format::Tsv {
         tm_export::export(format, &source.columns, &source.rows, &Options {
             include_header: false,
-            sql: None,
+            ..Options::default()
         })
     } else {
-        source.render(format)
+        source.render(format, csv_style(cx))
     };
     cx.write_to_clipboard(ClipboardItem::new_string(text));
     let rows = source.rows.len();
@@ -114,13 +133,14 @@ fn copy_all(source: Rc<ExportSource>, format: Format, window: &mut Window, cx: &
         return copy(&source, format, window, cx);
     };
     window.push_toast(Toast::info(format!("Reading {}…", whole.table.display_name())), cx);
+    let csv = csv_style(cx);
     let task = cx.background_spawn(async move { whole.fetch() });
     window
         .spawn(cx, async move |cx| {
             let result = task.await;
             cx.update(|window, cx| match result {
                 Ok((columns, rows)) => {
-                    let text = render(&source, &columns, &rows, format);
+                    let text = render(&source, &columns, &rows, format, csv);
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     window.push_toast(
                         Toast::success(format!("Copied {} row{} as {}", rows.len(), plural(rows.len()), format.label())),
@@ -150,10 +170,11 @@ pub fn save(source: Rc<ExportSource>, format: Format, all: bool, window: &mut Wi
 
 /// Write the rows (`all`: every row of the table) to `path`, then say so.
 pub fn save_to(source: Rc<ExportSource>, format: Format, all: bool, path: PathBuf, window: &mut Window, cx: &mut App) {
+    let csv = csv_style(cx);
     window
         .spawn(cx, async move |cx| {
             let whole = source.whole.clone().filter(|_| all);
-            let page = (!all).then(|| (source.render(format), source.rows.len()));
+            let page = (!all).then(|| (source.render(format, csv), source.rows.len()));
             let render_source = source.clone();
             // Whole tables are read and rendered off the main thread.
             let fetched = cx
@@ -166,10 +187,10 @@ pub fn save_to(source: Rc<ExportSource>, format: Format, all: bool, path: PathBu
                 .await;
             let (text, rows, path) = match (fetched, page) {
                 (Ok((Some((columns, rows)), path)), _) => {
-                    (render(&render_source, &columns, &rows, format), rows.len(), path)
+                    (render(&render_source, &columns, &rows, format, csv), rows.len(), path)
                 }
                 (Ok((None, path)), Some((text, rows))) => (text, rows, path),
-                (Ok((None, path)), None) => (render_source.render(format), render_source.rows.len(), path),
+                (Ok((None, path)), None) => (render_source.render(format, csv), render_source.rows.len(), path),
                 (Err(err), _) => {
                     cx.update(|window, cx| {
                         window.push_toast(Toast::error(format!("Export failed: {}", super::error_text(&err))), cx)
@@ -469,7 +490,9 @@ pub fn export_tables_to(
 ) {
     let n = tables.len();
     window.push_toast(Toast::info(format!("Exporting {n} table{}…", plural(n))), cx);
-    let task = cx.background_spawn(async move { write_tables(db, &tables, format, &folder).map(|rows| (rows, folder)) });
+    let csv = csv_style(cx);
+    let task =
+        cx.background_spawn(async move { write_tables(db, &tables, format, csv, &folder).map(|rows| (rows, folder)) });
     window
         .spawn(cx, async move |cx| {
             let result = task.await;
@@ -492,14 +515,20 @@ pub fn export_tables_to(
 
 /// Every row of each table, rendered and written. Blocking. The rows
 /// written, or the first table that failed.
-fn write_tables(db: Arc<dyn Database>, tables: &[TableInfo], format: Format, folder: &Path) -> Result<usize> {
+fn write_tables(
+    db: Arc<dyn Database>,
+    tables: &[TableInfo],
+    format: Format,
+    csv: CsvStyle,
+    folder: &Path,
+) -> Result<usize> {
     use anyhow::Context as _;
     let dialect = db.dialect();
     let mut written = 0;
     for table in tables {
         let whole = WholeTable { db: db.clone(), table: table.clone(), filter: None, order: None, total: None };
         let (columns, rows) = whole.fetch().with_context(|| format!("reading {}", table.display_name()))?;
-        let options = Options { include_header: true, sql: Some(SqlTarget { dialect, table }) };
+        let options = Options { include_header: true, sql: Some(SqlTarget { dialect, table }), csv };
         let text = tm_export::export(format, &columns, &rows, &options);
         let path = folder.join(file_name(table, format));
         std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;

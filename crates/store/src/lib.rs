@@ -130,6 +130,8 @@ pub struct Settings {
     pub keep_alive: bool,
     /// How the SQL editor helps while typing.
     pub editor: EditorSettings,
+    /// How rows copied or exported as CSV are written.
+    pub csv: CsvSettings,
     /// The assistant's provider and model; its key is in the keychain.
     pub ai: AiSettings,
     /// The local MCP server that lets agents use the connections.
@@ -197,6 +199,109 @@ impl CompleteKey {
     }
 }
 
+/// How CSV is written, on copy and export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CsvSettings {
+    pub delimiter: CsvDelimiter,
+    pub quoting: CsvQuoting,
+    pub line_break: LineBreak,
+    pub decimal: DecimalMark,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CsvDelimiter {
+    #[default]
+    Comma,
+    Semicolon,
+    Tab,
+    Pipe,
+}
+
+impl CsvDelimiter {
+    pub const ALL: [CsvDelimiter; 4] = [CsvDelimiter::Comma, CsvDelimiter::Semicolon, CsvDelimiter::Tab, CsvDelimiter::Pipe];
+
+    pub fn char(self) -> char {
+        match self {
+            CsvDelimiter::Comma => ',',
+            CsvDelimiter::Semicolon => ';',
+            CsvDelimiter::Tab => '\t',
+            CsvDelimiter::Pipe => '|',
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CsvDelimiter::Comma => "Comma",
+            CsvDelimiter::Semicolon => "Semicolon",
+            CsvDelimiter::Tab => "Tab",
+            CsvDelimiter::Pipe => "Pipe",
+        }
+    }
+}
+
+/// When a field is put in double quotes; ones holding the delimiter, a
+/// quote or a line break always are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CsvQuoting {
+    #[default]
+    IfNeeded,
+    Text,
+    All,
+}
+
+impl CsvQuoting {
+    pub const ALL: [CsvQuoting; 3] = [CsvQuoting::IfNeeded, CsvQuoting::Text, CsvQuoting::All];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CsvQuoting::IfNeeded => "Quote if needed",
+            CsvQuoting::Text => "Quote text",
+            CsvQuoting::All => "Quote every field",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LineBreak {
+    /// `\r\n`, as RFC 4180 and Excel have it.
+    #[default]
+    Crlf,
+    Lf,
+    Cr,
+}
+
+impl LineBreak {
+    pub const ALL: [LineBreak; 3] = [LineBreak::Crlf, LineBreak::Lf, LineBreak::Cr];
+
+    pub fn text(self) -> &'static str {
+        match self {
+            LineBreak::Crlf => "\r\n",
+            LineBreak::Lf => "\n",
+            LineBreak::Cr => "\r",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LineBreak::Crlf => "\\r\\n",
+            LineBreak::Lf => "\\n",
+            LineBreak::Cr => "\\r",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DecimalMark {
+    #[default]
+    Dot,
+    Comma,
+}
+
 /// What agents on this machine may do through the local MCP server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -243,6 +348,7 @@ impl Default for Settings {
             query_timeout: 0,
             keep_alive: true,
             editor: EditorSettings::default(),
+            csv: CsvSettings::default(),
             ai: AiSettings::default(),
             agents: AgentSettings::default(),
         }

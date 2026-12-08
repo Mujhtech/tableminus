@@ -24,7 +24,7 @@ use gpui_kit::{
 use super::toast::{Toast, ToastExt as _};
 use tm_ai::{Client, Provider};
 use tm_core::{ParamStyle, SafeMode};
-use tm_store::{AgentChanges, Appearance, CompleteKey, Settings};
+use tm_store::{AgentChanges, Appearance, CompleteKey, CsvDelimiter, CsvQuoting, DecimalMark, LineBreak, Settings};
 
 use crate::{
     state::AppState,
@@ -54,6 +54,7 @@ fn swatches(p: &Palette, cx: &App) -> impl IntoElement {
 enum Page {
     General,
     Editor,
+    Table,
     Security,
     Ai,
     Agents,
@@ -64,6 +65,7 @@ impl Page {
         match self {
             Page::General => "General",
             Page::Editor => "Editor",
+            Page::Table => "Table",
             Page::Security => "Security",
             Page::Ai => "AI",
             Page::Agents => "Agents",
@@ -376,6 +378,7 @@ impl Render for SettingsView {
         let sections = match self.page {
             Page::General => self.general(&settings, cx),
             Page::Editor => self.editor(&settings, cx),
+            Page::Table => self.table(&settings, cx),
             Page::Security => self.security(&settings, cx),
             Page::Ai => self.ai(&settings, cx),
             Page::Agents => self.agents(&settings, cx),
@@ -554,6 +557,7 @@ impl SettingsView {
                         .pb_2()
                         .child(pane(Page::General, IconName::Settings, cx))
                         .child(pane(Page::Editor, IconName::SquareCode, cx))
+                        .child(pane(Page::Table, IconName::Table, cx))
                         .child(pane(Page::Security, IconName::ShieldCheck, cx))
                         .child(pane(Page::Ai, IconName::Sparkles, cx))
                         .child(pane(Page::Agents, IconName::Bot, cx)),
@@ -739,6 +743,82 @@ impl SettingsView {
                 cx,
             ),
         ]
+    }
+
+    /// Rows as tables show them and CSV writes them.
+    fn table(&self, settings: &Settings, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let csv = settings.csv;
+        let delimiters = CsvDelimiter::ALL
+            .iter()
+            .fold(TabBar::new("csv-delimiter").segmented().small(), |bar, d| bar.child(Tab::new().label(d.label())))
+            .selected_index(CsvDelimiter::ALL.iter().position(|d| *d == csv.delimiter).unwrap_or(0))
+            .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                this.change(|s| s.csv.delimiter = CsvDelimiter::ALL[*ix], window, cx)
+            }));
+        let view = cx.entity().downgrade();
+        let quoting = Button::new("csv-quoting")
+            .outline()
+            .small()
+            .label(csv.quoting.label())
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                CsvQuoting::ALL.into_iter().fold(menu, |menu, choice| {
+                    let view = view.clone();
+                    menu.item(PopupMenuItem::new(choice.label()).checked(choice == csv.quoting).on_click(
+                        move |_, window, cx| {
+                            view.update(cx, |this, cx| this.change(|s| s.csv.quoting = choice, window, cx)).ok();
+                        },
+                    ))
+                })
+            });
+        let line_breaks = LineBreak::ALL
+            .iter()
+            .fold(TabBar::new("csv-line-break").segmented().small(), |bar, b| bar.child(Tab::new().label(b.label())))
+            .selected_index(LineBreak::ALL.iter().position(|b| *b == csv.line_break).unwrap_or(0))
+            .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                this.change(|s| s.csv.line_break = LineBreak::ALL[*ix], window, cx)
+            }));
+        let decimals = TabBar::new("csv-decimal")
+            .segmented()
+            .small()
+            .child(Tab::new().label("1.5"))
+            .child(Tab::new().label("1,5"))
+            .selected_index((csv.decimal == DecimalMark::Comma) as usize)
+            .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                let mark = if *ix == 1 { DecimalMark::Comma } else { DecimalMark::Dot };
+                this.change(|s| s.csv.decimal = mark, window, cx)
+            }));
+        // A row as it would be written, tabs shown as arrows.
+        let sample = tm_export::export(
+            tm_export::Format::Csv,
+            &["id".into(), "name".into(), "price".into()],
+            &[vec![tm_core::Value::Int(1), tm_core::Value::from("Lovelace, Ada"), tm_core::Value::Float(9.5)]],
+            &tm_export::Options { csv: super::export::csv_style(cx), ..Default::default() },
+        );
+        let example = v_flex()
+            .items_end()
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .children(
+                sample
+                    .split(csv.line_break.text())
+                    .filter(|line| !line.is_empty())
+                    .map(|line| line.replace('\t', "→").to_string()),
+            );
+        vec![section(
+            Some("CSV"),
+            vec![
+                Row::new("Delimiter").control(delimiters),
+                Row::new("Quotes")
+                    .description("Those holding the delimiter, a quote or a line break always are")
+                    .control(quoting),
+                Row::new("Line breaks").description("\\r\\n is what Excel and RFC 4180 expect").control(line_breaks),
+                Row::new("Decimal mark").control(decimals),
+                Row::new("Example").description("For Copy as CSV and CSV exports").control(example),
+            ],
+            cx,
+        )]
     }
 
     /// Safe mode: the level new connections start with, and when to ask

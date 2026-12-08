@@ -52,10 +52,40 @@ pub struct SqlTarget<'a> {
     pub table: &'a TableInfo,
 }
 
+/// When a CSV field is put in double quotes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Quoting {
+    /// Fields holding the delimiter, a quote or a line break (RFC 4180).
+    #[default]
+    IfNeeded,
+    /// Text, and anything else needing it; numbers, booleans and NULL bare.
+    Text,
+    /// Every field but NULL, which stays empty.
+    All,
+}
+
+/// How CSV is spelled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CsvStyle {
+    pub delimiter: char,
+    pub quoting: Quoting,
+    pub line_break: &'static str,
+    /// Decimals with a comma, `1,5`, as much of Europe writes them.
+    pub decimal_comma: bool,
+}
+
+impl Default for CsvStyle {
+    fn default() -> Self {
+        Self { delimiter: ',', quoting: Quoting::IfNeeded, line_break: "\r\n", decimal_comma: false }
+    }
+}
+
 pub struct Options<'a> {
     pub include_header: bool,
     /// Needed for [`Format::SqlInsert`]; without it the table is `t`.
     pub sql: Option<SqlTarget<'a>>,
+    /// How [`Format::Csv`] is written.
+    pub csv: CsvStyle,
 }
 
 impl Default for Options<'_> {
@@ -63,25 +93,32 @@ impl Default for Options<'_> {
         Self {
             include_header: true,
             sql: None,
+            csv: CsvStyle::default(),
         }
     }
 }
 
 pub fn export(format: Format, columns: &[String], rows: &[Vec<Value>], options: &Options) -> String {
     match format {
-        Format::Csv => delimited(columns, rows, ',', options.include_header),
-        Format::Tsv => delimited(columns, rows, '\t', options.include_header),
+        Format::Csv => delimited(columns, rows, options.csv, options.include_header),
+        Format::Tsv => delimited(columns, rows, CsvStyle { delimiter: '\t', ..CsvStyle::default() }, options.include_header),
         Format::Json => json(columns, rows),
         Format::SqlInsert => inserts(columns, rows, options.sql.as_ref()),
         Format::Markdown => markdown(columns, rows),
     }
 }
 
-/// RFC 4180: quote fields holding the delimiter, quotes or line breaks.
-/// NULL is written as an empty field.
-fn delimited(columns: &[String], rows: &[Vec<Value>], delimiter: char, header: bool) -> String {
-    let field = |text: &str| {
-        if text.contains([delimiter, '"', '\n', '\r']) {
+/// RFC 4180 as `style` spells it: fields holding the delimiter, quotes or
+/// line breaks are always quoted, quotes in them doubled. NULL is written
+/// as an empty field.
+fn delimited(columns: &[String], rows: &[Vec<Value>], style: CsvStyle, header: bool) -> String {
+    let field = |text: &str, text_like: bool| {
+        let quote = match style.quoting {
+            Quoting::All => true,
+            Quoting::Text => text_like,
+            Quoting::IfNeeded => false,
+        };
+        if quote || text.contains([style.delimiter, '"', '\n', '\r']) {
             format!("\"{}\"", text.replace('"', "\"\""))
         } else {
             text.to_string()
@@ -89,18 +126,20 @@ fn delimited(columns: &[String], rows: &[Vec<Value>], delimiter: char, header: b
     };
     let mut out = String::new();
     let mut line = |cells: Vec<String>| {
-        out.push_str(&cells.join(&delimiter.to_string()));
-        out.push_str("\r\n");
+        out.push_str(&cells.join(&style.delimiter.to_string()));
+        out.push_str(style.line_break);
     };
     if header {
-        line(columns.iter().map(|c| field(c)).collect());
+        line(columns.iter().map(|c| field(c, true)).collect());
     }
     for row in rows {
         line(
             row.iter()
                 .map(|value| match value {
                     Value::Null => String::new(),
-                    value => field(&value.to_string()),
+                    Value::Float(v) if style.decimal_comma => field(&v.to_string().replace('.', ","), false),
+                    Value::Int(_) | Value::Float(_) | Value::Bool(_) => field(&value.to_string(), false),
+                    value => field(&value.to_string(), true),
                 })
                 .collect(),
         );
@@ -211,11 +250,33 @@ mod tests {
     }
 
     #[test]
+    fn csv_follows_its_style() {
+        let (columns, rows) = data();
+        let style = |delimiter, quoting, decimal_comma| Options {
+            csv: CsvStyle { delimiter, quoting, line_break: "\n", decimal_comma },
+            ..Options::default()
+        };
+        assert_eq!(
+            export(Format::Csv, &columns, &rows, &style(';', Quoting::IfNeeded, true)),
+            "id;note;score\n1;\"a, \"\"quoted\"\"\nline\";1,5\n2;;true\n"
+        );
+        // A decimal comma in a comma-separated file is quoted.
+        assert_eq!(
+            export(Format::Csv, &columns, &rows[..1], &style(',', Quoting::Text, true)),
+            "\"id\",\"note\",\"score\"\n1,\"a, \"\"quoted\"\"\nline\",\"1,5\"\n"
+        );
+        assert_eq!(
+            export(Format::Csv, &columns, &rows[1..], &style('|', Quoting::All, false)),
+            "\"id\"|\"note\"|\"score\"\n\"2\"||\"true\"\n"
+        );
+    }
+
+    #[test]
     fn tsv_without_header() {
         let (columns, rows) = data();
         let options = Options {
             include_header: false,
-            sql: None,
+            ..Options::default()
         };
         let text = export(Format::Tsv, &columns, &rows[1..], &options);
         assert_eq!(text, "2\t\ttrue\r\n");
@@ -242,6 +303,7 @@ mod tests {
                 dialect: Dialect::Mysql,
                 table: &table,
             }),
+            ..Options::default()
         };
         let text = export(Format::SqlInsert, &columns, &rows[1..], &options);
         assert_eq!(
