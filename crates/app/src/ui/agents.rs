@@ -440,6 +440,12 @@ impl AgentsView {
         let production = entry.call.tag.is_guarded();
         let for_session = matches!(entry.state, CallState::Asking { for_session: true, .. });
         let connection = entry.call.connection.clone().unwrap_or_default();
+        let (wants, place) = match entry.call.tool.as_str() {
+            // The connection is the one its tables come from.
+            "create_database" => ("wants a disposable database", "from"),
+            "drop_database" => ("wants to remove a disposable database", ""),
+            _ => ("wants to change data", "on"),
+        };
         v_flex()
             .flex_shrink_0()
             .mx_3()
@@ -455,9 +461,11 @@ impl AgentsView {
                     .gap_2()
                     .text_sm()
                     .child(Icon::new(IconName::TriangleAlert).small().text_color(theme.warning))
-                    .child(div().font_semibold().child(format!("{} wants to change data", entry.agent)))
-                    .child(div().text_color(theme.muted_foreground).child("on"))
-                    .child(connection_label(&entry.call, cx))
+                    .child(div().font_semibold().child(format!("{} {wants}", entry.agent)))
+                    .when(entry.call.connection.is_some(), |this| {
+                        let place = (!place.is_empty()).then(|| div().text_color(theme.muted_foreground).child(place));
+                        this.children(place).child(connection_label(&entry.call, cx))
+                    })
                     .when_some(super::workspace::tag_color(entry.call.tag, cx), |this, color| {
                         this.child(super::connections::tag_chip(entry.call.tag.label(), color))
                     }),
@@ -875,6 +883,8 @@ fn tool_name(tool: &str) -> (&'static str, IconName) {
         "describe_table" => ("Describe", IconName::Table),
         "run_query" => ("Run SQL", IconName::SquareTerminal),
         "read_schema" => ("Read schema", IconName::Network),
+        "create_database" => ("New database", IconName::Container),
+        "drop_database" => ("Remove", IconName::Container),
         _ => ("Tool", IconName::Bot),
     }
 }

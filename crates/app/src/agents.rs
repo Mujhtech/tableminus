@@ -12,13 +12,15 @@ use std::{
 use anyhow::{Result, bail};
 use gpui_kit::{App, AppContext as _, Entity, Global};
 use tm_core::{ConnectionConfig, Database};
-use tm_mcp::{Agent, Call, Event, Outcome};
+use tm_mcp::{Agent, Call, DatabaseRequest, Event, Outcome};
 use tm_store::{AgentChanges, Store};
 
 use crate::state::AppState;
 
 /// How long an agent waits for the user to allow a change.
 const ASK_TIMEOUT: Duration = Duration::from_secs(120);
+/// Why an agent may not change anything.
+const READ_ONLY: &str = "TableMinus lets agents only read. The user can allow changes in Preferences → Agents.";
 /// Calls kept in the activity list.
 const KEEP_CALLS: usize = 500;
 
@@ -117,6 +119,8 @@ impl CallState {
 enum Message {
     Event(Event),
     Ask { call: u64, reply: mpsc::Sender<Reply>, for_session: bool },
+    /// Work for the app's thread, as saving a connection the lists show.
+    Run(Box<dyn FnOnce(&mut App) + Send>),
 }
 
 impl Activity {
@@ -158,6 +162,8 @@ impl Activity {
                     reply.send(Reply::Decline).ok();
                 }
             },
+            // Done by [`receive`].
+            Message::Run(_) => {}
         }
     }
 
@@ -233,6 +239,34 @@ struct AppHost {
     changes: Mutex<AgentChanges>,
     /// Sessions and the connections they may change without asking.
     allowed: Mutex<HashSet<(String, String)>>,
+    /// The agents' names, by session.
+    agents: Mutex<HashMap<String, String>>,
+}
+
+impl AppHost {
+    /// Ask the user about `call` and wait. `Err` says why it won't happen.
+    fn ask_user(&self, call: &Call) -> Result<(), String> {
+        let (reply, answer) = mpsc::channel();
+        self.messages
+            .try_send(Message::Ask { call: call.id, reply, for_session: false })
+            .map_err(|_| "TableMinus is closing.".to_string())?;
+        match answer.recv_timeout(ASK_TIMEOUT) {
+            Ok(Reply::Decline) => Err("The user declined.".into()),
+            Ok(_) => Ok(()),
+            Err(_) => Err("No one answered in TableMinus within two minutes.".into()),
+        }
+    }
+
+    /// Run `work` on the app's thread, where the connection lists are, and
+    /// wait for its answer.
+    fn on_app<R: Send + 'static>(&self, work: impl FnOnce(&mut App) -> R + Send + 'static) -> Result<R, String> {
+        let (reply, answer) = mpsc::channel();
+        let work = Box::new(move |cx: &mut App| {
+            reply.send(work(cx)).ok();
+        });
+        self.messages.try_send(Message::Run(work)).map_err(|_| "TableMinus is closing.".to_string())?;
+        answer.recv_timeout(Duration::from_secs(30)).map_err(|_| "TableMinus didn't answer.".to_string())
+    }
 }
 
 impl tm_mcp::Host for AppHost {
@@ -266,6 +300,8 @@ impl tm_mcp::Host for AppHost {
         if full.driver.is_file_based() && !full.path.is_empty() && !std::path::Path::new(&full.path).exists() {
             bail!("the file {} doesn't exist", full.path);
         }
+        // A disposable database's container stops when Docker does.
+        crate::disposable::wake(&full)?;
         let db = tm_connect::connect(&full)?;
         self.own.lock().unwrap().insert(config.id, db.clone());
         Ok(db)
@@ -279,11 +315,13 @@ impl tm_mcp::Host for AppHost {
             return Err("This connection is read only: its safe mode refuses statements that write.".into());
         }
         match *self.changes.lock().unwrap() {
-            AgentChanges::Never => {
-                return Err("TableMinus lets agents only read. The user can allow changes in Preferences → Agents.".into());
-            }
+            AgentChanges::Never => return Err(READ_ONLY.into()),
             AgentChanges::Allow if ask == tm_core::Ask::Nothing => return Ok(()),
             _ => {}
+        }
+        // A disposable database is there to be changed.
+        if tm_core::disposable::container_of(config).is_some() && ask == tm_core::Ask::Nothing {
+            return Ok(());
         }
         // Allowed for the session: not on Production, nor where safe mode
         // asks for the password.
@@ -310,10 +348,58 @@ impl tm_mcp::Host for AppHost {
     }
 
     fn event(&self, event: Event) {
-        if let Event::Disconnected { session } = &event {
-            self.allowed.lock().unwrap().retain(|(s, _)| s != session);
+        match &event {
+            Event::Connected(agent) => {
+                self.agents.lock().unwrap().insert(agent.session.clone(), agent.label().to_string());
+            }
+            Event::Disconnected { session } => {
+                self.allowed.lock().unwrap().retain(|(s, _)| s != session);
+            }
+            _ => {}
         }
         self.messages.try_send(Message::Event(event)).ok();
+    }
+
+    fn create_database(&self, call: &Call, request: &DatabaseRequest) -> Result<ConnectionConfig, String> {
+        if matches!(*self.changes.lock().unwrap(), AgentChanges::Never) {
+            return Err(READ_ONLY.into());
+        }
+        let engine =
+            tm_disposable::Engine::of(request.engine).ok_or("TableMinus makes postgres, mysql or redis databases.")?;
+        // Docker has to be there before the user is asked.
+        tm_disposable::Docker::find().and_then(|docker| docker.check()).map_err(|err| format!("{err:#}"))?;
+        self.ask_user(call)?;
+        let agent = self.agents.lock().unwrap().get(&call.session).cloned().unwrap_or_else(|| "Agent".into());
+        let made = crate::disposable::Request {
+            engine,
+            name: request.name.clone().unwrap_or_default(),
+            lifetime: request.lifetime,
+            schema_from: request.schema_from.clone(),
+            agent: Some(agent),
+        };
+        let config = crate::disposable::create(&made, &self.store, |_| {}).map_err(|err| format!("{err:#}"))?;
+        let saved = config.clone();
+        match self.on_app(move |cx| crate::disposable::save(&saved, cx).map_err(|err| format!("{err:#}"))) {
+            Ok(Ok(())) => Ok(config),
+            Ok(Err(err)) | Err(err) => {
+                crate::disposable::remove(&config).ok();
+                Err(format!("Couldn't save its connection: {err}"))
+            }
+        }
+    }
+
+    fn drop_database(&self, call: &Call, config: &ConnectionConfig) -> Result<(), String> {
+        if matches!(*self.changes.lock().unwrap(), AgentChanges::Never) {
+            return Err(READ_ONLY.into());
+        }
+        // One the user made is theirs to let go.
+        if config.option(tm_core::disposable::AGENT).is_empty() {
+            self.ask_user(call)?;
+        }
+        crate::disposable::remove(config).map_err(|err| format!("{err:#}"))?;
+        self.own.lock().unwrap().remove(&config.id);
+        let id = config.id;
+        self.on_app(move |cx| crate::disposable::forget(&[id], cx))
     }
 }
 
@@ -327,6 +413,7 @@ pub fn init(cx: &mut App) {
         own: Mutex::default(),
         changes: Mutex::new(AppState::settings(cx).agents.changes),
         allowed: Mutex::default(),
+        agents: Mutex::default(),
     });
     let activity = cx.new(|_| Activity::default());
     cx.set_global(Agents { activity, host, server: None, next_token: 1 });
@@ -340,6 +427,10 @@ pub fn init(cx: &mut App) {
 }
 
 fn receive(message: Message, cx: &mut App) {
+    let message = match message {
+        Message::Run(work) => return work(cx),
+        message => message,
+    };
     let ask = matches!(message, Message::Ask { .. });
     let activity = cx.global::<Agents>().activity.clone();
     activity.update(cx, |activity, cx| {
