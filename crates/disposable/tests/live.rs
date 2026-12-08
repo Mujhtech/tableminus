@@ -5,7 +5,7 @@
 use std::{process::Command, time::Duration};
 
 use tm_core::{ConnectionConfig, Database};
-use tm_disposable::{Docker, Engine, Spec, container_of, copy_schema};
+use tm_disposable::{Docker, Engine, HOST, Reach, Spec, container_of, copy_schema, url};
 
 /// Removes what the test made, however it ends.
 struct Made<'a> {
@@ -143,4 +143,35 @@ fn disposable_databases_on_docker() {
     assert!(names.iter().all(|name| !listed.iter().any(|c| &c.name == name)));
     // Gone already is fine.
     docker.remove(&names[0]).unwrap();
+}
+
+/// As on another machine: through `--host`, with a password, on a port
+/// picked without looking. Here the "machine" is this Mac's Docker again,
+/// so it can be reached.
+#[test]
+#[ignore]
+fn disposable_databases_elsewhere_have_passwords() {
+    let docker = Docker::on("unix:///var/run/docker.sock").unwrap();
+    docker.check().unwrap();
+    let reach = Reach { host: "127.0.0.1".into(), address: [127, 0, 0, 1].into(), local: false, tailnet: false };
+    let mut made = Made { docker: &docker, containers: Vec::new() };
+    for engine in [Engine::Postgres, Engine::Mysql, Engine::Redis] {
+        let lifetime = Duration::from_secs(600);
+        let spec = Spec { engine, name: "tm live far".into(), database: String::new(), lifetime };
+        let config = docker.create_at(&spec, &reach, |step| eprintln!("far {}: {step}", engine.name())).unwrap();
+        made.containers.push(container_of(&config).unwrap().to_string());
+        assert_eq!(config.password.len(), 24, "{engine:?}");
+        assert_eq!(config.option(HOST), "unix:///var/run/docker.sock");
+        assert!((40_000..50_000).contains(&config.port), "{}", config.port);
+        assert!(url(&config).contains(&format!(":{}@127.0.0.1:", config.password)), "{}", url(&config));
+        // In with it, and not without it.
+        let ping = if engine == Engine::Redis { "PING" } else { "SELECT 1" };
+        tm_connect::session(&config).unwrap().execute(ping).unwrap();
+        let wrong = ConnectionConfig { password: "wrong".into(), ..config.clone() };
+        let refused = tm_connect::session(&wrong).and_then(|db| db.execute(ping));
+        assert!(refused.is_err(), "{engine:?} let a wrong password in");
+        // Found and removed through the same host.
+        Docker::of(&config).unwrap().remove(container_of(&config).unwrap()).unwrap();
+        assert!(!docker_cli(&["container", "inspect", container_of(&config).unwrap()]));
+    }
 }

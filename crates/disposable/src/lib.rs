@@ -7,15 +7,23 @@
 //! [`LABEL`] label, and only a container with it is ever stopped or
 //! removed here: never one TableMinus didn't make.
 //!
-//! A server listens on 127.0.0.1 alone, on a port picked when it is made,
-//! and lets anyone on this Mac in without a password (Postgres's `trust`,
-//! MySQL's empty root password): nothing else reaches it, and nothing in it
-//! is worth a secret. It is saved as a connection tagged Testing whose
-//! options name its container and when it expires ([`tm_core::disposable`]).
+//! On this Mac a server listens on 127.0.0.1 alone, on a port picked when
+//! it is made, and lets anyone on this Mac in without a password
+//! (Postgres's `trust`, MySQL's empty root password): nothing else reaches
+//! it, and nothing in it is worth a secret.
+//!
+//! It can run on another machine instead, through a Docker context (or an
+//! `ssh://` address) naming it: a bigger machine, or one that stays up
+//! while this Mac sleeps. There a server listens only on the address this
+//! Mac reaches the machine by, which over Tailscale is its tailnet address,
+//! so only the tailnet gets to it; and it has a password of its own.
+//!
+//! It is saved as a connection tagged Testing whose options name its
+//! container, when it expires, and the machine ([`tm_core::disposable`]).
 
 use std::{
     io::Read as _,
-    net::TcpListener,
+    net::{IpAddr, Ipv4Addr, TcpListener, ToSocketAddrs as _},
     path::PathBuf,
     process::{Command, Stdio},
     thread,
@@ -25,7 +33,7 @@ use std::{
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::Value;
 pub use tm_core::disposable::{
-    AGENT, CONTAINER, EXPIRES, GROUP, OPTIONS, container_of, expires_of, extend, time_left, url,
+    AGENT, CONTAINER, EXPIRES, GROUP, HOST, OPTIONS, container_of, expires_of, extend, host_of, time_left, url,
 };
 use tm_core::{ConnectionConfig, Database, Dialect, Driver, TableKind, Tag};
 
@@ -125,21 +133,35 @@ impl Engine {
         }
     }
 
-    /// What the image is told: no password, and the database to make.
-    fn environment(self, database: &str) -> Vec<String> {
+    /// What the image is told: the password, if any, and the database to
+    /// make.
+    fn environment(self, database: &str, password: Option<&str>) -> Vec<String> {
+        let access = match (self, password) {
+            (Engine::Postgres, None) => "POSTGRES_HOST_AUTH_METHOD=trust".into(),
+            (Engine::Postgres, Some(password)) => format!("POSTGRES_PASSWORD={password}"),
+            (Engine::Mysql, None) => "MYSQL_ALLOW_EMPTY_PASSWORD=yes".into(),
+            (Engine::Mysql, Some(password)) => format!("MYSQL_ROOT_PASSWORD={password}"),
+            (Engine::Redis, _) => return Vec::new(),
+        };
         match self {
-            Engine::Postgres => vec!["POSTGRES_HOST_AUTH_METHOD=trust".into(), format!("POSTGRES_DB={database}")],
-            Engine::Mysql => vec!["MYSQL_ALLOW_EMPTY_PASSWORD=yes".into(), format!("MYSQL_DATABASE={database}")],
-            Engine::Redis => Vec::new(),
+            Engine::Postgres => vec![access, format!("POSTGRES_DB={database}")],
+            _ => vec![access, format!("MYSQL_DATABASE={database}")],
         }
     }
 
     /// The server's command, when the image's isn't right: Redis keeps
-    /// nothing on disk.
-    fn command(self) -> &'static [&'static str] {
+    /// nothing on disk, and asks for the password if there is one.
+    fn command(self, password: Option<&str>) -> Vec<String> {
         match self {
-            Engine::Redis => &["redis-server", "--save", "", "--appendonly", "no"],
-            _ => &[],
+            Engine::Redis => {
+                let mut command: Vec<String> =
+                    ["redis-server", "--save", "", "--appendonly", "no"].map(String::from).into();
+                if let Some(password) = password {
+                    command.extend(["--requirepass".into(), password.into()]);
+                }
+                command
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -185,14 +207,37 @@ pub struct Swept {
     pub gone: Vec<u64>,
 }
 
-/// The `docker` command-line tool.
+/// Where a Docker host's servers are reached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reach {
+    /// The connection's host: `127.0.0.1`, or the machine's name.
+    pub host: String,
+    /// The address servers listen on.
+    pub address: IpAddr,
+    /// It is this Mac: no password.
+    pub local: bool,
+    /// The address is a Tailscale one, so only the tailnet reaches it.
+    pub tailnet: bool,
+}
+
+impl Reach {
+    fn this_mac() -> Reach {
+        Reach { host: "127.0.0.1".into(), address: Ipv4Addr::LOCALHOST.into(), local: true, tailnet: false }
+    }
+}
+
+/// The `docker` command-line tool, and the Docker host it talks to.
 pub struct Docker {
     path: PathBuf,
+    /// A context, or an `ssh://` or `tcp://` address; empty: the tool's own
+    /// choice, this Mac's.
+    host: String,
 }
 
 impl Docker {
     /// The `docker` tool, wherever Docker Desktop, OrbStack or Homebrew put
-    /// it (apps started from Finder don't get the shell's PATH).
+    /// it (apps started from Finder don't get the shell's PATH), for this
+    /// Mac's Docker.
     pub fn find() -> Result<Docker> {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         let path = tm_dump::find_in_path("docker").or_else(|| {
@@ -205,22 +250,101 @@ impl Docker {
             .find(|path| path.is_file())
         });
         match path {
-            Some(path) => Ok(Docker { path }),
+            Some(path) => Ok(Docker { path, host: String::new() }),
             None => bail!("Docker isn't installed: disposable databases run in Docker Desktop, OrbStack or Colima"),
         }
+    }
+
+    /// The `docker` tool, for the Docker host `host` names (a context, or
+    /// an `ssh://` or `tcp://` address); empty: this Mac's.
+    pub fn on(host: &str) -> Result<Docker> {
+        Ok(Docker { host: host.trim().to_string(), ..Docker::find()? })
+    }
+
+    /// The `docker` tool, for the host a disposable connection runs on.
+    pub fn of(config: &ConnectionConfig) -> Result<Docker> {
+        Docker::on(host_of(config).unwrap_or_default())
+    }
+
+    /// The host this talks to, as given; empty: this Mac's.
+    pub fn host(&self) -> &str {
+        &self.host
     }
 
     /// Whether Docker is running: `docker info` answers.
     pub fn check(&self) -> Result<()> {
         match self.run(&["info", "--format", "{{.ServerVersion}}"], Duration::from_secs(15)) {
             Ok(_) => Ok(()),
-            Err(err) => bail!("Docker isn't running ({err:#}): start Docker Desktop or OrbStack, then try again"),
+            Err(err) if self.host.is_empty() => {
+                bail!("Docker isn't running ({err:#}): start Docker Desktop or OrbStack, then try again")
+            }
+            Err(err) => {
+                let said = format!("{err:#}");
+                bail!("Docker on {} didn't answer ({}): is it on, and Tailscale connected?", self.host, why(&said))
+            }
         }
+    }
+
+    /// The Docker contexts that run on other machines: each one's name and
+    /// address (`ssh://me@homebox`).
+    pub fn contexts(&self) -> Result<Vec<(String, String)>> {
+        let listed = self.here().run(&["context", "ls", "--format", "{{json .}}"], SHORT)?;
+        Ok(listed
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|context| {
+                let name = context.get("Name")?.as_str()?;
+                let endpoint = context.get("DockerEndpoint")?.as_str()?;
+                machine(endpoint).map(|_| (name.to_string(), endpoint.to_string()))
+            })
+            .collect())
+    }
+
+    /// Where this host's servers are reached: this Mac's on 127.0.0.1;
+    /// another machine's at the address its name has here, a tailnet one
+    /// where it has one.
+    pub fn reach(&self) -> Result<Reach> {
+        if self.host.is_empty() {
+            return Ok(Reach::this_mac());
+        }
+        let endpoint = match self.host.contains("://") {
+            true => self.host.clone(),
+            false => {
+                let args = ["context", "inspect", &self.host, "--format", "{{.Endpoints.docker.Host}}"];
+                let read = self.here().run(&args, SHORT);
+                read.with_context(|| format!("reading the Docker context {}", self.host))?.trim().to_string()
+            }
+        };
+        // A context for one of this Mac's own sockets.
+        let Some(machine) = machine(&endpoint) else {
+            return Ok(Reach::this_mac());
+        };
+        let found: Vec<IpAddr> = (machine.as_str(), 0)
+            .to_socket_addrs()
+            .with_context(|| format!("finding {machine}'s address: is Tailscale (or its network) connected?"))?
+            .map(|at| at.ip())
+            .collect();
+        // A tailnet address before any other, and IPv4 before IPv6.
+        let rank = |a: &IpAddr| (!on_tailnet(*a), !a.is_ipv4());
+        let address = found.iter().copied().min_by_key(rank).ok_or_else(|| anyhow!("{machine} has no address"))?;
+        Ok(Reach { host: machine, address, local: false, tailnet: on_tailnet(address) })
+    }
+
+    /// The tool, for this Mac's own settings (its contexts) rather than a
+    /// host's.
+    fn here(&self) -> Docker {
+        Docker { path: self.path.clone(), host: String::new() }
     }
 
     /// Start a server as `spec` says and wait until it takes connections.
     /// Returns its connection, not yet saved; `progress` hears each step.
-    pub fn create(&self, spec: &Spec, mut progress: impl FnMut(&str)) -> Result<ConnectionConfig> {
+    pub fn create(&self, spec: &Spec, progress: impl FnMut(&str)) -> Result<ConnectionConfig> {
+        self.create_at(spec, &self.reach()?, progress)
+    }
+
+    /// [`create`](Self::create), where `reach` (this host's, as
+    /// [`reach`](Self::reach) found it) says how it's reached.
+    pub fn create_at(&self, spec: &Spec, reach: &Reach, mut progress: impl FnMut(&str)) -> Result<ConnectionConfig> {
         let engine = spec.engine;
         let image = engine.image();
         if self.run(&["image", "inspect", "--format", "{{.Id}}", image], SHORT).is_err() {
@@ -234,11 +358,18 @@ impl Docker {
         };
         let expires = unix(SystemTime::now() + spec.lifetime);
         let name = container_name(&spec.name, salt());
-        progress(&format!("Starting {}…", engine.driver().label()));
+        // Another machine's server is reached by more than this Mac.
+        let password = (!reach.local).then(password);
+        match reach.local {
+            true => progress(&format!("Starting {}…", engine.driver().label())),
+            false => progress(&format!("Starting {} on {}…", engine.driver().label(), reach.host)),
+        }
         let mut tries = 0;
         let port = loop {
-            let port = free_port()?;
-            let args = run_args(engine, &name, port, database, expires);
+            // Another machine's ports can't be looked at from here: one is
+            // tried, and another if it's taken.
+            let port = if reach.local { free_port()? } else { 40_000 + (random_u32() % 10_000) as u16 };
+            let args = run_args(engine, &name, reach.address, port, database, expires, password.as_deref());
             match self.run(&args.iter().map(String::as_str).collect::<Vec<_>>(), LONG) {
                 Ok(_) => break port,
                 Err(err) => {
@@ -247,7 +378,7 @@ impl Docker {
                     // Taken between picking it and Docker binding it.
                     let message = format!("{err:#}");
                     let taken = message.contains("already allocated") || message.contains("in use");
-                    if !taken || tries == 2 {
+                    if !taken || tries == 4 {
                         return Err(err).with_context(|| format!("starting {image}"));
                     }
                     tries += 1;
@@ -259,12 +390,16 @@ impl Docker {
         config.name = spec.name.clone();
         config.tag = Tag::Testing;
         config.group = GROUP.into();
-        config.host = "127.0.0.1".into();
+        config.host = reach.host.clone();
         config.port = port;
         config.user = engine.user().into();
+        config.password = password.unwrap_or_default();
         config.database = database.into();
         config.options.insert(CONTAINER.into(), name.clone());
         config.options.insert(EXPIRES.into(), expires.to_string());
+        if !self.host.is_empty() {
+            config.options.insert(HOST.into(), self.host.clone());
+        }
         progress(&format!("Waiting for {} to take connections…", engine.driver().label()));
         if let Err(err) = self.ready(&name, &config) {
             self.remove(&name).ok();
@@ -357,8 +492,8 @@ impl Docker {
 
     /// Remove the containers whose time is up (by their connection's
     /// [`EXPIRES`], else their label) and say which of `connections` lost
-    /// theirs. `connections` are this Mac's: another Mac's containers
-    /// aren't here to find.
+    /// theirs. `connections` are those on this host: another host's
+    /// containers aren't here to find.
     pub fn sweep(&self, connections: &[ConnectionConfig], now: SystemTime) -> Result<Swept> {
         let containers = self.list()?;
         let (expired, mut gone) = plan_sweep(&containers, connections, unix(now));
@@ -394,7 +529,13 @@ impl Docker {
             dirs.extend(std::env::split_paths(&path));
         }
         dirs.extend(["/usr/local/bin", "/opt/homebrew/bin"].map(PathBuf::from));
+        let host: Vec<&str> = match self.host.as_str() {
+            "" => Vec::new(),
+            address if address.contains("://") => vec!["--host", address],
+            context => vec!["--context", context],
+        };
         let mut child = Command::new(&self.path)
+            .args(host)
             .args(args)
             .env("PATH", std::env::join_paths(dirs).unwrap_or_default())
             .stdin(Stdio::null())
@@ -552,20 +693,59 @@ fn containers(inspected: &Value) -> Vec<Container> {
         .collect()
 }
 
-/// `docker run` for a server on 127.0.0.1:`port`.
-fn run_args(engine: Engine, name: &str, port: u16, database: &str, expires: u64) -> Vec<String> {
+/// The machine a Docker address names (`ssh://me@homebox:22`: homebox);
+/// None for this Mac's sockets.
+fn machine(endpoint: &str) -> Option<String> {
+    let (scheme, rest) = endpoint.split_once("://")?;
+    if !matches!(scheme, "ssh" | "tcp" | "http" | "https") {
+        return None;
+    }
+    let authority = rest.split('/').next()?;
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next()?,
+        None => authority.split(':').next()?,
+    };
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// Whether `address` is a Tailscale one: 100.64.0.0/10 or fd7a:115c:a1e0::/48.
+pub fn on_tailnet(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 100 && (64..128).contains(&b)
+        }
+        IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+/// `docker run` for a server on `address`:`port`.
+fn run_args(
+    engine: Engine,
+    name: &str,
+    address: IpAddr,
+    port: u16,
+    database: &str,
+    expires: u64,
+    password: Option<&str>,
+) -> Vec<String> {
     let mut args: Vec<String> = ["run", "--detach", "--name", name].map(String::from).into();
     let engine_label = format!("{ENGINE_LABEL}={}", engine.name());
     let labels = [format!("{LABEL}=1"), format!("{EXPIRES_LABEL}={expires}"), engine_label];
     for label in labels {
         args.extend(["--label".into(), label]);
     }
-    args.extend(["--publish".into(), format!("127.0.0.1:{port}:{}", engine.port())]);
-    for variable in engine.environment(database) {
+    let address = match address {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    args.extend(["--publish".into(), format!("{address}:{port}:{}", engine.port())]);
+    for variable in engine.environment(database, password) {
         args.extend(["--env".into(), variable]);
     }
     args.push(engine.image().into());
-    args.extend(engine.command().iter().map(|arg| arg.to_string()));
+    args.extend(engine.command(password));
     args
 }
 
@@ -594,10 +774,39 @@ fn salt() -> u32 {
     nanos ^ std::process::id().rotate_left(12)
 }
 
+/// Random bits, from the system.
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    let read = std::fs::File::open("/dev/urandom").and_then(|mut random| random.read_exact(&mut bytes));
+    if read.is_err() {
+        // Not as good, but never the same twice.
+        for (ix, byte) in bytes.iter_mut().enumerate() {
+            *byte = (salt().rotate_left(ix as u32 * 7) ^ new_id() as u32) as u8;
+        }
+    }
+    bytes
+}
+
+fn random_u32() -> u32 {
+    u32::from_le_bytes(random_bytes())
+}
+
+/// A password of 24 letters and digits.
+fn password() -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    random_bytes::<24>().iter().map(|byte| CHARS[*byte as usize % CHARS.len()] as char).collect()
+}
+
 /// A port nothing on 127.0.0.1 listens on now.
 fn free_port() -> Result<u16> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).context("finding a free port")?;
     Ok(listener.local_addr()?.port())
+}
+
+/// What went wrong reaching another machine's Docker: ssh's own words,
+/// when Docker quotes them after its own.
+fn why(said: &str) -> &str {
+    said.rsplit_once("stderr=").map_or(said, |(_, ssh)| ssh).trim().trim_start_matches("ssh: ")
 }
 
 fn first_line(text: &str, otherwise: &str) -> String {
@@ -634,16 +843,59 @@ mod tests {
 
     #[test]
     fn a_server_listens_on_this_mac_alone_and_says_whose_it_is() {
-        let args = run_args(Engine::Postgres, "tableminus-shop-abc123", 55432, "shop", 1_800_000_000);
+        let here = IpAddr::from(Ipv4Addr::LOCALHOST);
+        let args = run_args(Engine::Postgres, "tableminus-shop-abc123", here, 55432, "shop", 1_800_000_000, None);
         let args = args.join(" ");
         assert!(args.starts_with("run --detach --name tableminus-shop-abc123 "), "{args}");
         assert!(args.contains("--label dev.tableminus.disposable=1"));
         assert!(args.contains("--label dev.tableminus.expires=1800000000"));
         assert!(args.contains("--publish 127.0.0.1:55432:5432"));
-        assert!(args.contains("--env POSTGRES_DB=shop"));
+        assert!(args.contains("--env POSTGRES_HOST_AUTH_METHOD=trust --env POSTGRES_DB=shop"));
         assert!(args.ends_with(" postgres:17"));
-        let redis = run_args(Engine::Redis, "r", 56379, "", 1);
+        let redis = run_args(Engine::Redis, "r", here, 56379, "", 1, None);
         assert_eq!(&redis[redis.len() - 6..], ["redis:8-alpine", "redis-server", "--save", "", "--appendonly", "no"]);
+    }
+
+    #[test]
+    fn another_machines_server_has_a_password_and_its_tailnet_address() {
+        let tailnet: IpAddr = "100.101.102.103".parse().unwrap();
+        let args = run_args(Engine::Mysql, "m", tailnet, 41234, "shop", 1, Some("pw")).join(" ");
+        assert!(args.contains("--publish 100.101.102.103:41234:3306"), "{args}");
+        assert!(args.contains("--env MYSQL_ROOT_PASSWORD=pw --env MYSQL_DATABASE=shop"), "{args}");
+        assert!(!args.contains("EMPTY_PASSWORD"));
+        let postgres = run_args(Engine::Postgres, "p", tailnet, 1, "app", 1, Some("pw")).join(" ");
+        assert!(postgres.contains("--env POSTGRES_PASSWORD=pw") && !postgres.contains("trust"), "{postgres}");
+        let v6: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let redis = run_args(Engine::Redis, "r", v6, 46379, "", 1, Some("pw"));
+        assert!(redis.join(" ").contains("--publish [fd7a:115c:a1e0::1]:46379:6379"));
+        assert_eq!(&redis[redis.len() - 2..], ["--requirepass", "pw"]);
+
+        let made = password();
+        assert_eq!(made.len(), 24);
+        assert!(made.chars().all(|c| c.is_ascii_alphanumeric()) && made != password());
+    }
+
+    #[test]
+    fn a_machine_that_doesnt_answer_says_why() {
+        let said = "error during connect: Get \"http://docker.example.com/v1.56/info\": command [ssh -l me -- homebox \
+                    docker system dial-stdio] has exited with exit status 255, make sure the URL is valid, and Docker \
+                    18.09 or later is installed on the remote host: stderr=ssh: Could not resolve hostname homebox: \
+                    nodename nor servname provided, or not known";
+        assert_eq!(why(said), "Could not resolve hostname homebox: nodename nor servname provided, or not known");
+        assert_eq!(why("Cannot connect to the Docker daemon"), "Cannot connect to the Docker daemon");
+    }
+
+    #[test]
+    fn machines_and_tailnets() {
+        assert_eq!(machine("ssh://me@homebox"), Some("homebox".into()));
+        assert_eq!(machine("ssh://me@homebox.tail1234.ts.net:2222"), Some("homebox.tail1234.ts.net".into()));
+        assert_eq!(machine("tcp://100.101.102.103:2376"), Some("100.101.102.103".into()));
+        assert_eq!(machine("ssh://[fd7a:115c:a1e0::1]:22"), Some("fd7a:115c:a1e0::1".into()));
+        assert_eq!(machine("unix:///var/run/docker.sock"), None);
+        assert_eq!(machine("orbstack"), None);
+        assert!(on_tailnet("100.64.0.1".parse().unwrap()) && on_tailnet("100.127.255.254".parse().unwrap()));
+        assert!(!on_tailnet("100.128.0.1".parse().unwrap()) && !on_tailnet("192.168.1.20".parse().unwrap()));
+        assert!(on_tailnet("fd7a:115c:a1e0:ab12::1".parse().unwrap()) && !on_tailnet("::1".parse().unwrap()));
     }
 
     #[test]

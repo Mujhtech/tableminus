@@ -1,6 +1,6 @@
 //! What makes a connection a disposable database (see `tm-disposable`,
-//! which runs them in Docker): options naming its container and when it
-//! expires.
+//! which runs them in Docker): options naming its container, when it
+//! expires and, when it isn't this Mac, the Docker host it runs on.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,14 +12,23 @@ pub const CONTAINER: &str = "disposable";
 pub const EXPIRES: &str = "expires";
 /// The connection option naming the agent that asked for it, when one did.
 pub const AGENT: &str = "agent";
+/// The connection option naming the Docker host it runs on, as the
+/// `docker` tool takes it: a context, or an `ssh://` or `tcp://` address.
+/// None: this Mac.
+pub const HOST: &str = "docker_host";
 /// The options a disposable connection keeps however it is edited.
-pub const OPTIONS: [&str; 3] = [CONTAINER, EXPIRES, AGENT];
+pub const OPTIONS: [&str; 4] = [CONTAINER, EXPIRES, AGENT, HOST];
 /// The group disposable connections are listed in.
 pub const GROUP: &str = "Disposable";
 
 /// The container of a disposable connection.
 pub fn container_of(config: &ConnectionConfig) -> Option<&str> {
     config.options.get(CONTAINER).map(String::as_str).filter(|name| !name.is_empty())
+}
+
+/// The Docker host a disposable connection runs on; None: this Mac.
+pub fn host_of(config: &ConnectionConfig) -> Option<&str> {
+    config.options.get(HOST).map(String::as_str).filter(|host| !host.is_empty())
 }
 
 /// When a disposable connection expires.
@@ -48,7 +57,8 @@ pub fn time_left(expires: SystemTime, now: SystemTime) -> String {
     }
 }
 
-/// Where a program reaches it: `postgres://postgres@127.0.0.1:55432/app`.
+/// Where a program reaches it, with its password when it has one:
+/// `postgres://postgres@127.0.0.1:55432/app`.
 pub fn url(config: &ConnectionConfig) -> String {
     let scheme = match config.driver {
         Driver::Postgres => "postgres",
@@ -56,11 +66,27 @@ pub fn url(config: &ConnectionConfig) -> String {
         Driver::Redis | Driver::Valkey => "redis",
         _ => "db",
     };
-    match (config.user.as_str(), config.database.as_str()) {
-        ("", "") => format!("{scheme}://{}:{}", config.host, config.port),
-        (user, "") => format!("{scheme}://{user}@{}:{}", config.host, config.port),
-        (user, database) => format!("{scheme}://{user}@{}:{}/{database}", config.host, config.port),
+    let who = match (escaped(&config.user), escaped(&config.password)) {
+        (user, password) if password.is_empty() => user,
+        (user, password) => format!("{user}:{password}"),
+    };
+    let at = if who.is_empty() { String::new() } else { format!("{who}@") };
+    match config.database.as_str() {
+        "" => format!("{scheme}://{at}{}:{}", config.host, config.port),
+        database => format!("{scheme}://{at}{}:{}/{}", config.host, config.port, escaped(database)),
     }
+}
+
+/// `text` as a URL part: what isn't a letter, digit or `-._~` as `%XX`.
+fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(byte as char),
+            byte => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn unix(at: SystemTime) -> u64 {
@@ -101,5 +127,9 @@ mod tests {
         let redis = ConnectionConfig { user: String::new(), port: 56379, ..ConnectionConfig::new(Driver::Redis) };
         assert_eq!(url(&redis), "redis://127.0.0.1:56379");
         assert_eq!(container_of(&redis), None);
+        let far = ConnectionConfig { host: "homebox".into(), password: "a/b c".into(), ..config };
+        assert_eq!(url(&far), "mysql://root:a%2Fb%20c@homebox:53306/shop");
+        let redis = ConnectionConfig { password: "pw".into(), ..redis };
+        assert_eq!(url(&redis), "redis://:pw@127.0.0.1:56379");
     }
 }
