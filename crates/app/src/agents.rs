@@ -72,6 +72,31 @@ pub enum CallState {
     Done(Outcome),
 }
 
+/// Agents with a call under way on one connection.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Working {
+    /// Their names, first come first.
+    pub agents: Vec<String>,
+    /// One waits for the user to allow a change.
+    pub asking: bool,
+}
+
+impl Working {
+    /// As a sentence, for a tooltip or a menu.
+    pub fn describe(&self) -> String {
+        let who = match self.agents.as_slice() {
+            [one] => format!("{one} is"),
+            [one, two] => format!("{one} and {two} are"),
+            many => format!("{} agents are", many.len()),
+        };
+        if self.asking {
+            format!("{who} waiting for you to allow a change")
+        } else {
+            format!("{who} working on this connection")
+        }
+    }
+}
+
 /// The user's answer to a change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reply {
@@ -173,6 +198,21 @@ impl Activity {
     /// Whether the agent with this session has a call under way.
     pub fn busy(&self, session: &str) -> bool {
         self.calls.iter().any(|c| c.call.session == session && c.state.is_running())
+    }
+
+    /// What agents are doing on the connection `config`, by the name they
+    /// know it by (its path, for a file whose name another one has): none
+    /// when nothing is under way there.
+    pub fn working_on(&self, config: &ConnectionConfig) -> Option<Working> {
+        let here = |name: &str| name == config.name || (!config.path.is_empty() && name == config.path);
+        let mut working = Working::default();
+        for entry in self.calls.iter().filter(|c| c.state.is_running() && c.call.connection.as_deref().is_some_and(here)) {
+            working.asking |= matches!(entry.state, CallState::Asking { .. });
+            if !working.agents.contains(&entry.agent) {
+                working.agents.push(entry.agent.clone());
+            }
+        }
+        (!working.agents.is_empty()).then_some(working)
     }
 
     /// Forget finished calls and agents that left.
@@ -425,5 +465,30 @@ mod tests {
         activity.receive(Message::Event(Event::Disconnected { session: "s1".into() }));
         activity.clear();
         assert!(activity.calls.is_empty() && activity.agents.is_empty());
+    }
+
+    #[test]
+    fn says_who_works_on_a_connection() {
+        let mut activity = Activity::default();
+        for (session, name) in [("s1", "claude-code"), ("s2", "cursor")] {
+            let agent = Agent { session: session.into(), name: name.into(), title: None, version: "1".into(), protocol: "x".into() };
+            activity.receive(Message::Event(Event::Connected(agent)));
+        }
+        let shop = ConnectionConfig { name: "Shop".into(), ..ConnectionConfig::new(tm_core::Driver::Postgres) };
+        let other = ConnectionConfig { name: "Other".into(), ..shop.clone() };
+        assert_eq!(activity.working_on(&shop), None);
+        activity.receive(Message::Event(Event::Started(call(1, false))));
+        let working = activity.working_on(&shop).unwrap();
+        assert_eq!(working.describe(), "claude-code is working on this connection");
+        assert_eq!(activity.working_on(&other), None, "another connection");
+        activity.receive(Message::Event(Event::Started(Call { session: "s2".into(), ..call(2, true) })));
+        let (reply, _answer) = mpsc::channel();
+        activity.receive(Message::Ask { call: 2, reply, for_session: false });
+        assert_eq!(activity.working_on(&shop).unwrap().describe(), "claude-code and cursor are waiting for you to allow a change");
+        for id in [1, 2] {
+            let outcome = Outcome { ok: true, summary: "done".into(), elapsed: Duration::ZERO, preview: None };
+            activity.receive(Message::Event(Event::Finished { call: id, outcome }));
+        }
+        assert_eq!(activity.working_on(&shop), None, "finished");
     }
 }

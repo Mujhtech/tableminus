@@ -1095,6 +1095,7 @@ impl Workspace {
         let driver = self.config.driver;
         let tag = self.config.tag;
         let tag_color = tag_color(tag, cx);
+        let working = crate::agents::activity(cx).read(cx).working_on(&self.config);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let place = if driver.is_file_based() {
@@ -1114,9 +1115,10 @@ impl Workspace {
         } else {
             None
         };
-        let tooltip = match &self.failure {
-            Some(_) => "The connection isn't answering. Click for what to do".to_string(),
-            None => self.config.subtitle(),
+        let tooltip = match (&self.failure, &working) {
+            (Some(_), _) => "The connection isn't answering. Click for what to do".to_string(),
+            (None, Some(working)) => working.describe(),
+            (None, None) => self.config.subtitle(),
         };
         let pill = h_flex()
             .id("address")
@@ -1163,6 +1165,24 @@ impl Workspace {
             })
             .when_some(status, |d, status| {
                 d.child(div().absolute().right(px(9.)).top_0().bottom_0().flex().items_center().child(status))
+            })
+            // An agent at work here, in the other slot: agents share the
+            // window's connection, so a statement of yours may wait for
+            // one of theirs. It pulses while it works, and turns orange
+            // while it waits for you to allow a change.
+            .when_some(working.as_ref(), |d, working| {
+                let icon = Icon::new(IconName::Bot).size(px(16.));
+                let icon = if working.asking {
+                    icon.text_color(theme.warning).into_any_element()
+                } else {
+                    let pulse = Animation::new(std::time::Duration::from_millis(1600))
+                        .repeat()
+                        .with_easing(pulsating_between(0.35, 1.));
+                    icon.text_color(theme.primary)
+                        .with_animation("address-agent", pulse, |icon, t| icon.opacity(t))
+                        .into_any_element()
+                };
+                d.child(div().absolute().left(px(9.)).top_0().bottom_0().flex().items_center().child(icon))
             })
             // Not over the open menu.
             .when(!self.menu_open, |d| d.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)))
@@ -1211,6 +1231,8 @@ impl Workspace {
                 MenuStatus::Failing(failure.clone())
             } else if self.checking {
                 MenuStatus::Working("Checking the connection…".into())
+            } else if let Some(working) = &working {
+                MenuStatus::Working(working.describe().into())
             } else {
                 MenuStatus::Fine
             },
