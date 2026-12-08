@@ -42,12 +42,26 @@ pub enum Field {
     Flag(&'static str),
 }
 
+/// How the connection form asks for a field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry {
+    Text,
+    /// A path, typed or chosen in a file dialog: a folder's if `folder`.
+    Path { folder: bool },
+    /// One of these (value kept, name shown). The first is the engine's
+    /// default, which no value means too.
+    Choice(&'static [(&'static str, &'static str)]),
+}
+
 /// One input of the connection form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FieldSpec {
     pub field: Field,
     pub label: &'static str,
     pub placeholder: &'static str,
+    pub entry: Entry,
+    /// Rarely changed: the form tucks it under Advanced.
+    pub advanced: bool,
 }
 
 const fn spec(field: Field, label: &'static str, placeholder: &'static str) -> FieldSpec {
@@ -55,8 +69,53 @@ const fn spec(field: Field, label: &'static str, placeholder: &'static str) -> F
         field,
         label,
         placeholder,
+        entry: Entry::Text,
+        advanced: false,
     }
 }
+
+impl FieldSpec {
+    const fn path(self) -> Self {
+        FieldSpec { entry: Entry::Path { folder: false }, ..self }
+    }
+
+    const fn folder(self) -> Self {
+        FieldSpec { entry: Entry::Path { folder: true }, ..self }
+    }
+
+    const fn choice(self, choices: &'static [(&'static str, &'static str)]) -> Self {
+        FieldSpec { entry: Entry::Choice(choices), ..self }
+    }
+
+    const fn advanced(self) -> Self {
+        FieldSpec { advanced: true, ..self }
+    }
+
+    /// Which of the choices `value` is, as the engine reads it: case,
+    /// spaces, `-` and `_` aside.
+    pub fn choice_of(&self, value: &str) -> Option<usize> {
+        let Entry::Choice(choices) = self.entry else {
+            return None;
+        };
+        let words = |text: &str| {
+            let text = text.to_ascii_lowercase().replace(['-', '_'], " ");
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let value = words(value);
+        if value.is_empty() {
+            return Some(0);
+        }
+        choices.iter().position(|(choice, _)| words(choice) == value)
+    }
+}
+
+/// `sslmode` as PostgreSQL and CockroachDB read it.
+const PG_SSL: &[(&str, &str)] = &[("prefer", "Prefer"), ("require", "Require"), ("disable", "Disable")];
+/// `sslmode` as MySQL reads it.
+const MYSQL_SSL: &[(&str, &str)] =
+    &[("disable", "Disable"), ("prefer", "Prefer"), ("require", "Require"), ("verify", "Require and verify")];
+/// SQL Server's `encrypt`.
+const ENCRYPT: &[(&str, &str)] = &[("on", "On"), ("off", "Off"), ("required", "Required")];
 
 impl Driver {
     pub const ALL: [Driver; 15] = [
@@ -184,16 +243,16 @@ impl Driver {
     /// to run on connecting and how often to ping.
     pub fn fields(self) -> Vec<FieldSpec> {
         let mut fields = self.engine_fields();
-        fields.push(spec(
-            Field::Option("safe_mode"),
-            "Safe mode",
-            "alert, alert writes, password, password writes, read only or silent",
-        ));
+        fields.push(spec(Field::Option("safe_mode"), "Safe mode", "").choice(&crate::SafeMode::CHOICES).advanced());
         if !self.is_file_based() && !self.is_cloud_api() {
-            fields.push(spec(Field::Option("startup"), "Startup", "Statements run on connecting, as SET …; SET …"));
+            fields.push(
+                spec(Field::Option("startup"), "Startup", "Statements run on connecting, as SET …; SET …").advanced(),
+            );
             // MongoDB's driver keeps its own connections alive.
             if self != Driver::Mongo {
-                fields.push(spec(Field::Option("keepalive"), "Keep alive", "Seconds between pings (empty: none)"));
+                fields.push(
+                    spec(Field::Option("keepalive"), "Keep alive", "Seconds between pings (empty: none)").advanced(),
+                );
             }
         }
         fields
@@ -210,21 +269,24 @@ impl Driver {
                 spec(Database, db_label, db_placeholder),
             ]
         };
+        // A root certificate to trust, beside the system's.
+        let ca = |placeholder: &'static str| spec(Option("sslrootcert"), "CA file", placeholder).path().advanced();
+        let socket = |placeholder: &'static str| spec(Option("socket"), "Socket", placeholder).advanced();
         match self {
-            Driver::Sqlite => vec![spec(File, "File", "/path/to/database.sqlite")],
-            Driver::DuckDb => vec![spec(File, "File", "/path/to/data.duckdb (empty: in memory)")],
+            Driver::Sqlite => vec![spec(File, "File", "/path/to/database.sqlite").path()],
+            Driver::DuckDb => vec![spec(File, "File", "/path/to/data.duckdb (empty: in memory)").path()],
             Driver::Postgres | Driver::Cockroach => {
                 let mut fields = server("Database", "Database");
-                fields.push(spec(Option("socket"), "Socket", "/tmp or /var/run/postgresql (instead of the host)"));
-                fields.push(spec(Option("sslmode"), "SSL mode", "prefer, require or disable"));
-                fields.push(spec(Option("sslrootcert"), "CA file", "Optional root certificate (.crt)"));
+                fields.push(spec(Option("sslmode"), "SSL mode", "").choice(PG_SSL));
+                fields.push(ca("Optional root certificate (.crt)"));
+                fields.push(socket("/tmp or /var/run/postgresql (instead of the host)"));
                 fields
             }
             Driver::Mysql => {
                 let mut fields = server("Database", "Database");
-                fields.push(spec(Option("socket"), "Socket", "/tmp/mysql.sock (instead of host and port)"));
-                fields.push(spec(Option("sslmode"), "SSL mode", "disable (default), prefer, require or verify"));
-                fields.push(spec(Option("sslrootcert"), "CA file", "Optional root certificate (.pem)"));
+                fields.push(spec(Option("sslmode"), "SSL mode", "").choice(MYSQL_SSL));
+                fields.push(ca("Optional root certificate (.pem)"));
+                fields.push(socket("/tmp/mysql.sock (instead of host and port)"));
                 fields
             }
             Driver::ClickHouse => {
@@ -235,39 +297,43 @@ impl Driver {
             Driver::Cassandra => {
                 let mut fields = server("Keyspace", "Keyspace");
                 fields.push(spec(Flag("tls"), "Use TLS", ""));
-                fields.push(spec(Option("sslrootcert"), "CA file", "Optional root certificate (.pem)"));
+                fields.push(ca("Optional root certificate (.pem)"));
                 fields
             }
             Driver::Redis | Driver::Valkey => {
                 let mut fields = server("Database", "0");
-                fields.push(spec(Option("socket"), "Socket", "/tmp/redis.sock (instead of host and port)"));
                 fields.push(spec(Flag("tls"), "Use TLS", ""));
+                fields.push(socket("/tmp/redis.sock (instead of host and port)"));
                 fields
             }
             Driver::SqlServer => {
                 let mut fields = server("Database", "master");
-                fields.push(spec(Option("encrypt"), "Encryption", "on, off or required (default on)"));
+                fields.push(spec(Option("encrypt"), "Encryption", "").choice(ENCRYPT));
                 fields.push(spec(Flag("trust_cert"), "Trust server certificate", ""));
                 fields
             }
             Driver::Oracle => {
                 let mut fields = server("Service name", "FREEPDB1, ORCLPDB1, …");
-                fields.push(spec(Option("client_lib"), "Instant Client", "Folder with libclntsh (empty: system default)"));
+                fields.push(
+                    spec(Option("client_lib"), "Instant Client", "Folder with libclntsh (empty: system default)")
+                        .folder()
+                        .advanced(),
+                );
                 fields
             }
             Driver::Mongo => {
                 let mut fields = server("Database", "Database");
-                fields.push(spec(Option("auth_source"), "Auth database", "admin"));
-                fields.push(spec(Flag("tls"), "Use TLS", ""));
-                fields.push(spec(Option("sslrootcert"), "CA file", "Optional root certificate (.pem)"));
                 fields.push(spec(Option("uri"), "URI", "mongodb+srv://… (overrides the fields above)"));
+                fields.push(spec(Flag("tls"), "Use TLS", ""));
+                fields.push(spec(Option("auth_source"), "Auth database", "admin").advanced());
+                fields.push(ca("Optional root certificate (.pem)"));
                 fields
             }
             Driver::BigQuery => vec![
                 spec(Option("project"), "Project", "my-gcp-project"),
                 spec(Database, "Dataset", "Default dataset (optional)"),
                 spec(Option("location"), "Location", "US, EU, … (optional)"),
-                spec(File, "Key file", "Service account JSON (empty: gcloud login)"),
+                spec(File, "Key file", "Service account JSON (empty: gcloud login)").path(),
             ],
             Driver::Snowflake => vec![
                 spec(Host, "Account", "orgname-account or xy12345.us-east-1"),
@@ -714,6 +780,21 @@ mod tests {
             let json = serde_json::to_string(&driver).unwrap();
             assert_eq!(serde_json::from_str::<Driver>(&json).unwrap(), driver);
         }
+    }
+
+    #[test]
+    fn a_choice_reads_as_its_engine_does() {
+        let field = |driver: Driver, key| driver.fields().into_iter().find(|s| s.field == Field::Option(key)).unwrap();
+        let safe = field(Driver::Postgres, "safe_mode");
+        assert_eq!(safe.choice_of(""), Some(0));
+        assert_eq!(safe.choice_of(" Password-Writes "), safe.choice_of("password writes"));
+        assert_eq!(safe.choice_of("read_only").map(|ix| crate::SafeMode::CHOICES[ix].0), Some("read only"));
+        let ssl = field(Driver::Postgres, "sslmode");
+        assert_eq!((ssl.choice_of(""), ssl.choice_of("prefer")), (Some(0), Some(0)));
+        assert_eq!(ssl.choice_of("REQUIRE"), Some(1));
+        // A value the menu doesn't name (the engine may still take it).
+        assert_eq!(ssl.choice_of("verify-full"), None);
+        assert_eq!(field(Driver::Mysql, "socket").choice_of("x"), None);
     }
 
     #[test]

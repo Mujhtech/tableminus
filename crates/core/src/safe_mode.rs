@@ -42,6 +42,18 @@ impl SafeMode {
         (SafeMode::ReadOnly, "read only"),
     ];
 
+    /// The connection form's menu: each level's word and name, the tag's
+    /// first (as "").
+    pub const CHOICES: [(&'static str, &'static str); 7] = [
+        ("", "By tag"),
+        ("silent", "Silent"),
+        ("alert writes", "Alert before writes"),
+        ("alert", "Alert before every query"),
+        ("password writes", "Password before writes"),
+        ("password", "Password before every query"),
+        ("read only", "Read only"),
+    ];
+
     /// `config`'s level; anything unknown reads as the tag's.
     pub fn of(config: &ConnectionConfig) -> Self {
         let words: String = config
@@ -86,6 +98,15 @@ impl SafeMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_names_each_level_as_it_reads() {
+        for (word, name) in SafeMode::CHOICES {
+            let mut config = ConnectionConfig::default();
+            config.options.insert("safe_mode".into(), word.into());
+            assert_eq!(SafeMode::of(&config).label(), name);
+        }
+    }
 
     #[test]
     fn levels_read_and_ask() {

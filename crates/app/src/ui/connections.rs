@@ -19,7 +19,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use tm_core::{ConnectionConfig, Database, Driver, Field, SshConfig, Tag};
+use tm_core::{ConnectionConfig, Database, Driver, Entry, Field, FieldSpec, SshConfig, Tag};
 
 use super::workspace::tag_color;
 use crate::state::AppState;
@@ -116,6 +116,14 @@ fn file_driver(path: &str) -> Driver {
 
 type EngineSelect = SelectState<Vec<SharedString>>;
 
+/// How the form takes one of the engine's settings.
+enum Control {
+    Text(Entity<InputState>),
+    /// A menu of the spec's choices. `values` are theirs in its order, and
+    /// last the value the form opened with when it is none of them.
+    Choice(Entity<EngineSelect>, Vec<String>),
+}
+
 struct Form {
     /// The saved connection being edited, or `None` for a new one.
     editing: Option<u64>,
@@ -129,7 +137,7 @@ struct Form {
     name: Entity<InputState>,
     group: Entity<InputState>,
     /// The engine's own inputs, in `Driver::fields` order.
-    inputs: Vec<(Field, &'static str, Entity<InputState>)>,
+    inputs: Vec<(FieldSpec, Control)>,
     /// Checkboxes (`Field::Flag`).
     flags: BTreeMap<&'static str, bool>,
     ssh_host: Entity<InputState>,
@@ -147,7 +155,17 @@ fn config_id_of(form: &Option<Form>) -> u64 {
 
 impl Form {
     fn input(&self, field: Field) -> Option<&Entity<InputState>> {
-        self.inputs.iter().find(|(f, ..)| *f == field).map(|(.., input)| input)
+        self.inputs.iter().find_map(|(spec, control)| match control {
+            Control::Text(input) if spec.field == field => Some(input),
+            _ => None,
+        })
+    }
+
+    fn text_inputs(&self) -> impl Iterator<Item = &Entity<InputState>> {
+        self.inputs.iter().filter_map(|(_, control)| match control {
+            Control::Text(input) => Some(input),
+            Control::Choice(..) => None,
+        })
     }
 }
 
@@ -273,7 +291,7 @@ impl ConnectionsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut field = |value: String, placeholder: &str, masked: bool| {
+        let field = |value: String, placeholder: &str, masked: bool, window: &mut Window, cx: &mut Context<Self>| {
             let placeholder = placeholder.to_string();
             cx.new(|cx| {
                 InputState::new(window, cx)
@@ -286,6 +304,20 @@ impl ConnectionsView {
         let mut inputs = Vec::new();
         let mut flags = BTreeMap::new();
         for spec in driver.fields() {
+            if let (Entry::Choice(choices), Field::Option(key)) = (spec.entry, spec.field) {
+                let value = config.option(key);
+                let mut values: Vec<String> = choices.iter().map(|(value, _)| value.to_string()).collect();
+                let mut names: Vec<SharedString> = choices.iter().map(|(_, name)| SharedString::from(*name)).collect();
+                // A value the menu doesn't name stays as it is, at its end.
+                let ix = spec.choice_of(value).unwrap_or_else(|| {
+                    values.push(value.to_string());
+                    names.push(value.to_string().into());
+                    values.len() - 1
+                });
+                let menu = cx.new(|cx| SelectState::new(names, Some(IndexPath::default().row(ix)), window, cx));
+                inputs.push((spec, Control::Choice(menu, values)));
+                continue;
+            }
             let (value, placeholder, masked) = match spec.field {
                 Field::File => (config.path.clone(), spec.placeholder.to_string(), false),
                 Field::Host => (config.host.clone(), spec.placeholder.to_string(), false),
@@ -310,7 +342,7 @@ impl ConnectionsView {
                     continue;
                 }
             };
-            inputs.push((spec.field, spec.label, field(value, &placeholder, masked)));
+            inputs.push((spec, Control::Text(field(value, &placeholder, masked, window, cx))));
         }
         let ssh = config.ssh.clone().unwrap_or_default();
         let labels: Vec<SharedString> = Driver::ALL.iter().map(|d| SharedString::from(d.label())).collect();
@@ -362,7 +394,7 @@ impl ConnectionsView {
         if let Some(form) = self.form.as_ref() {
             let fields: Vec<Entity<InputState>> = [&form.name, &form.group]
                 .into_iter()
-                .chain(form.inputs.iter().map(|(.., input)| input))
+                .chain(form.text_inputs())
                 .chain([&form.ssh_host, &form.ssh_port, &form.ssh_user, &form.ssh_key, &form.ssh_password])
                 .cloned()
                 .collect();
@@ -444,9 +476,20 @@ impl ConnectionsView {
             options: BTreeMap::new(),
             ..form.base.clone()
         };
-        for (field, _, input) in &form.inputs {
+        for (spec, control) in &form.inputs {
+            let input = match control {
+                Control::Text(input) => input,
+                Control::Choice(menu, values) => {
+                    // The first is the engine's default: kept as no value.
+                    let row = menu.read(cx).selected_index(cx).map_or(0, |ix| ix.row);
+                    if let (Field::Option(key), Some(value)) = (spec.field, values.get(row).filter(|_| row > 0)) {
+                        config.options.insert(key.to_string(), value.clone());
+                    }
+                    continue;
+                }
+            };
             let value = text(input);
-            match field {
+            match spec.field {
                 Field::File => config.path = value,
                 Field::Host => config.host = value,
                 Field::Port => config.port = value.parse().unwrap_or(form.driver.default_port()),
@@ -724,6 +767,28 @@ impl ConnectionsView {
                 }
             })
             .ok();
+        })
+        .detach();
+    }
+
+    /// Choose a file (or a folder) for one of the form's paths.
+    fn browse_into(&mut self, input: Entity<InputState>, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: !folder,
+            directories: folder,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let path = path.to_string_lossy().to_string();
+            this.update_in(cx, |_, window, cx| input.update(cx, |input, cx| input.set_value(path, window, cx)))
+                .ok();
         })
         .detach();
     }
@@ -1179,18 +1244,51 @@ impl ConnectionsView {
             )
     }
 
+    /// A path typed or chosen with Browse….
+    fn path_input(
+        &self,
+        input: &Entity<InputState>,
+        id: impl Into<ElementId>,
+        folder: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let target = input.clone();
+        h_flex()
+            .gap_2()
+            .child(div().flex_1().child(Input::new(input).small()))
+            .child(Button::new(id).small().label("Browse…").on_click(cx.listener(move |this, _, window, cx| {
+                this.browse_into(target.clone(), folder, window, cx)
+            })))
+            .into_any_element()
+    }
+
+    /// The input for one of the engine's settings.
+    fn control(&self, spec: &FieldSpec, control: &Control, cx: &mut Context<Self>) -> AnyElement {
+        match (control, spec.entry) {
+            (Control::Choice(menu, _), _) => div()
+                .w(px(220.))
+                .child(Select::new(menu).small().accessibility_label(spec.label))
+                .into_any_element(),
+            (Control::Text(input), Entry::Path { folder }) => {
+                self.path_input(input, SharedString::from(format!("browse-{}", spec.label)), folder, cx)
+            }
+            (Control::Text(input), _) => Input::new(input).small().into_any_element(),
+        }
+    }
+
     fn render_form(&self, form: &Form, cx: &mut Context<Self>) -> impl IntoElement {
         // Wide enough for the longest label ("Instant Client", "Auth
         // database") on one line.
         const LABEL_WIDTH: f32 = 104.;
-        let label = |text: &'static str| {
+        let muted = cx.theme().muted_foreground;
+        let label = move |text: &'static str| {
             div()
                 .w(px(LABEL_WIDTH))
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .text_right()
                 .text_sm()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(muted)
                 .child(text)
         };
         let row = |text: &'static str, input: &Entity<InputState>| {
@@ -1202,12 +1300,12 @@ impl ConnectionsView {
         let tag_ix = Tag::ALL.iter().position(|t| *t == form.tag).unwrap_or(0);
         let driver = form.driver;
         let tunnels = !driver.is_file_based() && !driver.is_cloud_api();
-        let hint = |text: &'static str| {
+        let hint = move |text: &'static str| {
             div()
                 // Under the inputs: the label column and the row's gap.
                 .pl(px(LABEL_WIDTH + 12.))
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(muted)
                 .child(text)
         };
 
@@ -1255,40 +1353,32 @@ impl ConnectionsView {
                 let mut rows: Vec<AnyElement> = Vec::new();
                 let mut ix = 0;
                 while ix < form.inputs.len() {
-                    let (field, text, input) = &form.inputs[ix];
-                    let partner = form.inputs.get(ix + 1).filter(|(next, ..)| {
-                        matches!((field, next), (Field::Host, Field::Port) | (Field::User, Field::Password))
+                    let (spec, control) = &form.inputs[ix];
+                    let partner = form.inputs.get(ix + 1).filter(|(next, _)| {
+                        matches!((spec.field, next.field), (Field::Host, Field::Port) | (Field::User, Field::Password))
                     });
-                    rows.push(match (field, partner) {
-                        (_, Some((next, next_text, next_input))) => {
-                            let width = if *next == Field::Port { 88. } else { 170. };
+                    rows.push(match partner {
+                        Some((next, next_control)) => {
+                            let width = if next.field == Field::Port { 88. } else { 170. };
                             h_flex()
                                 .gap_3()
-                                .child(label(text))
-                                .child(div().flex_1().child(Input::new(input).small()))
+                                .child(label(spec.label))
+                                .child(div().flex_1().child(self.control(spec, control, cx)))
                                 .child(
                                     div()
                                         .flex_shrink_0()
                                         .text_sm()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(*next_text),
+                                        .child(next.label),
                                 )
-                                .child(div().w(px(width)).flex_shrink_0().child(Input::new(next_input).small()))
+                                .child(div().w(px(width)).flex_shrink_0().child(self.control(next, next_control, cx)))
                                 .into_any_element()
                         }
-                        (Field::File, None) => h_flex()
-                            .gap_2()
-                            .child(div().flex_1().child(row(text, input)))
-                            .child(
-                                Button::new("browse")
-                                    .small()
-                                    .label("Browse…")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.browse_file(Some(driver), window, cx)
-                                    })),
-                            )
+                        None => h_flex()
+                            .gap_3()
+                            .child(label(spec.label))
+                            .child(div().flex_1().child(self.control(spec, control, cx)))
                             .into_any_element(),
-                        _ => row(text, input).into_any_element(),
                     });
                     ix += if partner.is_some() { 2 } else { 1 };
                 }
@@ -1355,7 +1445,12 @@ impl ConnectionsView {
                             .child(div().w(px(88.)).child(Input::new(&form.ssh_port).small())),
                     )
                         .child(row("SSH user", &form.ssh_user))
-                        .child(row("Key file", &form.ssh_key))
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .child(label("Key file"))
+                                .child(div().flex_1().child(self.path_input(&form.ssh_key, "browse-ssh-key", false, cx))),
+                        )
                         .child(row("SSH password", &form.ssh_password))
                         .child(hint(
                             "Uses your ssh config, agent and known hosts. Host and port above are as seen from the SSH server. \

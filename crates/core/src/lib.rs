@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 
-pub use config::{ConnectionConfig, Driver, Field, FieldSpec, SshConfig, Tag, split_uri_credentials};
+pub use config::{ConnectionConfig, Driver, Entry, Field, FieldSpec, SshConfig, Tag, split_uri_credentials};
 pub use dialect::Dialect;
 pub use logged::{Console, ConsoleEntry, Logged, redact_passwords};
 pub use safe_mode::{Ask, SafeMode};
