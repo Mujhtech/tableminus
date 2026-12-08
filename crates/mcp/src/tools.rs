@@ -2,14 +2,15 @@
 //! Resource reads go through the same steps ([`perform`]), so the app
 //! sees them as calls too.
 
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
-use tm_core::{ConnectionConfig, Database, TableInfo, TableKind, Tag, Value as Cell};
+use tm_core::{ConnectionConfig, Database, Driver, TableInfo, TableKind, Tag, Value as Cell, disposable};
 
-use crate::{Call, Event, Host, Outcome, Preview, http::State};
+use crate::{Call, DatabaseRequest, Event, Host, Outcome, Preview, http::State};
 
-const TOOLS: [&str; 4] = ["list_connections", "list_tables", "describe_table", "run_query"];
+const TOOLS: [&str; 6] =
+    ["list_connections", "list_tables", "describe_table", "run_query", "create_database", "drop_database"];
 /// Rows sent back when the agent doesn't say, and at most.
 const DEFAULT_ROWS: usize = 100;
 const MAX_ROWS: usize = 1000;
@@ -17,6 +18,10 @@ const MAX_ROWS: usize = 1000;
 const ROWS_BUDGET: usize = 512 * 1024;
 /// About this much text of schema in one read.
 const SCHEMA_BUDGET: usize = 256 * 1024;
+/// How long a disposable database is kept when the agent doesn't say, and
+/// at most, in hours.
+const DEFAULT_HOURS: u64 = 24;
+const MAX_HOURS: u64 = 7 * 24;
 /// Characters of one value sent back.
 const CELL_LIMIT: usize = 10_000;
 /// What the app keeps for a look: the first rows, values cut short.
@@ -85,6 +90,50 @@ pub(crate) fn list() -> Value {
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
         },
+        {
+            "name": "create_database",
+            "title": "Create a disposable database",
+            "description": "Start a database of its own on this Mac (PostgreSQL, MySQL or Redis, in Docker) to try a \
+                migration, load test data or run tests against without touching a real one. It starts empty, or \
+                with the tables of a saved connection of the same engine: their columns, keys, indexes and views, \
+                no rows. The user allows it in TableMinus first. It is saved as a connection tagged Testing, whose \
+                changes run_query makes without asking, and it is removed with its data when its time is up. \
+                Returns its connection's name and a URL for programs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "engine": { "type": "string", "enum": ["postgres", "mysql", "redis"] },
+                    "schema_from": {
+                        "type": "string",
+                        "description": "A saved connection (from list_connections) of the same engine whose tables \
+                            it starts with. No rows are copied.",
+                    },
+                    "name": { "type": "string", "description": "Its connection's name; one is made up if not given." },
+                    "hours": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_HOURS,
+                        "default": DEFAULT_HOURS,
+                        "description": "How long to keep it.",
+                    },
+                },
+                "required": ["engine"],
+            },
+            "annotations": {
+                "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false,
+            },
+        },
+        {
+            "name": "drop_database",
+            "title": "Remove a disposable database",
+            "description": "Remove a disposable database (one create_database or the user made) with its data, and \
+                its connection. No other connection is ever removed. One the user made is removed only if they \
+                allow it.",
+            "inputSchema": { "type": "object", "properties": { "connection": connection }, "required": ["connection"] },
+            "annotations": {
+                "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false,
+            },
+        },
     ])
 }
 
@@ -117,7 +166,8 @@ pub(crate) fn perform(state: &State, session: &str, name: &str, args: &Value) ->
     let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
     let host = &*state.host;
     let connections = host.connections();
-    let named = text("connection");
+    // A new database names the connection its tables come from.
+    let named = if name == "create_database" { text("schema_from") } else { text("connection") };
     let config = named.as_deref().and_then(|name| find_connection(&connections, name));
     let sql = text("sql");
     let changes = match (name, config, &sql) {
@@ -131,6 +181,7 @@ pub(crate) fn perform(state: &State, session: &str, name: &str, args: &Value) ->
             None => table,
         }),
         "list_tables" => text("schema"),
+        "create_database" => Some(database_subject(args, config)),
         _ => None,
     };
     let call = Call {
@@ -167,6 +218,9 @@ fn run(
         let list: Vec<Value> = connections.iter().map(describe_connection).collect();
         return Ok(Answer { summary: plural(list.len(), "connection"), payload: Value::Array(list), preview: None });
     }
+    if call.tool == "create_database" {
+        return create_database(host, call, connections, config, args);
+    }
     let config = match (&call.connection, config) {
         (None, _) => return Err("Name a connection; list_connections gives them.".into()),
         (Some(name), None) => {
@@ -176,6 +230,18 @@ fn run(
     };
     if call.tool == "run_query" && call.subject.as_deref().is_none_or(|sql| sql.trim().is_empty()) {
         return Err("Give the SQL to run.".into());
+    }
+    if call.tool == "drop_database" {
+        if disposable::container_of(config).is_none() {
+            return Err(format!(
+                "\"{}\" isn't a disposable database: drop_database removes only those create_database or the user \
+                 made, never another connection.",
+                config.name
+            ));
+        }
+        host.drop_database(call, config)?;
+        let summary = format!("Removed {}", config.name);
+        return Ok(Answer { payload: json!({ "removed": config.name }), summary, preview: None });
     }
     // Asked before connecting: a declined change needs no connection.
     // The time taken is the statement's, not the user's to answer.
@@ -190,6 +256,93 @@ fn run(
         "read_schema" => read_schema(&*db, config),
         _ => run_query(&*db, call.subject.as_deref().unwrap_or_default(), args),
     }
+}
+
+/// Make a disposable database, starting with `from`'s tables when the
+/// agent names a connection.
+fn create_database(
+    host: &dyn Host,
+    call: &Call,
+    connections: &[ConnectionConfig],
+    from: Option<&ConnectionConfig>,
+    args: &Value,
+) -> Result<Answer, String> {
+    let asked = args.get("engine").and_then(Value::as_str).unwrap_or_default();
+    let engine = engine(asked).ok_or_else(|| match asked {
+        "" => "Name the engine: postgres, mysql or redis.".to_string(),
+        _ => format!("TableMinus makes postgres, mysql or redis databases, not \"{asked}\"."),
+    })?;
+    let schema_from = match (&call.connection, from) {
+        (None, _) => None,
+        (Some(name), None) => return Err(format!("No connection is named \"{name}\". Saved: {}.", names(connections))),
+        (Some(_), Some(_)) if engine == Driver::Redis => {
+            return Err("Redis has no tables: leave schema_from out.".into());
+        }
+        (Some(_), Some(from)) if from.driver != engine => {
+            let (kind, wanted) = (from.driver.label(), engine.label());
+            let name = &from.name;
+            return Err(format!("{name} is a {kind} connection: a {wanted} database can't start with its tables."));
+        }
+        (Some(_), Some(from)) => Some(from.clone()),
+    };
+    let name = args.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(String::from);
+    let request = DatabaseRequest { engine, name, lifetime: Duration::from_secs(hours(args) * 3600), schema_from };
+    let config = host.create_database(call, &request)?;
+    let mut payload = json!({
+        "connection": config.name,
+        "engine": config.driver.label(),
+        "host": config.host,
+        "port": config.port,
+        "user": config.user,
+        "password": "",
+        "url": disposable::url(&config),
+        "note": "Name this connection in run_query to use it: its changes run without asking. Programs reach it at \
+            url, without a password. It is removed with its data at expires_at; drop_database removes it sooner.",
+    });
+    if !config.database.is_empty() {
+        payload["database"] = json!(config.database);
+    }
+    if let Some(at) = disposable::expires_of(&config) {
+        payload["expires_at"] = json!(rfc3339(at));
+    }
+    Ok(Answer { payload, summary: format!("Made {}", config.name), preview: None })
+}
+
+/// What a `create_database` call asks for, for the user to allow.
+fn database_subject(args: &Value, from: Option<&ConnectionConfig>) -> String {
+    let asked = args.get("engine").and_then(Value::as_str).unwrap_or_default();
+    let engine = engine(asked).map_or(asked, |driver| driver.label());
+    let hours = match hours(args) {
+        1 => "an hour".to_string(),
+        hours if hours % 24 == 0 && hours > 24 => format!("{} days", hours / 24),
+        24 => "a day".to_string(),
+        hours => format!("{hours} hours"),
+    };
+    let start = match from {
+        Some(from) => format!("with the tables of {} (no rows)", from.name),
+        None => "empty".into(),
+    };
+    format!("A disposable {engine} database for {hours}, {start}")
+}
+
+/// The engines a disposable database can run.
+fn engine(name: &str) -> Option<Driver> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "postgres" | "postgresql" | "pg" => Some(Driver::Postgres),
+        "mysql" => Some(Driver::Mysql),
+        "redis" => Some(Driver::Redis),
+        _ => None,
+    }
+}
+
+fn hours(args: &Value) -> u64 {
+    args.get("hours").and_then(Value::as_u64).unwrap_or(DEFAULT_HOURS).clamp(1, MAX_HOURS)
+}
+
+/// `2026-12-09T15:04:05Z`.
+fn rfc3339(at: SystemTime) -> String {
+    let seconds = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    format!("{}Z", tm_core::time::timestamp(seconds, 0, 0).replacen(' ', "T", 1))
 }
 
 /// Every table and view with its columns, a line each, as far as
@@ -379,6 +532,13 @@ fn describe_connection(config: &ConnectionConfig) -> Value {
     if !config.database.is_empty() {
         connection["database"] = json!(config.database);
     }
+    if disposable::container_of(config).is_some() {
+        let mut about = json!({ "url": disposable::url(config) });
+        if let Some(at) = disposable::expires_of(config) {
+            about["expires_at"] = json!(rfc3339(at));
+        }
+        connection["disposable"] = about;
+    }
     connection
 }
 
@@ -446,6 +606,18 @@ mod tests {
         assert_eq!(cell(&Cell::Blob(vec![0xde, 0xad])), json!("0xdead"));
         assert_eq!(short("héllo", 2), "hé…");
         assert_eq!(short("hi", 2), "hi");
+    }
+
+    #[test]
+    fn a_new_database_is_told_plainly() {
+        let mut shop = ConnectionConfig::new(Driver::Postgres);
+        shop.name = "Shop".into();
+        let args = json!({ "engine": "pg", "hours": 72 });
+        let told = "A disposable PostgreSQL database for 3 days, with the tables of Shop (no rows)";
+        assert_eq!(database_subject(&args, Some(&shop)), told);
+        let args = json!({ "engine": "redis", "hours": 9999 });
+        assert_eq!(database_subject(&args, None), "A disposable Redis database for 7 days, empty");
+        assert_eq!(rfc3339(UNIX_EPOCH + Duration::from_secs(1_796_832_177)), "2026-12-09T16:02:57Z");
     }
 
     #[test]

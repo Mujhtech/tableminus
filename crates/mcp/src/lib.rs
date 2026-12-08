@@ -43,6 +43,32 @@ pub trait Host: Send + Sync + 'static {
 
     /// Something happened, for the app to show.
     fn event(&self, event: Event);
+
+    /// Make a disposable database as `request` asks, once the user allows
+    /// it, and save its connection. May take a while. `Err` says why not.
+    fn create_database(&self, call: &Call, request: &DatabaseRequest) -> Result<ConnectionConfig, String> {
+        let _ = (call, request);
+        Err("This TableMinus doesn't make databases.".into())
+    }
+
+    /// Remove a disposable database, its data and its connection.
+    fn drop_database(&self, call: &Call, config: &ConnectionConfig) -> Result<(), String> {
+        let _ = (call, config);
+        Err("This TableMinus doesn't remove databases.".into())
+    }
+}
+
+/// A disposable database an agent asks for (`create_database`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DatabaseRequest {
+    /// PostgreSQL, MySQL or Redis.
+    pub engine: Driver,
+    /// Its connection's name, when the agent gives one.
+    pub name: Option<String>,
+    /// How long to keep it.
+    pub lifetime: Duration,
+    /// The saved connection whose tables (no rows) it starts with.
+    pub schema_from: Option<ConnectionConfig>,
 }
 
 /// An agent that started a session.

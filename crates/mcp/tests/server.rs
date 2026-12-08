@@ -8,19 +8,25 @@ use std::{
 
 use anyhow::Result;
 use serde_json::{Value, json};
-use tm_core::{ConnectionConfig, Database, Driver};
-use tm_mcp::{Call, Event, Host, Server};
+use tm_core::{ConnectionConfig, Database, Driver, disposable};
+use tm_mcp::{Call, DatabaseRequest, Event, Host, Server};
 
 struct TestHost {
     db: Arc<dyn Database>,
     allow: bool,
     asked: Mutex<Vec<Call>>,
     events: Mutex<Vec<Event>>,
+    /// Disposable databases asked for, made and removed.
+    requests: Mutex<Vec<DatabaseRequest>>,
+    made: Mutex<Vec<ConnectionConfig>>,
+    dropped: Mutex<Vec<u64>>,
 }
 
 impl Host for TestHost {
     fn connections(&self) -> Vec<ConnectionConfig> {
-        vec![ConnectionConfig { id: 7, name: "Shop".into(), path: "shop.sqlite".into(), ..ConnectionConfig::new(Driver::Sqlite) }]
+        let sqlite = ConnectionConfig::new(Driver::Sqlite);
+        let shop = ConnectionConfig { id: 7, name: "Shop".into(), path: "shop.sqlite".into(), ..sqlite };
+        std::iter::once(shop).chain(self.made.lock().unwrap().iter().cloned()).collect()
     }
 
     fn open(&self, _: &ConnectionConfig) -> Result<Arc<dyn Database>> {
@@ -35,13 +41,38 @@ impl Host for TestHost {
     fn event(&self, event: Event) {
         self.events.lock().unwrap().push(event);
     }
+
+    fn create_database(&self, _: &Call, request: &DatabaseRequest) -> Result<ConnectionConfig, String> {
+        self.requests.lock().unwrap().push(request.clone());
+        let mut config = ConnectionConfig::new(request.engine);
+        (config.id, config.port, config.database) = (8, 55432, "app".into());
+        config.name = request.name.clone().unwrap_or_else(|| "scratch".into());
+        config.options.insert(disposable::CONTAINER.into(), "tableminus-scratch-1".into());
+        config.options.insert(disposable::EXPIRES.into(), "1796832177".into());
+        self.made.lock().unwrap().push(config.clone());
+        Ok(config)
+    }
+
+    fn drop_database(&self, _: &Call, config: &ConnectionConfig) -> Result<(), String> {
+        self.made.lock().unwrap().retain(|c| c.id != config.id);
+        self.dropped.lock().unwrap().push(config.id);
+        Ok(())
+    }
 }
 
 fn start(allow: bool) -> (Server, Arc<TestHost>) {
     let db = tm_driver_sqlite::Sqlite::in_memory().unwrap();
     db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, total REAL NOT NULL, note TEXT)").unwrap();
     db.execute("INSERT INTO orders (total, note) VALUES (9.5, 'gift'), (20, NULL), (3, 'express')").unwrap();
-    let host = Arc::new(TestHost { db: Arc::new(db), allow, asked: Mutex::default(), events: Mutex::default() });
+    let host = Arc::new(TestHost {
+        db: Arc::new(db),
+        allow,
+        asked: Mutex::default(),
+        events: Mutex::default(),
+        requests: Mutex::default(),
+        made: Mutex::default(),
+        dropped: Mutex::default(),
+    });
     (Server::start(0, host.clone()).unwrap(), host)
 }
 
@@ -140,7 +171,14 @@ fn an_agent_reads_a_database() {
 
     let tools = post(port, Some(&session), json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).json();
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["list_connections", "list_tables", "describe_table", "run_query"]);
+    assert_eq!(names, [
+        "list_connections",
+        "list_tables",
+        "describe_table",
+        "run_query",
+        "create_database",
+        "drop_database"
+    ]);
 
     let (text, _) = call(port, &session, "list_connections", json!({}));
     let connections: Value = serde_json::from_str(&text).unwrap();
@@ -240,6 +278,47 @@ fn resources_prompts_and_completions() {
 }
 
 #[test]
+fn agents_make_and_remove_disposable_databases() {
+    let (server, host) = start(true);
+    let port = server.port();
+    let session = initialize(port);
+    let (text, error) = call(port, &session, "create_database", json!({ "engine": "oracle" }));
+    assert!(error && text.contains("not \"oracle\""), "{text}");
+    let (text, error) = call(port, &session, "create_database", json!({ "engine": "postgres", "schema_from": "Shop" }));
+    assert!(error && text.contains("Shop is a SQLite connection"), "{text}");
+    assert!(host.requests.lock().unwrap().is_empty(), "neither reached the app");
+
+    let asked = json!({ "engine": "postgres", "name": "scratch", "hours": 2 });
+    let (text, error) = call(port, &session, "create_database", asked);
+    assert!(!error, "{text}");
+    let made: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(made["connection"], "scratch");
+    assert_eq!(made["url"], "postgres://postgres@127.0.0.1:55432/app");
+    assert_eq!(made["expires_at"], "2026-12-09T16:02:57Z");
+    let request = host.requests.lock().unwrap()[0].clone();
+    assert_eq!((request.engine, request.name.as_deref()), (Driver::Postgres, Some("scratch")));
+    assert_eq!((request.lifetime.as_secs(), request.schema_from), (7200, None));
+    let told = host.events.lock().unwrap().iter().rev().find_map(|e| match e {
+        Event::Started(call) if call.tool == "create_database" => call.subject.clone(),
+        _ => None,
+    });
+    assert_eq!(told.as_deref(), Some("A disposable PostgreSQL database for 2 hours, empty"));
+
+    // Listed as disposable.
+    let (text, _) = call(port, &session, "list_connections", json!({}));
+    let listed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(listed[1]["disposable"]["expires_at"], "2026-12-09T16:02:57Z");
+    assert!(listed[0].get("disposable").is_none());
+
+    // Only a disposable database is removed.
+    let (text, error) = call(port, &session, "drop_database", json!({ "connection": "Shop" }));
+    assert!(error && text.contains("isn't a disposable database"), "{text}");
+    let (text, error) = call(port, &session, "drop_database", json!({ "connection": "scratch" }));
+    assert!(!error, "{text}");
+    assert_eq!(*host.dropped.lock().unwrap(), [8]);
+}
+
+#[test]
 fn changes_wait_for_the_user() {
     let (server, host) = start(false);
     let session = initialize(server.port());
@@ -299,6 +378,9 @@ fn stopping_frees_the_port() {
         allow: false,
         asked: Mutex::default(),
         events: Mutex::default(),
+        requests: Mutex::default(),
+        made: Mutex::default(),
+        dropped: Mutex::default(),
     });
     let again = Server::start(port, host).expect("the port is free again");
     assert_eq!(again.port(), port);
