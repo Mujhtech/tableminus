@@ -1,5 +1,6 @@
 //! The New Disposable Database dialog: an engine, a name, how long to keep
-//! it, and whether it starts empty or with a saved connection's tables.
+//! it, whether it starts empty or with a saved connection's tables, and,
+//! where Docker contexts name other machines, which machine it runs on.
 
 use std::{rc::Rc, time::Duration};
 
@@ -18,7 +19,7 @@ use gpui_kit::{
     *,
 };
 use tm_core::ConnectionConfig;
-use tm_disposable::Engine;
+use tm_disposable::{Docker, Engine, Reach};
 
 use crate::{
     disposable::{self, Request},
@@ -48,7 +49,13 @@ struct DisposableForm {
     from: Option<u64>,
     /// Saved Postgres and MySQL connections.
     sources: Vec<ConnectionConfig>,
-    /// Why Docker can't be used, as found when the dialog opened.
+    /// The Docker host it runs on, as Preferences keep it; empty: this Mac.
+    host: String,
+    /// Docker contexts on other machines: names and addresses.
+    hosts: Vec<(String, String)>,
+    /// Where the host's servers are reached, once found.
+    reach: Option<Reach>,
+    /// Why Docker can't be used there, as found when it was chosen.
     docker: Option<SharedString>,
     /// The step under way while it's made.
     busy: Option<SharedString>,
@@ -65,29 +72,74 @@ impl DisposableForm {
             .into_iter()
             .filter(|c| Engine::of(c.driver).is_some_and(Engine::has_schema))
             .collect();
-        // Told now, not after filling it in.
-        let check = cx.background_spawn(async { tm_disposable::Docker::find().and_then(|docker| docker.check()) });
-        cx.spawn(async move |this, cx| {
-            if let Err(err) = check.await {
-                this.update(cx, |this, cx| {
-                    this.docker = Some(format!("{err:#}").into());
-                    cx.notify();
-                })
-                .ok();
-            }
-        })
-        .detach();
-        Self {
+        let mut form = Self {
             engine,
             name,
             lifetime: DEFAULT_LIFETIME,
             from: None,
             sources,
+            host: AppState::settings(cx).disposable_host.trim().to_string(),
+            hosts: Vec::new(),
+            reach: None,
             docker: None,
             busy: None,
             error: None,
             created,
+        };
+        form.look(cx);
+        form
+    }
+
+    /// Check Docker where it would run, and find how that's reached: told
+    /// now, not after filling it in.
+    fn look(&mut self, cx: &mut Context<Self>) {
+        let host = self.host.clone();
+        (self.reach, self.docker) = (None, None);
+        let found = cx.background_spawn({
+            let host = host.clone();
+            async move {
+                let docker = Docker::on(&host)?;
+                let hosts = docker.contexts().unwrap_or_default();
+                anyhow::Ok((hosts, docker.check().and_then(|_| docker.reach())))
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let found = found.await;
+            this.update(cx, |this, cx| {
+                // Another was chosen meanwhile.
+                if this.host != host {
+                    return;
+                }
+                match found {
+                    Ok((hosts, reach)) => {
+                        this.hosts = hosts;
+                        match reach {
+                            Ok(reach) => this.reach = Some(reach),
+                            Err(err) => this.docker = Some(format!("{err:#}").into()),
+                        }
+                    }
+                    Err(err) => this.docker = Some(format!("{err:#}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Run it on `host` from now on, agents' ones too.
+    fn set_host(&mut self, host: String, cx: &mut Context<Self>) {
+        if host == self.host {
+            return;
         }
+        self.host = host.clone();
+        let mut settings = AppState::settings(cx);
+        settings.disposable_host = host;
+        if let Err(err) = AppState::set_settings(settings, cx) {
+            self.error = Some(format!("The choice wasn't saved: {err:#}").into());
+        }
+        self.look(cx);
+        cx.notify();
     }
 
     fn source(&self) -> Option<&ConnectionConfig> {
@@ -124,6 +176,7 @@ impl DisposableForm {
             lifetime: Duration::from_secs(LIFETIMES[self.lifetime].1 * 3600),
             schema_from: self.source().cloned(),
             agent: None,
+            host: self.host.clone(),
         };
         self.busy = Some("Starting…".into());
         self.error = None;
@@ -239,6 +292,62 @@ impl Render for DisposableForm {
                     menu.item(item.on_click(choose(Some(*id))))
                 })
             });
+        let (view, current) = (cx.entity().downgrade(), self.host.clone());
+        let hosts = self.hosts.clone();
+        let host_menu = Button::new("disposable-host")
+            .outline()
+            .small()
+            .w_full()
+            .justify_start()
+            .icon(if self.host.is_empty() { IconName::Laptop } else { IconName::Network })
+            .label(if self.host.is_empty() { "This Mac".to_string() } else { self.host.clone() })
+            .dropdown_caret(true)
+            .disabled(busy)
+            .dropdown_menu(move |menu, _, _| {
+                let choose = |host: String| {
+                    let view = view.clone();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        view.update(cx, |this, cx| this.set_host(host.clone(), cx)).ok();
+                    }
+                };
+                let here = PopupMenuItem::new("This Mac").checked(current.is_empty());
+                let menu = menu.item(here.on_click(choose(String::new())));
+                hosts.iter().fold(menu.separator(), |menu, (name, address)| {
+                    let item = PopupMenuItem::new(format!("{name} · {address}")).checked(current == *name);
+                    menu.item(item.on_click(choose(name.clone())))
+                })
+            });
+        let image = self.engine.image();
+        let (about, caution): (String, Option<String>) = match &self.reach {
+            None if self.host.is_empty() => (format!("Runs {image} in Docker on this Mac."), None),
+            None => (format!("Runs {image} in Docker on {}.", self.host), None),
+            Some(reach) if reach.local => (
+                format!(
+                    "Runs {image} in Docker on this Mac, on 127.0.0.1 and without a password. It's removed with its \
+                     data when its time is up."
+                ),
+                None,
+            ),
+            Some(reach) if reach.tailnet => (
+                format!(
+                    "Runs {image} in Docker on {}, on its Tailscale address ({}), so only your tailnet reaches it, \
+                     with a password kept in your Keychain. It's removed with its data when its time is up.",
+                    reach.host, reach.address
+                ),
+                None,
+            ),
+            Some(reach) => (
+                format!(
+                    "Runs {image} in Docker on {}, at {}, with a password kept in your Keychain. It's removed with \
+                     its data when its time is up.",
+                    reach.host, reach.address
+                ),
+                Some(format!(
+                    "{} isn't a Tailscale address: anyone who reaches it can try the password.",
+                    reach.address
+                )),
+            ),
+        };
         let note = |icon: IconName, color: Hsla, text: SharedString| {
             h_flex()
                 .gap_2()
@@ -265,16 +374,15 @@ impl Render for DisposableForm {
                         }),
                 )
             })
-            .child(note(
-                IconName::Info,
-                theme.muted_foreground,
-                format!(
-                    "Runs {} in Docker on this Mac, on 127.0.0.1 and without a password. It's removed with its \
-                     data when its time is up.",
-                    self.engine.image()
+            .when(!self.hosts.is_empty() || !self.host.is_empty(), |d| {
+                d.child(
+                    v_flex().gap_1p5().child(label("Run on")).child(host_menu).child(
+                        div().text_xs().text_color(theme.muted_foreground).child("Agents' databases run there too."),
+                    ),
                 )
-                .into(),
-            ))
+            })
+            .child(note(IconName::Info, theme.muted_foreground, about.into()))
+            .when_some(caution, |d, caution| d.child(note(IconName::TriangleAlert, theme.warning, caution.into())))
             .when_some(self.docker.clone().filter(|_| self.error.is_none()), |d, problem| {
                 d.child(note(IconName::TriangleAlert, theme.warning, problem))
             })

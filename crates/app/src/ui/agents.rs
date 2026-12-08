@@ -482,7 +482,7 @@ impl AgentsView {
                     .border_color(theme.border)
                     .font_family(theme.mono_font_family.clone())
                     .text_xs()
-                    .child(entry.call.subject.clone().unwrap_or_default()),
+                    .child(subject(entry, cx)),
             )
             .child(
                 h_flex()
@@ -859,6 +859,17 @@ fn render_help(
 
 /// The connection a call named: its engine's badge and name (a file's
 /// name, when it goes by its path).
+/// What an ask is for: for a new database, with the machine it runs on
+/// when it isn't this Mac.
+fn subject(entry: &CallEntry, cx: &App) -> String {
+    let subject = entry.call.subject.clone().unwrap_or_default();
+    let host = AppState::settings(cx).disposable_host;
+    match host.trim() {
+        host if entry.call.tool == "create_database" && !host.is_empty() => format!("{subject}, on {host}"),
+        _ => subject,
+    }
+}
+
 fn connection_label(call: &tm_mcp::Call, cx: &App) -> AnyElement {
     let name = call.connection.clone().unwrap_or_default();
     let name = match std::path::Path::new(&name).file_name() {

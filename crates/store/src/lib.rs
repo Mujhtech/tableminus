@@ -152,6 +152,9 @@ pub struct Settings {
     pub ai: AiSettings,
     /// The local MCP server that lets agents use the connections.
     pub agents: AgentSettings,
+    /// Where disposable databases run: a Docker context (or `ssh://`
+    /// address) naming another machine; empty: this Mac.
+    pub disposable_host: String,
 }
 
 /// How the SQL editor helps while typing, indents and runs.
@@ -373,6 +376,7 @@ impl Default for Settings {
             estimate_rows_over: 1_000_000,
             ai: AiSettings::default(),
             agents: AgentSettings::default(),
+            disposable_host: String::new(),
         }
     }
 }

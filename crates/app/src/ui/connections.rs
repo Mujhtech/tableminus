@@ -1408,7 +1408,10 @@ impl ConnectionsView {
                     }));
                 let menu = if disposable {
                     menu.item(item("Copy URL", |_, config, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(tm_disposable::url(config)))
+                        // With its password, which the list doesn't read.
+                        let saved = AppState::store(cx).connection(config.id);
+                        let url = tm_disposable::url(saved.as_ref().unwrap_or(config));
+                        cx.write_to_clipboard(ClipboardItem::new_string(url))
                     }))
                     .item(item("Keep One More Day", |this, config, _, cx| this.keep_longer(config, cx)))
                 } else {

@@ -366,8 +366,10 @@ impl tm_mcp::Host for AppHost {
         }
         let engine =
             tm_disposable::Engine::of(request.engine).ok_or("TableMinus makes postgres, mysql or redis databases.")?;
-        // Docker has to be there before the user is asked.
-        tm_disposable::Docker::find().and_then(|docker| docker.check()).map_err(|err| format!("{err:#}"))?;
+        // Docker has to be there before the user is asked: on this Mac, or
+        // the machine Preferences name.
+        let host = self.store.settings().disposable_host.trim().to_string();
+        tm_disposable::Docker::on(&host).and_then(|docker| docker.check()).map_err(|err| format!("{err:#}"))?;
         self.ask_user(call)?;
         let agent = self.agents.lock().unwrap().get(&call.session).cloned().unwrap_or_else(|| "Agent".into());
         let made = crate::disposable::Request {
@@ -376,6 +378,7 @@ impl tm_mcp::Host for AppHost {
             lifetime: request.lifetime,
             schema_from: request.schema_from.clone(),
             agent: Some(agent),
+            host,
         };
         let config = crate::disposable::create(&made, &self.store, |_| {}).map_err(|err| format!("{err:#}"))?;
         let saved = config.clone();

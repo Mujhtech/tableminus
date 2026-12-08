@@ -1,8 +1,12 @@
 //! Disposable databases ([`tm_disposable`]) in the app: made from the
-//! connection list or by an agent, saved among this Mac's connections, and
-//! swept when their time is up, at launch and every few minutes after.
+//! connection list or by an agent, on this Mac or the machine Preferences
+//! name, saved among this Mac's connections, and swept when their time is
+//! up, at launch and every few minutes after.
 
-use std::time::{Duration, SystemTime};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, SystemTime},
+};
 
 use anyhow::{Context as _, Result};
 use gpui_kit::App;
@@ -27,6 +31,9 @@ pub struct Request {
     pub schema_from: Option<ConnectionConfig>,
     /// The agent that asked for it.
     pub agent: Option<String>,
+    /// The Docker host it runs on ([`tm_store::Settings::disposable_host`]);
+    /// empty: this Mac.
+    pub host: String,
 }
 
 /// Sweep now, and every few minutes from now on.
@@ -45,21 +52,31 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-/// Remove the containers whose time is up, and return the saved
-/// connections that have lost theirs. Nothing without Docker running.
+/// Remove the containers whose time is up, on this Mac and each machine
+/// they were made on, and return the saved connections that have lost
+/// theirs. Nothing from a host that doesn't answer: its connections stay.
 fn sweep(store: &Store) -> Vec<u64> {
-    let connections: Vec<ConnectionConfig> =
-        store.connection_list().into_iter().filter(|c| tm_disposable::container_of(c).is_some()).collect();
-    let Ok(docker) = Docker::find() else {
-        return Vec::new();
-    };
-    docker.sweep(&connections, SystemTime::now()).map(|swept| swept.gone).unwrap_or_default()
+    let mut hosts: BTreeMap<String, Vec<ConnectionConfig>> = BTreeMap::new();
+    // The machine chosen now, for those made there by another Mac.
+    hosts.entry(store.settings().disposable_host.trim().to_string()).or_default();
+    for connection in store.connection_list() {
+        if tm_disposable::container_of(&connection).is_some() {
+            let host = tm_disposable::host_of(&connection).unwrap_or_default().to_string();
+            hosts.entry(host).or_default().push(connection);
+        }
+    }
+    let mut gone = Vec::new();
+    for (host, connections) in hosts {
+        let swept = Docker::on(&host).and_then(|docker| docker.sweep(&connections, SystemTime::now()));
+        gone.extend(swept.map(|swept| swept.gone).unwrap_or_default());
+    }
+    gone
 }
 
 /// Make the database `request` asks for and return its connection, not
 /// yet saved. Blocks: run it in the background. `progress` hears each step.
 pub fn create(request: &Request, store: &Store, mut progress: impl FnMut(&str)) -> Result<ConnectionConfig> {
-    let docker = Docker::find()?;
+    let docker = Docker::on(&request.host)?;
     docker.check()?;
     let source = match &request.schema_from {
         Some(from) => {
@@ -114,7 +131,7 @@ pub fn save(config: &ConnectionConfig, cx: &mut App) -> Result<()> {
 /// background.
 pub fn remove(config: &ConnectionConfig) -> Result<()> {
     match tm_disposable::container_of(config) {
-        Some(container) => Docker::find()?.remove(container),
+        Some(container) => Docker::of(config)?.remove(container),
         None => Ok(()),
     }
 }
@@ -132,5 +149,5 @@ pub fn wake(config: &ConnectionConfig) -> Result<()> {
     if tm_disposable::container_of(config).is_none() {
         return Ok(());
     }
-    Docker::find()?.wake(config)
+    Docker::of(config)?.wake(config)
 }
