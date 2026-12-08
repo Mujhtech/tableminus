@@ -107,6 +107,12 @@ pub struct Settings {
     /// Ask before committing grid edits or running writes on every
     /// connection, not only those tagged Production.
     pub always_confirm: bool,
+    /// The safe mode a new connection starts with, as its
+    /// `options["safe_mode"]` holds it; empty follows the tag.
+    pub default_safe_mode: String,
+    /// Confirm an UPDATE or DELETE without WHERE even where the
+    /// connection's safe mode wouldn't ask.
+    pub warn_without_where: bool,
     /// Editor and grid font size, in points.
     pub font_size: u8,
     /// Save queries that are run to the History list.
@@ -155,6 +161,8 @@ impl Default for Settings {
             page_size: 300,
             query_rows: 1000,
             always_confirm: false,
+            default_safe_mode: String::new(),
+            warn_without_where: true,
             font_size: 13,
             record_history: true,
             ai: AiSettings::default(),

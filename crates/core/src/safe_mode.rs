@@ -56,8 +56,12 @@ impl SafeMode {
 
     /// `config`'s level; anything unknown reads as the tag's.
     pub fn of(config: &ConnectionConfig) -> Self {
-        let words: String = config
-            .option("safe_mode")
+        Self::named(config.option("safe_mode"))
+    }
+
+    /// The level a word names (as `options["safe_mode"]` holds it).
+    pub fn named(word: &str) -> Self {
+        let words: String = word
             .to_ascii_lowercase()
             .chars()
             .map(|c| if c == '-' || c == '_' { ' ' } else { c })
@@ -75,6 +79,19 @@ impl SafeMode {
             SafeMode::PasswordWrites => "Password before writes",
             SafeMode::Password => "Password before every query",
             SafeMode::ReadOnly => "Read only",
+        }
+    }
+
+    /// What the level does, in TablePlus's words.
+    pub fn about(self) -> &'static str {
+        match self {
+            SafeMode::ByTag => "Connections tagged Production warn before changes; others don't",
+            SafeMode::Silent => "Send queries without any warning",
+            SafeMode::AlertWrites => "Warn before queries, except SELECT, SHOW and EXPLAIN",
+            SafeMode::Alert => "Warn before every query",
+            SafeMode::PasswordWrites => "Ask for the password before queries, except SELECT, SHOW and EXPLAIN",
+            SafeMode::Password => "Ask for the password before every query",
+            SafeMode::ReadOnly => "Refuse queries that change data",
         }
     }
 

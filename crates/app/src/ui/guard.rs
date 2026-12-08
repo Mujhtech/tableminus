@@ -49,6 +49,16 @@ impl Guard {
         self.mode.ask(self.tag, AppState::settings(cx).always_confirm, writes)
     }
 
+    /// What to do before `statements`, which `writes` or only read: as the
+    /// safe mode says, but an UPDATE or DELETE without WHERE is confirmed
+    /// even where it would run at once, unless Preferences say not to.
+    pub fn ask_for(&self, statements: &[String], dialect: Dialect, writes: bool, cx: &App) -> Ask {
+        match self.ask(writes, cx) {
+            Ask::Nothing if AppState::settings(cx).warn_without_where && every_row(statements, dialect) => Ask::Confirm,
+            ask => ask,
+        }
+    }
+
     /// Call `then` as the safe mode allows `statements`, which `writes` or
     /// only read: at once, once they're confirmed, once the password is
     /// typed, or not at all (saying why).
@@ -63,17 +73,20 @@ impl Guard {
         cx: &mut App,
         then: impl Fn(&mut Window, &mut App) + 'static,
     ) {
-        match self.ask(writes, cx) {
+        match self.ask_for(statements, dialect, writes, cx) {
             Ask::Nothing => then(window, cx),
             Ask::Confirm => {
                 let production = writes && self.tag.is_guarded();
-                let (title, note) = match (production, writes) {
-                    (true, _) => ("Run on production?", Some("This connection is tagged Production, and this changes data.")),
-                    (false, true) => ("Run this?", Some("This changes data.")),
-                    (false, false) => ("Run this?", None),
+                let every_row = every_row(statements, dialect);
+                let title = if production { "Run on production?" } else { "Run this?" };
+                let note = match (production, every_row) {
+                    (true, true) => Some(format!("This connection is tagged Production and, {EVERY_ROW}")),
+                    (true, false) => Some("This connection is tagged Production, and this changes data.".into()),
+                    (false, true) => Some(format!("Careful: {EVERY_ROW}")),
+                    (false, false) => writes.then(|| "This changes data.".into()),
                 };
                 let note = note.map(SharedString::from);
-                sql_dialog::confirm(window, cx, title, note, statements, dialect, ok, production, then);
+                sql_dialog::confirm(window, cx, title, note, statements, dialect, ok, production || every_row, then);
             }
             Ask::Password => self.unlock(Some((statements, dialect)), ok, window, cx, then),
             Ask::Refuse => refuse(window, cx),
@@ -91,6 +104,7 @@ impl Guard {
     ) {
         let then: Then = Rc::new(then);
         let script: Option<SharedString> = statements.map(|(s, dialect)| sql_dialog::script(s, dialect).into());
+        let every_row = statements.is_some_and(|(s, dialect)| every_row(s, dialect));
         let (placeholder, about) = match self.by_name {
             true => ("Connection name", "Type this connection's name to go on (it has no password)."),
             false => ("Password", "Type this connection's password to go on."),
@@ -122,6 +136,9 @@ impl Guard {
                     v_flex()
                         .gap_3()
                         .child(div().text_sm().text_color(theme.muted_foreground).child(about))
+                        .when(every_row, |d| {
+                            d.child(div().text_sm().text_color(cx.theme().danger).child(format!("Careful: {EVERY_ROW}")))
+                        })
                         .when_some(script.clone(), |d, script| d.child(sql_dialog::sql_block("unlock-sql", script, cx)))
                         .child(Input::new(&input))
                         .when(wrong.get(), |d| {
@@ -149,6 +166,14 @@ impl Guard {
                 )
         });
     }
+}
+
+/// How a confirmation points out an UPDATE or DELETE without WHERE.
+const EVERY_ROW: &str = "with no WHERE, this changes every row of its table.";
+
+/// Whether any of `statements` is an UPDATE or DELETE without WHERE.
+fn every_row(statements: &[String], dialect: Dialect) -> bool {
+    statements.iter().any(|sql| tm_sql::lacks_where(sql, dialect))
 }
 
 /// Say that a read-only connection won't write.

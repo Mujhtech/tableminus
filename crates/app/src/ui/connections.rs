@@ -206,6 +206,16 @@ impl Form {
     }
 }
 
+/// A new connection with the safe mode Preferences give new ones, unless
+/// its URL named one.
+fn with_default_safe_mode(mut config: ConnectionConfig, cx: &App) -> ConnectionConfig {
+    let mode = AppState::settings(cx).default_safe_mode;
+    if !mode.is_empty() && config.option("safe_mode").is_empty() {
+        config.options.insert("safe_mode".into(), mode);
+    }
+    config
+}
+
 /// Engines per row in the "Select a connection type" grid.
 const PICKER_COLUMNS: usize = 5;
 /// A tile of that grid: width and height.
@@ -503,7 +513,7 @@ impl ConnectionsView {
     }
 
     fn new_connection(&mut self, driver: Driver, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_form(ConnectionConfig::new(driver), false, window, cx);
+        self.open_form(with_default_safe_mode(ConnectionConfig::new(driver), cx), false, window, cx);
     }
 
     /// Switch the form's engine, keeping what was typed and moving default
@@ -770,7 +780,7 @@ impl ConnectionsView {
         let url = self.url.read(cx).value().to_string();
         match ConnectionConfig::from_url(&url) {
             Some(config) => {
-                self.open_form(config, false, window, cx);
+                self.open_form(with_default_safe_mode(config, cx), false, window, cx);
                 self.url.update(cx, |i, cx| i.set_value("", window, cx));
             }
             None => {

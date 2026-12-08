@@ -329,12 +329,12 @@ impl QueryTab {
         let dialect = self.db.dialect();
         let guard = Guard::new(&self.config);
         let writes = !tm_sql::is_read_only(&sql, dialect);
-        if guard.ask(writes, cx) == Ask::Nothing {
+        let statements = vec![sql.clone()];
+        if guard.ask_for(&statements, dialect, writes, cx) == Ask::Nothing {
             return self.execute(sql, limit, window, cx);
         }
         let weak = cx.entity().downgrade();
-        let statements = vec![sql];
-        let to_run = statements[0].clone();
+        let to_run = sql;
         guard.run(&statements, dialect, writes, "Run", window, cx, move |window, cx| {
             let sql = to_run.clone();
             weak.update(cx, |tab, cx| tab.execute(sql, limit, window, cx)).ok();

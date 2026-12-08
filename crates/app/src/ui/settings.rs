@@ -1,7 +1,7 @@
-//! Preferences (⌘,), in three panes: General (appearance and theme, font
-//! size, rows per page, safe mode, history), AI (the assistant's provider,
-//! key, address and model) and Agents (the local MCP server). Changes apply
-//! at once and are saved; API keys go to the keychain.
+//! Preferences (⌘,), in panes: General (appearance and theme, font size,
+//! rows per page, history), Security (safe mode), AI (the assistant's
+//! provider, key, address and model) and Agents (the local MCP server).
+//! Changes apply at once and are saved; API keys go to the keychain.
 
 use std::{cell::Cell, rc::Rc};
 
@@ -22,6 +22,7 @@ use gpui_kit::{
 };
 use super::toast::{Toast, ToastExt as _};
 use tm_ai::{Client, Provider};
+use tm_core::SafeMode;
 use tm_store::{AgentChanges, Appearance, Settings};
 
 use crate::{
@@ -51,6 +52,7 @@ fn swatches(p: &Palette, cx: &App) -> impl IntoElement {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     General,
+    Security,
     Ai,
     Agents,
 }
@@ -59,6 +61,7 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Page::General => "General",
+            Page::Security => "Security",
             Page::Ai => "AI",
             Page::Agents => "Agents",
         }
@@ -353,6 +356,7 @@ impl Render for SettingsView {
         let settings = AppState::settings(cx);
         let sections = match self.page {
             Page::General => self.general(&settings, cx),
+            Page::Security => self.security(&settings, cx),
             Page::Ai => self.ai(&settings, cx),
             Page::Agents => self.agents(&settings, cx),
         };
@@ -384,6 +388,18 @@ impl Render for SettingsView {
             .child(content)
             .children(super::toast::layer(window, cx))
     }
+}
+
+/// A few words under the group before, as macOS puts them.
+fn note(text: &'static str, cx: &App) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .mt(px(-12.))
+        .px_1()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
+        .into_any_element()
 }
 
 /// Space under the last group.
@@ -517,6 +533,7 @@ impl SettingsView {
                         .gap_1()
                         .pb_2()
                         .child(pane(Page::General, IconName::Settings, cx))
+                        .child(pane(Page::Security, IconName::ShieldCheck, cx))
                         .child(pane(Page::Ai, IconName::Sparkles, cx))
                         .child(pane(Page::Agents, IconName::Bot, cx)),
                 ),
@@ -540,11 +557,7 @@ impl SettingsView {
             .on_click(cx.listener(|this, ix: &usize, window, cx| {
                 this.change(|s| s.appearance = APPEARANCES[*ix], window, cx)
             }));
-        let switch = |id: &'static str, on: bool, set: fn(&mut Settings, bool), cx: &mut Context<Self>| {
-            Switch::new(id)
-                .checked(on)
-                .on_click(cx.listener(move |this, on: &bool, window, cx| this.change(|s| set(s, *on), window, cx)))
-        };
+        let switch = Self::switch;
         vec![
             section(
                 Some("Display"),
@@ -572,13 +585,64 @@ impl SettingsView {
                 ],
                 cx,
             ),
+        ]
+    }
+
+    /// A switch that sets one setting.
+    fn switch(id: &'static str, on: bool, set: fn(&mut Settings, bool), cx: &mut Context<Self>) -> Switch {
+        Switch::new(id)
+            .checked(on)
+            .on_click(cx.listener(move |this, on: &bool, window, cx| this.change(|s| set(s, *on), window, cx)))
+    }
+
+    /// Safe mode: the level new connections start with, and when to ask
+    /// regardless.
+    fn security(&self, settings: &Settings, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let current = SafeMode::named(&settings.default_safe_mode);
+        let muted = cx.theme().muted_foreground;
+        let view = cx.entity().downgrade();
+        let levels = Button::new("default-safe-mode")
+            .outline()
+            .small()
+            .label(current.label())
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                SafeMode::CHOICES.iter().fold(menu, |menu, (word, _)| {
+                    let (view, mode) = (view.clone(), SafeMode::named(word));
+                    menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            v_flex()
+                                .py_0p5()
+                                .child(mode.label())
+                                .child(div().text_xs().text_color(muted).child(mode.about()))
+                        })
+                        .checked(mode == current)
+                        .on_click(move |_, window, cx| {
+                            view.update(cx, |this, cx| this.change(|s| s.default_safe_mode = word.to_string(), window, cx))
+                                .ok();
+                        }),
+                    )
+                })
+            });
+        vec![
             section(
-                Some("Safety"),
+                Some("Safe mode"),
                 vec![
-                    Row::new("Safe mode")
-                        .description("Ask before every change, on every connection. Connections tagged Production always ask.")
-                        .control(switch("always-confirm", settings.always_confirm, |s, on| s.always_confirm = on, cx)),
+                    Row::new("Safe mode for new connections").description(current.about()).control(levels),
+                    Row::new("Warn before UPDATE or DELETE without WHERE")
+                        .description("Where the safe mode would run it at once. Alert and password levels always point them out.")
+                        .control(Self::switch("warn-without-where", settings.warn_without_where, |s, on| {
+                            s.warn_without_where = on
+                        }, cx)),
+                    Row::new("Confirm changes on every connection")
+                        .description("On connections whose safe mode is By tag, not only those tagged Production")
+                        .control(Self::switch("always-confirm", settings.always_confirm, |s, on| s.always_confirm = on, cx)),
                 ],
+                cx,
+            ),
+            note(
+                "Each connection keeps its own safe mode, under Advanced in its settings. Changing this one \
+                 changes only the connections you add from now on.",
                 cx,
             ),
         ]

@@ -294,6 +294,24 @@ pub fn is_read_only(sql: &str, dialect: Dialect) -> bool {
     })
 }
 
+/// True when a statement is an UPDATE or DELETE without WHERE, which
+/// changes every row of its table. Safe mode points them out.
+pub fn lacks_where(sql: &str, dialect: Dialect) -> bool {
+    if matches!(dialect, Dialect::Redis | Dialect::Mongo) {
+        return false;
+    }
+    split(sql, dialect).into_iter().any(|range| {
+        let words = words(&sql[range], dialect);
+        // After a `WITH`'s queries, or first.
+        let changes = match words.first().map(String::as_str) {
+            Some("UPDATE" | "DELETE") => true,
+            Some("WITH") => words.iter().any(|w| w == "UPDATE" || w == "DELETE"),
+            _ => false,
+        };
+        changes && !words.iter().any(|w| w == "WHERE")
+    })
+}
+
 fn sql_has_assignment(words: &[String]) -> bool {
     words.iter().any(|w| w == "=")
 }
@@ -808,6 +826,21 @@ mod tests {
         assert!(!ro("TRUNCATE t"));
         assert!(is_read_only("PRAGMA table_info(t)", Dialect::Sqlite));
         assert!(!is_read_only("PRAGMA journal_mode = WAL", Dialect::Sqlite));
+    }
+
+    #[test]
+    fn finds_updates_and_deletes_without_where() {
+        let bare = |sql| lacks_where(sql, Dialect::Postgres);
+        assert!(bare("update t set a = 1"));
+        assert!(bare("SELECT 1; DELETE FROM t"));
+        assert!(bare("WITH x AS (SELECT 1) DELETE FROM t"));
+        assert!(bare("UPDATE t SET note = 'where'"));
+        assert!(bare("DELETE FROM t -- WHERE id = 1"));
+        assert!(!bare("UPDATE t SET a = 1 WHERE id = 2"));
+        assert!(!bare("delete from t where id in (select id from u)"));
+        assert!(!bare("SELECT * FROM t"));
+        assert!(!bare("INSERT INTO t VALUES (1)"));
+        assert!(!lacks_where("DEL key", Dialect::Redis));
     }
 
     #[test]
