@@ -38,6 +38,8 @@ pub struct Options {
     pub schema: String,
     /// Rows read and written at a time.
     pub batch_size: usize,
+    /// PostgreSQL sessions writing rows at once.
+    pub writers: usize,
     pub phase: Phase,
     /// Only these tables; `None` for all.
     pub tables: Option<BTreeSet<String>>,
@@ -47,7 +49,14 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { schema: "public".into(), batch_size: 5000, phase: Phase::All, tables: None, casts: String::new() }
+        Self {
+            schema: "public".into(),
+            batch_size: 5000,
+            writers: 4,
+            phase: Phase::All,
+            tables: None,
+            casts: String::new(),
+        }
     }
 }
 

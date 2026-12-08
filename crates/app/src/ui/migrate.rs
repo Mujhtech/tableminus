@@ -79,6 +79,7 @@ pub struct MigrateTab {
     target: Option<u64>,
     schema: Entity<InputState>,
     batch: Entity<InputState>,
+    writers: Entity<InputState>,
     casts: Entity<TextareaState>,
     phase: Phase,
     /// The database's tables, and those left out of the move.
@@ -137,6 +138,7 @@ impl MigrateTab {
         let schema_name = source.current_database().to_string();
         let schema = cx.new(|cx| InputState::new(window, cx).placeholder("public").default_value(schema_name));
         let batch = cx.new(|cx| InputState::new(window, cx).default_value(Options::default().batch_size.to_string()));
+        let writers = cx.new(|cx| InputState::new(window, cx).default_value(Options::default().writers.to_string()));
         let casts = cx.new(|cx| {
             TextareaState::new(window, cx).auto_grow(3, 8).placeholder("tinyint(1)=smallint\norders.total=numeric(12,2)")
         });
@@ -147,6 +149,11 @@ impl MigrateTab {
                 }
             }),
             cx.subscribe(&batch, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&writers, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
@@ -165,6 +172,7 @@ impl MigrateTab {
             source,
             schema,
             batch,
+            writers,
             casts,
             phase: Phase::All,
             excluded: BTreeSet::new(),
@@ -230,9 +238,11 @@ impl MigrateTab {
 
     fn options(&self, cx: &App) -> Options {
         let batch_size = self.batch.read(cx).value().trim().replace([',', '_'], "").parse().unwrap_or(0);
+        let writers = self.writers.read(cx).value().trim().parse().unwrap_or(0);
         Options {
             schema: self.schema_name(cx),
             batch_size: if batch_size == 0 { Options::default().batch_size } else { batch_size.min(1_000_000) },
+            writers: if writers == 0 { Options::default().writers } else { writers.min(16) },
             phase: self.phase,
             tables: (!self.excluded.is_empty())
                 .then(|| self.tables.iter().filter(|t| !self.excluded.contains(*t)).cloned().collect()),
@@ -300,6 +310,7 @@ impl MigrateTab {
                 None => BTreeSet::new(),
             };
             self.batch.update(cx, |input, cx| input.set_value(options.batch_size.to_string(), window, cx));
+            self.writers.update(cx, |input, cx| input.set_value(options.writers.to_string(), window, cx));
             self.casts.update(cx, |input, cx| input.set_value(options.casts.clone(), window, cx));
         }
         let options = if resume { checkpoint.options.clone() } else { self.options(cx) };
@@ -330,7 +341,8 @@ impl MigrateTab {
                 // Each holds one session: the snapshot and the temporary
                 // tables of a run live in it.
                 let source = tm_connect::session(&source).context("connecting to MySQL")?;
-                let target = tm_connect::session(&target).context("connecting to PostgreSQL")?;
+                let config = target;
+                let target = tm_connect::session(&config).context("connecting to PostgreSQL")?;
                 let plan = match reuse {
                     Some(plan) => plan,
                     None => {
@@ -360,7 +372,19 @@ impl MigrateTab {
                 if !migrate || plan.blockers().next().is_some() {
                     return Ok(None);
                 }
-                let job = Run { source: source.as_ref(), target: target.as_ref(), plan: &plan, stop: &stop, status: &status };
+                // More sessions writing rows, as many as the server lets open.
+                let writers: Vec<_> = match plan.options.phase {
+                    Phase::SchemaOnly => Vec::new(),
+                    _ => (1..plan.options.writers).map_while(|_| tm_connect::session(&config).ok()).collect(),
+                };
+                let job = Run {
+                    source: source.as_ref(),
+                    target: target.as_ref(),
+                    writers: writers.iter().map(|w| w.as_ref()).collect(),
+                    plan: &plan,
+                    stop: &stop,
+                    status: &status,
+                };
                 let mut save = |checkpoint: &Checkpoint| {
                     if let Ok(json) = serde_json::to_value(checkpoint) {
                         let _ = store.save_migration(&key, &json);
@@ -607,11 +631,21 @@ impl MigrateTab {
                 Phase::DataOnly => "Rows into tables made before, parents first.",
             })))
             .child(
-                h_flex()
+                v_flex()
                     .pt_3()
                     .gap_2()
-                    .child(div().text_xs().child("Rows per batch"))
-                    .child(div().w(px(90.)).child(Input::new(&self.batch).small().disabled(busy))),
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().w(px(110.)).text_xs().child("Rows per batch"))
+                            .child(div().w(px(90.)).child(Input::new(&self.batch).small().disabled(busy))),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().w(px(110.)).text_xs().child("Writing sessions"))
+                            .child(div().w(px(90.)).child(Input::new(&self.writers).small().disabled(busy))),
+                    ),
             )
             .child(section("Type overrides"))
             .child(Textarea::new(&self.casts).small().disabled(busy))

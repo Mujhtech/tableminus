@@ -1,6 +1,10 @@
 //! Carrying out a plan: the tables, then the rows from one MySQL snapshot,
 //! read and written at once, then indexes, keys, comments and identities.
 //! A checkpoint after every batch lets a stopped run pick up where it was.
+//!
+//! Writing is the slow half (PostgreSQL's COPY takes rows about a third as
+//! fast as MySQL hands them over), so batches can go to several sessions
+//! at once ([`Run::writers`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -43,9 +47,14 @@ pub struct Checkpoint {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TableCheckpoint {
+    /// Rows copied up to `after`.
     pub copied: u64,
-    /// The key of the last row copied.
+    /// The key of the last row copied, with every row before it.
     pub after: Option<Vec<Key>>,
+    /// The key of the last row sent to be written. Batches land in any
+    /// order, so rows past `after` up to this one may be in the table too:
+    /// a resumed run writes them again, skipping those there.
+    pub sent: Option<Vec<Key>>,
     pub done: bool,
 }
 
@@ -144,6 +153,9 @@ pub struct Run<'a> {
     pub source: &'a dyn Database,
     /// The PostgreSQL database, on a connection of its own.
     pub target: &'a dyn Database,
+    /// More sessions on the PostgreSQL database, writing batches at once
+    /// with `target`. None: `target` writes them all.
+    pub writers: Vec<&'a dyn Database>,
     pub plan: &'a Plan,
     pub stop: &'a AtomicBool,
     pub status: &'a Mutex<Status>,
@@ -318,6 +330,9 @@ fn copy_data(run: &Run, checkpoint: &mut Checkpoint, save: &mut dyn FnMut(&Check
     if source.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY").is_err() {
         source.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT")?;
     }
+    if !run.writers.is_empty() {
+        run.say(format!("Writing rows from {} PostgreSQL sessions at once.", run.writers.len() + 1));
+    }
     let result = (|| {
         for table in copy_order(run.plan) {
             if checkpoint.tables.get(&table.name).is_some_and(|t| t.done) {
@@ -362,25 +377,35 @@ fn copy_table(run: &Run, table: &TablePlan, checkpoint: &mut Checkpoint, save: &
         table.key.iter().zip(&table.key_types).map(|(&ix, t)| (table.columns[ix].name.clone(), t.clone())).collect();
     let batch_size = run.plan.options.batch_size.max(1);
     let copy_sql = format!("COPY {target} ({columns}) FROM STDIN");
-    // The first batch after a stop may have been written before its
-    // checkpoint was: write it so rows already there are skipped.
-    let mut replay = started && !keyless;
-    let after: Option<Vec<Value>> =
-        checkpoint.tables[name].after.as_ref().map(|keys| keys.iter().map(Value::from).collect());
+    // Where the keys are made before the rows (a data-only run), a table
+    // whose rows point at one another is written in order, by one session.
+    let in_order = run.plan.options.phase == Phase::DataOnly && table.parents.contains(&table.name);
+    let mut sessions = vec![run.target];
+    if !in_order {
+        sessions.extend(run.writers.iter().copied());
+    }
+    let saved = &checkpoint.tables[name];
+    let after: Option<Vec<Value>> = saved.after.as_ref().map(|keys| keys.iter().map(Value::from).collect());
+    // Rows a stopped run may have written past its checkpoint are written
+    // again skipping those there: up to the last row it sent, or, from a
+    // run that didn't say, the first batch.
+    let until: Option<Vec<Value>> =
+        saved.sent.as_ref().filter(|_| started).map(|keys| keys.iter().map(Value::from).collect());
+    let replay_first = started && !keyless && until.is_none();
     let began = Instant::now();
     let mut copied_now = 0u64;
     let mut changed = Changed::default();
 
-    // The reader encodes as it goes: writing is the slow half (PostgreSQL's
-    // COPY takes rows about a third as fast as MySQL hands them over), so
-    // it does nothing else.
+    // The reader encodes as it goes, and the writers do nothing but write.
+    let (jobs, queue) = mpsc::channel::<Job>();
+    let queue = Mutex::new(queue);
     let outcome = std::thread::scope(|scope| -> Result<Outcome> {
-        let (tx, rx) = mpsc::sync_channel::<Result<Batch>>(2);
+        let (tx, rx) = mpsc::sync_channel::<Result<Batch>>(sessions.len() + 1);
         let (source, stop) = (run.source, run.stop);
         let (select, key, kinds) = (&select, &key, &kinds);
         scope.spawn(move || {
-            let encode = |rows: &[Vec<Value>]| -> Result<Batch> {
-                let mut batch = Batch { rows: rows.len() as u64, ..Default::default() };
+            let encode = |rows: &[Vec<Value>], replay: bool| -> Result<Batch> {
+                let mut batch = Batch { rows: rows.len() as u64, replay, ..Default::default() };
                 copy::encode(rows, kinds, &mut batch.data, &mut batch.changed)
                     .with_context(|| format!("converting a row of {name}"))?;
                 if let Some(last) = rows.last().filter(|_| !keyless) {
@@ -391,16 +416,16 @@ fn copy_table(run: &Run, table: &TablePlan, checkpoint: &mut Checkpoint, save: &
             if keyless {
                 let sql = format!("SELECT {select} FROM {}", quote_my(name));
                 let read = source.stream(&sql, batch_size, &mut |rows| {
-                    Ok(!stop.load(Ordering::SeqCst) && tx.send(encode(&rows)).is_ok())
+                    Ok(!stop.load(Ordering::SeqCst) && tx.send(encode(&rows, false)).is_ok())
                 });
                 if let Err(err) = read {
                     let _ = tx.send(Err(err.context(format!("reading {name}"))));
                 }
                 return;
             }
-            let mut after = after;
+            let (mut after, mut until, mut replay_first) = (after, until, replay_first);
             while !stop.load(Ordering::SeqCst) {
-                let sql = mysql::batch_sql(name, select, key, after.as_deref(), batch_size);
+                let sql = mysql::batch_sql(name, select, key, after.as_deref(), until.as_deref(), batch_size);
                 let rows = match source.execute(&sql) {
                     Ok(result) => result.rows,
                     Err(err) => {
@@ -408,45 +433,109 @@ fn copy_table(run: &Run, table: &TablePlan, checkpoint: &mut Checkpoint, save: &
                         return;
                     }
                 };
-                let Some(last) = rows.last() else { return };
+                let replay = until.is_some() || std::mem::take(&mut replay_first);
                 let full = rows.len() == batch_size;
-                after = Some(table.key.iter().map(|&ix| last[ix].clone()).collect());
-                if tx.send(encode(&rows)).is_err() || !full {
-                    return;
+                if let Some(last) = rows.last() {
+                    after = Some(table.key.iter().map(|&ix| last[ix].clone()).collect());
+                    if tx.send(encode(&rows, replay)).is_err() {
+                        return;
+                    }
+                }
+                if !full {
+                    // Past the rows to write again, on to the rest.
+                    if until.take().is_none() {
+                        return;
+                    }
                 }
             }
         });
-        for batch in rx {
-            let batch = match batch {
+
+        let (answers, answered) = mpsc::channel::<(u64, Result<()>)>();
+        for &db in &sessions {
+            let (queue, answers, target, columns, copy_sql) = (&queue, answers.clone(), &target, &columns, &copy_sql);
+            scope.spawn(move || {
+                loop {
+                    let Ok(job) = queue.lock().unwrap().recv() else { return };
+                    let written = if job.replay {
+                        write_replayed(db, target, columns, &job.data)
+                    } else {
+                        db.copy_in(copy_sql, &job.data).map(|_| ())
+                    };
+                    if answers.send((job.seq, written.with_context(|| format!("writing {name}")))).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(answers);
+
+        let mut flight = InFlight::default();
+        let mut failed: Option<anyhow::Error> = None;
+        let (mut stopped, mut read_all) = (false, false);
+        loop {
+            // Answers: one while every writer is busy, all of them once
+            // nothing more is to be sent.
+            while flight.writing() > 0
+                && (read_all || stopped || failed.is_some() || flight.writing() >= sessions.len())
+            {
+                let (seq, written) = answered.recv().expect("each writer answers for its batch");
+                if let Err(err) = written {
+                    flight.fail(seq);
+                    failed.get_or_insert(err);
+                    continue;
+                }
+                let (n, rows, last) = flight.land(seq);
+                copied_now += n;
+                run.table(name, |t| t.copied += n);
+                let saved = checkpoint.tables.get_mut(name).unwrap();
+                saved.copied += rows;
+                if last.is_some() {
+                    saved.after = last;
+                }
+            }
+            if read_all || stopped || failed.is_some() {
+                break;
+            }
+            if run.stopped() {
+                stopped = true;
+                continue;
+            }
+            let batch = match rx.recv() {
+                Ok(Ok(batch)) => batch,
                 // Stop may have cancelled the read.
-                Err(_) if run.stopped() => return Ok(Outcome::Stopped),
-                batch => batch?,
+                Ok(Err(_)) if run.stopped() => {
+                    stopped = true;
+                    continue;
+                }
+                Ok(Err(err)) => {
+                    failed = Some(err);
+                    continue;
+                }
+                Err(_) => {
+                    read_all = true;
+                    continue;
+                }
             };
-            if replay {
-                write_replayed(run.target, &target, &columns, &batch.data).with_context(|| format!("writing {name}"))?;
-                replay = false;
-            } else {
-                run.target.copy_in(&copy_sql, &batch.data).with_context(|| format!("writing {name}"))?;
-            }
             changed.add(&batch.changed);
-            let n = batch.rows;
-            copied_now += n;
-            let saved = checkpoint.tables.get_mut(name).unwrap();
-            saved.copied += n;
-            if batch.last.is_some() {
-                saved.after = batch.last;
-            }
-            // A keyless table resumes from the start: its count is all a
-            // checkpoint would add.
+            let seq = flight.send(batch.rows, batch.last.clone());
+            // Saved before it's written, so a run that ends meanwhile knows
+            // it may be there. A keyless table starts again when resumed:
+            // its count is all a checkpoint would add.
             if !keyless {
+                checkpoint.tables.get_mut(name).unwrap().sent = batch.last;
                 save(checkpoint);
             }
-            run.table(name, |t| t.copied += n);
-            if run.stopped() {
-                return Ok(Outcome::Stopped);
-            }
+            jobs.send(Job { seq, data: batch.data, replay: batch.replay }).expect("the writers wait for batches");
         }
-        Ok(if run.stopped() { Outcome::Stopped } else { Outcome::Finished })
+        drop(jobs);
+        drop(rx);
+        if !keyless {
+            save(checkpoint);
+        }
+        match failed {
+            Some(err) => Err(err),
+            None => Ok(if stopped || run.stopped() { Outcome::Stopped } else { Outcome::Finished }),
+        }
     });
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -487,11 +576,79 @@ fn copy_table(run: &Run, table: &TablePlan, checkpoint: &mut Checkpoint, save: &
     Ok(Outcome::Finished)
 }
 
+/// A batch for a writer.
+struct Job {
+    seq: u64,
+    data: Vec<u8>,
+    /// It may be in the table already: rows there are skipped.
+    replay: bool,
+}
+
+/// Batches sent to the writers, landing in any order. The checkpoint moves
+/// past a batch once it and every batch before it have landed.
+#[derive(Default)]
+struct InFlight {
+    /// By the order sent: its rows, the key of its last, how it went.
+    sent: BTreeMap<u64, (u64, Option<Vec<Key>>, Flight)>,
+    next: u64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Flight {
+    Writing,
+    Landed,
+    Failed,
+}
+
+impl InFlight {
+    fn send(&mut self, rows: u64, last: Option<Vec<Key>>) -> u64 {
+        let seq = self.next;
+        self.next += 1;
+        self.sent.insert(seq, (rows, last, Flight::Writing));
+        seq
+    }
+
+    /// Batch `seq` landed: its rows, then the rows and last key the
+    /// checkpoint moves past.
+    fn land(&mut self, seq: u64) -> (u64, u64, Option<Vec<Key>>) {
+        let own = self.sent.get_mut(&seq).map_or(0, |batch| {
+            batch.2 = Flight::Landed;
+            batch.0
+        });
+        let (mut rows, mut last) = (0, None);
+        while let Some(first) = self.sent.first_entry() {
+            if first.get().2 != Flight::Landed {
+                break;
+            }
+            let (n, key, _) = first.remove();
+            rows += n;
+            if key.is_some() {
+                last = key;
+            }
+        }
+        (own, rows, last)
+    }
+
+    /// Batch `seq` wasn't written: the checkpoint stays before it.
+    fn fail(&mut self, seq: u64) {
+        if let Some(batch) = self.sent.get_mut(&seq) {
+            batch.2 = Flight::Failed;
+        }
+    }
+
+    /// Batches a writer has yet to answer for.
+    fn writing(&self) -> usize {
+        self.sent.values().filter(|batch| batch.2 == Flight::Writing).count()
+    }
+}
+
 /// Rows read and encoded for `COPY`, on their way to be written.
 #[derive(Default)]
 struct Batch {
     data: Vec<u8>,
     rows: u64,
+    /// It may be in the table already.
+    replay: bool,
     /// The key of the last row, for the checkpoint; none without a key.
     last: Option<Vec<Key>>,
     changed: Changed,
@@ -672,10 +829,15 @@ mod tests {
             self.log.lock().unwrap().push(sql.to_string());
             let mut result = QueryResult::default();
             if sql.starts_with("SELECT `id`") {
-                // Keyset reads over ids 1..=rows.
-                let after = sql.split("`id` > ").nth(1).map(|r| r.split(')').next().unwrap().parse::<i64>().unwrap()).unwrap_or(0);
+                // Keyset reads over ids 1..=rows, up to one at most.
+                let bound = |op: &str| {
+                    let after = sql.split(&format!("`id` {op} ")).nth(1)?;
+                    Some(after.split(')').next().unwrap().parse::<i64>().unwrap())
+                };
+                let (after, until) = (bound(">").unwrap_or(0), bound("<").unwrap_or(i64::MAX));
                 let limit: usize = sql.rsplit("LIMIT ").next().unwrap().parse().unwrap();
-                result.rows = self.rows.iter().filter(|r| matches!(r[0], Value::Int(n) if n > after)).take(limit).cloned().collect();
+                let wanted = |r: &&Vec<Value>| matches!(r[0], Value::Int(n) if n > after && n <= until);
+                result.rows = self.rows.iter().filter(wanted).take(limit).cloned().collect();
             }
             Ok(result)
         }
@@ -729,13 +891,14 @@ mod tests {
         let (stop, status) = (AtomicBool::new(false), Mutex::new(Status::default()));
         // The third batch fails to write.
         let db = Fake { rows: rows.clone(), fail_copy_after: Some(2), ..Default::default() };
-        let run_ = Run { source: &db, target: &db, plan: &plan, stop: &stop, status: &status };
+        let run_ = Run { source: &db, target: &db, writers: vec![], plan: &plan, stop: &stop, status: &status };
         let mut checkpoint = Checkpoint::default();
         let mut saves = 0;
         assert!(run(&run_, &mut checkpoint, &mut |_| saves += 1).is_err());
         assert!(checkpoint.structure);
         assert_eq!(checkpoint.tables["t"].copied, 4);
         assert_eq!(checkpoint.tables["t"].after, Some(vec![Key::Int(4)]));
+        assert_eq!(checkpoint.tables["t"].sent, Some(vec![Key::Int(5)]));
         assert_eq!(status.lock().unwrap().tables[0].state, TableState::Failed);
         assert_eq!(db.copied.lock().unwrap()[0], "COPY \"public\".\"t\" (\"id\", \"ok\") FROM STDIN\n1\tt\n2\tf\n");
         let log = db.log.lock().unwrap().clone();
@@ -744,11 +907,12 @@ mod tests {
 
         // Resume: reads after id 4, writes that batch skipping what's there.
         let db = Fake { rows, ..Default::default() };
-        let run_ = Run { source: &db, target: &db, plan: &plan, stop: &stop, status: &status };
+        let run_ = Run { source: &db, target: &db, writers: vec![], plan: &plan, stop: &stop, status: &status };
         assert_eq!(run(&run_, &mut checkpoint, &mut |_| {}).unwrap(), Outcome::Finished);
         let log = db.log.lock().unwrap().clone();
         assert!(!log.iter().any(|l| l == "CREATE TABLE t"), "made before");
-        assert!(log.iter().any(|l| l.contains("WHERE (`id` > 4)")));
+        assert!(log.iter().any(|l| l.contains("WHERE ((`id` > 4)) AND ((`id` < 5) OR (`id` = 5))")), "{log:#?}");
+        assert!(log.iter().any(|l| l.contains("WHERE (`id` > 5)")));
         assert!(log.iter().any(|l| l.contains("ON CONFLICT DO NOTHING")));
         assert_eq!(db.copied.lock().unwrap()[0], "COPY pg_temp._tm_replay (\"id\", \"ok\") FROM STDIN\n5\tt\n");
         assert!(log.iter().any(|l| l == "CREATE INDEX i") && log.iter().any(|l| l == "SELECT setval"));
@@ -762,7 +926,7 @@ mod tests {
         let plan = plan();
         let (stop, status) = (AtomicBool::new(false), Mutex::new(Status::default()));
         let db = Fake { rows, ..Default::default() };
-        let run_ = Run { source: &db, target: &db, plan: &plan, stop: &stop, status: &status };
+        let run_ = Run { source: &db, target: &db, writers: vec![], plan: &plan, stop: &stop, status: &status };
         let mut checkpoint = Checkpoint::default();
         let outcome = run(&run_, &mut checkpoint, &mut |c| {
             if c.tables.get("t").is_some_and(|t| t.copied >= 2) {
@@ -771,9 +935,78 @@ mod tests {
         })
         .unwrap();
         assert_eq!(outcome, Outcome::Stopped);
-        assert_eq!(checkpoint.tables["t"].copied, 2);
+        // The batch sent before Stop is written: none is left half done.
+        assert_eq!(checkpoint.tables["t"].copied, 4);
         assert!(!checkpoint.data && !checkpoint.tables["t"].done);
         assert!(!db.log.lock().unwrap().iter().any(|l| l == "CREATE INDEX i"), "indexes wait for the rows");
+    }
+
+    #[test]
+    fn the_checkpoint_waits_for_the_batches_before() {
+        let key = |n| Some(vec![Key::Int(n)]);
+        let mut flight = InFlight::default();
+        let (a, b, c) = (flight.send(2, key(2)), flight.send(2, key(4)), flight.send(1, key(5)));
+        assert_eq!(flight.writing(), 3);
+        assert_eq!(flight.land(b), (2, 0, None), "the one before it is still being written");
+        assert_eq!(flight.land(a), (2, 4, key(4)));
+        assert_eq!(flight.land(c), (1, 1, key(5)));
+        assert_eq!(flight.writing(), 0);
+
+        // One that fails holds the checkpoint before it, whatever lands after.
+        let (d, e) = (flight.send(2, key(7)), flight.send(2, key(9)));
+        flight.fail(d);
+        assert_eq!(flight.land(e), (2, 0, None));
+        assert_eq!(flight.writing(), 0);
+    }
+
+    #[test]
+    fn several_sessions_write_every_batch_once() {
+        let rows: Vec<Vec<Value>> = (1..=9).map(|n| vec![Value::Int(n), Value::Int(0)]).collect();
+        let plan = plan();
+        let (stop, status) = (AtomicBool::new(false), Mutex::new(Status::default()));
+        let (db, one, two) = (Fake { rows, ..Default::default() }, Fake::default(), Fake::default());
+        let writers: Vec<&dyn Database> = vec![&one, &two];
+        let run_ = Run { source: &db, target: &db, writers, plan: &plan, stop: &stop, status: &status };
+        let mut checkpoint = Checkpoint::default();
+        assert_eq!(run(&run_, &mut checkpoint, &mut |_| {}).unwrap(), Outcome::Finished);
+        let mut written: Vec<String> =
+            [&db, &one, &two].iter().flat_map(|db| db.copied.lock().unwrap().clone()).collect();
+        written.sort();
+        let rows: Vec<&str> = written.iter().flat_map(|copy| copy.lines().skip(1)).collect();
+        assert_eq!(rows, ["1\tf", "2\tf", "3\tf", "4\tf", "5\tf", "6\tf", "7\tf", "8\tf", "9\tf"]);
+        let saved = &checkpoint.tables["t"];
+        assert_eq!(saved.copied, 9);
+        assert_eq!((saved.after.clone(), saved.sent.clone()), (Some(vec![Key::Int(9)]), Some(vec![Key::Int(9)])));
+        let said = |l: &LogLine| l.text == "Writing rows from 3 PostgreSQL sessions at once.";
+        assert!(status.lock().unwrap().log.iter().any(said));
+    }
+
+    #[test]
+    fn a_resumed_run_writes_again_what_may_have_landed() {
+        let rows: Vec<Vec<Value>> = (1..=9).map(|n| vec![Value::Int(n), Value::Int(0)]).collect();
+        let plan = plan();
+        let (stop, status) = (AtomicBool::new(false), Mutex::new(Status::default()));
+        let db = Fake { rows, ..Default::default() };
+        let run_ = Run { source: &db, target: &db, writers: vec![], plan: &plan, stop: &stop, status: &status };
+        // Rows up to 2 landed, and batches were sent up to 6.
+        let started =
+            TableCheckpoint { copied: 2, after: Some(vec![Key::Int(2)]), sent: Some(vec![Key::Int(6)]), done: false };
+        let mut checkpoint = Checkpoint { structure: true, ..Default::default() };
+        checkpoint.tables.insert("t".into(), started);
+        assert_eq!(run(&run_, &mut checkpoint, &mut |_| {}).unwrap(), Outcome::Finished);
+        let log = db.log.lock().unwrap().clone();
+        assert!(log.iter().any(|l| l.contains("WHERE ((`id` > 2)) AND ((`id` < 6) OR (`id` = 6))")), "{log:#?}");
+        let copied = db.copied.lock().unwrap().clone();
+        assert_eq!(
+            copied,
+            [
+                "COPY pg_temp._tm_replay (\"id\", \"ok\") FROM STDIN\n3\tf\n4\tf\n",
+                "COPY pg_temp._tm_replay (\"id\", \"ok\") FROM STDIN\n5\tf\n6\tf\n",
+                "COPY \"public\".\"t\" (\"id\", \"ok\") FROM STDIN\n7\tf\n8\tf\n",
+                "COPY \"public\".\"t\" (\"id\", \"ok\") FROM STDIN\n9\tf\n",
+            ]
+        );
+        assert_eq!(checkpoint.tables["t"].copied, 9);
     }
 
     #[test]

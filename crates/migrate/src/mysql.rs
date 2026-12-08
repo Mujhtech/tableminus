@@ -393,22 +393,45 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 /// The next `limit` rows of `table` after `after` (the key of the last row
-/// read), in key order: `(a > x) OR (a = x AND b > y)`, which every
-/// version's optimizer turns into an index range. `key` holds each key
-/// column's name and type.
-pub fn batch_sql(table: &str, columns: &str, key: &[(String, String)], after: Option<&[Value]>, limit: usize) -> String {
+/// read) and up to `until`, in key order: `(a > x) OR (a = x AND b > y)`,
+/// which every version's optimizer turns into an index range. `key` holds
+/// each key column's name and type.
+pub fn batch_sql(
+    table: &str,
+    columns: &str,
+    key: &[(String, String)],
+    after: Option<&[Value]>,
+    until: Option<&[Value]>,
+    limit: usize,
+) -> String {
     let names: Vec<String> = key.iter().map(|(name, _)| quote_my(name)).collect();
-    let mut sql = format!("SELECT {columns} FROM {}", quote_my(table));
-    if let Some(after) = after {
-        let branches: Vec<String> = (0..key.len())
+    // The key past (or before) `bound`: one branch per key column.
+    let beyond = |bound: &[Value], than: &str, or_equal: bool| {
+        let mut branches: Vec<String> = (0..key.len())
             .map(|i| {
                 let mut parts: Vec<String> =
-                    (0..i).map(|j| format!("{} = {}", names[j], literal(&after[j], &key[j].1))).collect();
-                parts.push(format!("{} > {}", names[i], literal(&after[i], &key[i].1)));
+                    (0..i).map(|j| format!("{} = {}", names[j], literal(&bound[j], &key[j].1))).collect();
+                parts.push(format!("{} {than} {}", names[i], literal(&bound[i], &key[i].1)));
                 format!("({})", parts.join(" AND "))
             })
             .collect();
-        sql.push_str(&format!(" WHERE {}", branches.join(" OR ")));
+        if or_equal {
+            let parts: Vec<String> =
+                (0..key.len()).map(|j| format!("{} = {}", names[j], literal(&bound[j], &key[j].1))).collect();
+            branches.push(format!("({})", parts.join(" AND ")));
+        }
+        branches.join(" OR ")
+    };
+    let mut sql = format!("SELECT {columns} FROM {}", quote_my(table));
+    let conditions: Vec<String> =
+        [after.map(|after| beyond(after, ">", false)), until.map(|until| beyond(until, "<", true))]
+            .into_iter()
+            .flatten()
+            .collect();
+    match conditions.as_slice() {
+        [] => {}
+        [one] => sql.push_str(&format!(" WHERE {one}")),
+        both => sql.push_str(&format!(" WHERE ({})", both.join(") AND ("))),
     }
     sql.push_str(&format!(" ORDER BY {} LIMIT {limit}", names.join(", ")));
     sql
@@ -430,11 +453,24 @@ mod tests {
     #[test]
     fn batches_continue_after_the_last_key() {
         let key = [("order_id".to_string(), "int".to_string()), ("sku".to_string(), "varchar(9)".to_string())];
-        assert_eq!(batch_sql("items", "*", &key, None, 100), "SELECT * FROM `items` ORDER BY `order_id`, `sku` LIMIT 100");
         assert_eq!(
-            batch_sql("items", "*", &key, Some(&[Value::Int(7), Value::from("a'b")]), 100),
+            batch_sql("items", "*", &key, None, None, 100),
+            "SELECT * FROM `items` ORDER BY `order_id`, `sku` LIMIT 100"
+        );
+        assert_eq!(
+            batch_sql("items", "*", &key, Some(&[Value::Int(7), Value::from("a'b")]), None, 100),
             "SELECT * FROM `items` WHERE (`order_id` > 7) OR (`order_id` = 7 AND `sku` > 'a''b') \
              ORDER BY `order_id`, `sku` LIMIT 100"
+        );
+        let id = [("id".to_string(), "int".to_string())];
+        assert_eq!(
+            batch_sql("t", "*", &id, Some(&[Value::Int(4)]), Some(&[Value::Int(9)]), 10),
+            "SELECT * FROM `t` WHERE ((`id` > 4)) AND ((`id` < 9) OR (`id` = 9)) ORDER BY `id` LIMIT 10"
+        );
+        assert_eq!(
+            batch_sql("items", "*", &key, None, Some(&[Value::Int(7), Value::from("x")]), 10),
+            "SELECT * FROM `items` WHERE (`order_id` < 7) OR (`order_id` = 7 AND `sku` < 'x') \
+             OR (`order_id` = 7 AND `sku` = 'x') ORDER BY `order_id`, `sku` LIMIT 10"
         );
     }
 }

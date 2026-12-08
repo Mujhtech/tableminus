@@ -13,7 +13,10 @@ use std::sync::{
 };
 
 use tm_core::{ConnectionConfig, Database, Driver, Value};
-use tm_migrate::{Checkpoint, Options, Outcome, Run, Scans, Status, run::run};
+use tm_migrate::{
+    Checkpoint, Options, Outcome, Run, Scans, Status,
+    run::{Key, run},
+};
 
 fn port(name: &str) -> u16 {
     std::env::var(name).unwrap_or_else(|_| panic!("set {name}")).parse().unwrap()
@@ -36,6 +39,11 @@ fn postgres() -> std::sync::Arc<dyn Database> {
     config.password = "postgres".into();
     config.database = "postgres".into();
     tm_connect::session(&config).unwrap()
+}
+
+/// Sessions writing with the first, `options.writers` in all.
+fn writers(options: &Options) -> Vec<std::sync::Arc<dyn Database>> {
+    (1..options.writers).map(|_| postgres()).collect()
 }
 
 fn one(db: &dyn Database, sql: &str) -> Value {
@@ -189,7 +197,15 @@ fn migrates_and_resumes() {
 
     // Stop part way through orders, then resume.
     let (stop, status) = (AtomicBool::new(false), Mutex::new(Status::default()));
-    let job = Run { source: source.as_ref(), target: target.as_ref(), plan: &plan, stop: &stop, status: &status };
+    let extra = writers(&options);
+    let job = Run {
+        source: source.as_ref(),
+        target: target.as_ref(),
+        writers: extra.iter().map(|w| w.as_ref()).collect(),
+        plan: &plan,
+        stop: &stop,
+        status: &status,
+    };
     let mut checkpoint = Checkpoint::default();
     let outcome = run(&job, &mut checkpoint, &mut |c| {
         if c.tables.get("orders").is_some_and(|t| t.copied >= 700) {
@@ -201,6 +217,14 @@ fn migrates_and_resumes() {
     let saved = serde_json::to_string(&checkpoint).unwrap();
     let mut checkpoint: Checkpoint = serde_json::from_str(&saved).unwrap();
     assert!(checkpoint.tables["orders"].copied >= 700 && !checkpoint.tables["orders"].done);
+    // As though the last three batches had landed before one ahead of them:
+    // the resumed run writes them again without doubling a row.
+    let orders = checkpoint.tables.get_mut("orders").unwrap();
+    let Some([Key::Int(last)]) = orders.after.as_deref() else { panic!("{:?}", orders.after) };
+    let last = *last;
+    assert_eq!(orders.sent, orders.after, "a stop waits for the batches being written");
+    orders.after = Some(vec![Key::Int(last - 300)]);
+    orders.copied -= 300;
 
     let source = mysql("tm_live");
     let target = postgres();
@@ -211,7 +235,15 @@ fn migrates_and_resumes() {
         prepare(source.as_ref(), target.as_ref(), &checkpoint.options, Some(&checkpoint), &mut Scans::new());
     assert_eq!(read, ["orders", "users"]);
     let stop = AtomicBool::new(false);
-    let job = Run { source: source.as_ref(), target: target.as_ref(), plan: &plan, stop: &stop, status: &status };
+    let extra = writers(&checkpoint.options);
+    let job = Run {
+        source: source.as_ref(),
+        target: target.as_ref(),
+        writers: extra.iter().map(|w| w.as_ref()).collect(),
+        plan: &plan,
+        stop: &stop,
+        status: &status,
+    };
     assert_eq!(run(&job, &mut checkpoint, &mut |_| {}).unwrap(), Outcome::Finished);
     let status = status.lock().unwrap();
     assert!(!status.log.iter().any(|l| l.error), "{:#?}", status.log);
@@ -306,17 +338,29 @@ fn copies_a_large_table() {
         other => panic!("{other:?}"),
     };
     let target = postgres();
-    target.execute("DROP SCHEMA IF EXISTS large CASCADE").unwrap();
-    let options = Options { schema: "large".into(), ..Default::default() };
-    let (scans, never) = (&mut Scans::new(), &AtomicBool::new(false));
-    let plan = tm_migrate::prepare(source.as_ref(), target.as_ref(), &options, None, scans, never, &mut |_, _, _| {}).unwrap();
-    let (stop, status) = (AtomicBool::new(false), Mutex::new(Status::default()));
-    let job = Run { source: source.as_ref(), target: target.as_ref(), plan: &plan, stop: &stop, status: &status };
-    let started = std::time::Instant::now();
-    assert_eq!(run(&job, &mut Checkpoint::default(), &mut |_| {}).unwrap(), Outcome::Finished);
-    let seconds = started.elapsed().as_secs_f64();
-    eprintln!("{rows} rows in {seconds:.2}s: {:.0} rows/s", rows as f64 / seconds);
-    assert_eq!(one(target.as_ref(), "SELECT count(*) FROM large.big"), Value::Int(rows));
+    for writing in [1, Options::default().writers] {
+        target.execute("DROP SCHEMA IF EXISTS large CASCADE").unwrap();
+        let options = Options { schema: "large".into(), writers: writing, ..Default::default() };
+        let (scans, never) = (&mut Scans::new(), &AtomicBool::new(false));
+        let mut heard = |_: &str, _, _| {};
+        let plan = tm_migrate::prepare(source.as_ref(), target.as_ref(), &options, None, scans, never, &mut heard);
+        let plan = plan.unwrap();
+        let (stop, status) = (AtomicBool::new(false), Mutex::new(Status::default()));
+        let extra = writers(&options);
+        let job = Run {
+            source: source.as_ref(),
+            target: target.as_ref(),
+            writers: extra.iter().map(|w| w.as_ref()).collect(),
+            plan: &plan,
+            stop: &stop,
+            status: &status,
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(run(&job, &mut Checkpoint::default(), &mut |_| {}).unwrap(), Outcome::Finished);
+        let seconds = started.elapsed().as_secs_f64();
+        eprintln!("{writing} writing: {rows} rows in {seconds:.2}s, {:.0} rows/s", rows as f64 / seconds);
+        assert_eq!(one(target.as_ref(), "SELECT count(*) FROM large.big"), Value::Int(rows));
+    }
     admin.execute("DROP DATABASE tm_large").unwrap();
     target.execute("DROP SCHEMA large CASCADE").unwrap();
 }
