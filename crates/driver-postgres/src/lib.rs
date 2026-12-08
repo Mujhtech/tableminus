@@ -5,7 +5,10 @@
 //! prepares it (without running it) to learn the column types, then decodes
 //! integers, floats, booleans and bytea into typed values.
 
-use std::{sync::Mutex, time::Instant};
+use std::{
+    sync::{Mutex, OnceLock},
+    time::Instant,
+};
 
 use anyhow::{Context as _, Result};
 use postgres::{CancelToken, Client, SimpleQueryMessage, config::SslMode, types::Type};
@@ -64,6 +67,66 @@ pub struct Postgres {
     client: Mutex<Client>,
     cancel: CancelToken,
     tls: MakeTlsConnector,
+    /// Whether the server takes a cursor in a request of several
+    /// statements, learned the first time it's needed.
+    cursors: OnceLock<bool>,
+}
+
+/// Whether a server whose `version()` says this runs a cursor declared in
+/// a request of several statements: PostgreSQL 10 and later do. Redshift,
+/// YugabyteDB and CockroachDB, which answer like PostgreSQL (or not), keep
+/// to plain queries.
+fn runs_cursors(version: &str) -> bool {
+    let Some(rest) = version.strip_prefix("PostgreSQL ") else {
+        return false;
+    };
+    let major: u32 = rest.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    major >= 10 && !version.contains("Redshift") && !version.contains("-YB-")
+}
+
+/// The column types of one statement, without running it; none where it
+/// returns no rows, or doesn't prepare (running it reports why).
+fn column_types(client: &mut Client, statement: &str) -> Vec<Type> {
+    client
+        .prepare(statement)
+        .map(|s| s.columns().iter().map(|c| c.type_().clone()).collect())
+        .unwrap_or_default()
+}
+
+/// The last result with rows among `messages`, or else how many rows they
+/// changed.
+fn read(messages: Vec<SimpleQueryMessage>, types: &[Type]) -> QueryResult {
+    let mut result = QueryResult::default();
+    let mut collecting = false;
+    let mut affected = 0;
+    for message in messages {
+        match message {
+            SimpleQueryMessage::RowDescription(columns) => {
+                result.columns = columns.iter().map(|c| c.name().to_string()).collect();
+                result.rows.clear();
+                collecting = true;
+            }
+            SimpleQueryMessage::Row(row) => {
+                if !collecting {
+                    result.columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+                    result.rows.clear();
+                    collecting = true;
+                }
+                result.rows.push((0..row.len()).map(|ix| decode(row.get(ix), types.get(ix))).collect());
+            }
+            SimpleQueryMessage::CommandComplete(n) => {
+                if !collecting {
+                    affected += n;
+                }
+                collecting = false;
+            }
+            _ => {}
+        }
+    }
+    if !result.has_rows() {
+        result.affected = Some(affected);
+    }
+    result
 }
 
 /// TLS as `sslmode` asks: `disable`, `prefer` (the default: TLS when the
@@ -118,6 +181,7 @@ impl Postgres {
             cancel: client.cancel_token(),
             client: Mutex::new(client),
             tls,
+            cursors: OnceLock::new(),
         })
     }
 }
@@ -639,56 +703,54 @@ impl Database for Postgres {
     fn execute(&self, sql: &str) -> Result<QueryResult> {
         let started = Instant::now();
         let mut client = self.client.lock().unwrap();
-
         // One statement: learn its column types first. Preparing doesn't run
         // anything; if it fails, the real error comes from running it below.
-        let statements = tm_sql::split(sql, Dialect::Postgres);
-        let types: Vec<Type> = match statements.as_slice() {
-            [single] => client
-                .prepare(&sql[single.clone()])
-                .map(|s| s.columns().iter().map(|c| c.type_().clone()).collect())
-                .unwrap_or_default(),
+        let types = match tm_sql::split(sql, Dialect::Postgres).as_slice() {
+            [single] => column_types(&mut client, &sql[single.clone()]),
             _ => Vec::new(),
         };
-
-        let messages = client.simple_query(sql)?;
-        let mut result = QueryResult::default();
-        let mut collecting = false;
-        let mut affected = 0;
-        for message in messages {
-            match message {
-                SimpleQueryMessage::RowDescription(columns) => {
-                    result.columns = columns.iter().map(|c| c.name().to_string()).collect();
-                    result.rows.clear();
-                    collecting = true;
-                }
-                SimpleQueryMessage::Row(row) => {
-                    if !collecting {
-                        result.columns =
-                            row.columns().iter().map(|c| c.name().to_string()).collect();
-                        result.rows.clear();
-                        collecting = true;
-                    }
-                    result.rows.push(
-                        (0..row.len())
-                            .map(|ix| decode(row.get(ix), types.get(ix)))
-                            .collect(),
-                    );
-                }
-                SimpleQueryMessage::CommandComplete(n) => {
-                    if !collecting {
-                        affected += n;
-                    }
-                    collecting = false;
-                }
-                _ => {}
-            }
-        }
-        if !result.has_rows() {
-            result.affected = Some(affected);
-        }
+        let mut result = read(client.simple_query(sql)?, &types);
         result.elapsed = started.elapsed();
         Ok(result)
+    }
+
+    /// A query alone runs in a cursor, which fetches one row past `limit`:
+    /// the server stops there, and the rest never crosses the wire. A
+    /// cursor needs a transaction, and a request of several statements is
+    /// one (or runs in the one already open), so nothing is committed.
+    fn execute_limited(&self, sql: &str, limit: usize) -> Result<(QueryResult, bool)> {
+        let started = Instant::now();
+        let mut client = self.client.lock().unwrap();
+        let (types, cursor) = match tm_sql::split(sql, Dialect::Postgres).as_slice() {
+            [single] => {
+                let statement = &sql[single.clone()];
+                let types = column_types(&mut client, statement);
+                let query = !types.is_empty() && tm_sql::is_plain_query(statement, Dialect::Postgres);
+                (types, query.then_some(statement))
+            }
+            _ => (Vec::new(), None),
+        };
+        let cursor = cursor.filter(|_| {
+            *self.cursors.get_or_init(|| {
+                let version = client.query_one("SELECT version()", &[]).ok().map(|row| row.get::<_, String>(0));
+                version.is_some_and(|v| runs_cursors(&v))
+            })
+        });
+        let messages = match cursor {
+            // The `;` on a line of its own: a comment ending the statement
+            // ends before it.
+            Some(statement) => client.simple_query(&format!(
+                "DECLARE tableminus_rows NO SCROLL CURSOR FOR {statement}\n;\
+                 FETCH FORWARD {} FROM tableminus_rows; CLOSE tableminus_rows",
+                limit.saturating_add(1)
+            ))?,
+            None => client.simple_query(sql)?,
+        };
+        let mut result = read(messages, &types);
+        let more = result.rows.len() > limit;
+        result.rows.truncate(limit);
+        result.elapsed = started.elapsed();
+        Ok((result, more))
     }
 
     fn copy_in(&self, statement: &str, data: &[u8]) -> Result<u64> {
@@ -742,6 +804,16 @@ pub fn server_error(err: &(dyn std::error::Error + 'static)) -> Option<tm_core::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursors_where_the_server_runs_them() {
+        assert!(runs_cursors("PostgreSQL 16.4 on aarch64-apple-darwin23.4.0, compiled by Apple clang"));
+        assert!(runs_cursors("PostgreSQL 10.23"));
+        assert!(!runs_cursors("PostgreSQL 9.6.24 on x86_64-pc-linux-gnu"));
+        assert!(!runs_cursors("PostgreSQL 8.0.2 on i686-pc-linux-gnu, Redshift 1.0.77467"));
+        assert!(!runs_cursors("PostgreSQL 11.2-YB-2.20.1.0-b0 on x86_64-pc-linux-gnu"));
+        assert!(!runs_cursors("CockroachDB CCL v23.2.4 (aarch64-apple-darwin21.2)"));
+    }
 
     #[test]
     fn strips_only_enclosing_parens() {

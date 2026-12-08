@@ -83,6 +83,50 @@ fn ssl_opts(config: &ConnectionConfig) -> Result<Option<SslOpts>> {
     })
 }
 
+/// What a run of statements left: the last result with rows, and how many
+/// rows the statements changed.
+#[derive(Default)]
+struct Ran {
+    last: QueryResult,
+    affected: u64,
+}
+
+impl Ran {
+    /// Run one statement, keeping at most `keep` rows of each result: the
+    /// rest are read off the wire and let go.
+    fn run(&mut self, conn: &mut Conn, statement: &str, keep: usize) -> Result<()> {
+        let mut result = conn.query_iter(statement)?;
+        while let Some(set) = result.iter() {
+            let columns: Vec<mysql::Column> = set.columns().as_ref().to_vec();
+            self.affected += set.affected_rows();
+            let mut rows = Vec::new();
+            for row in set {
+                let row = row?;
+                if rows.len() < keep {
+                    rows.push(row.unwrap().into_iter().zip(&columns).map(|(value, column)| decode(value, column)).collect());
+                }
+            }
+            if !columns.is_empty() {
+                self.last = QueryResult {
+                    columns: columns.iter().map(|c| c.name_str().into_owned()).collect(),
+                    rows,
+                    affected: None,
+                    elapsed: Default::default(),
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, started: Instant) -> QueryResult {
+        if !self.last.has_rows() {
+            self.last.affected = Some(self.affected);
+        }
+        self.last.elapsed = started.elapsed();
+        self.last
+    }
+}
+
 fn decode(value: mysql::Value, column: &mysql::Column) -> Value {
     use ColumnType::*;
     match value {
@@ -437,41 +481,57 @@ impl Database for Mysql {
     fn execute(&self, sql: &str) -> Result<QueryResult> {
         let started = Instant::now();
         let mut conn = self.conn.lock().unwrap();
-        let mut last = QueryResult::default();
-        let mut affected = 0;
+        let mut ran = Ran::default();
         // MySQL takes one statement per query unless multi-statements is
         // negotiated, so run them one at a time.
         for range in tm_sql::split(sql, Dialect::Mysql) {
-            let mut result = conn.query_iter(&sql[range])?;
-            while let Some(set) = result.iter() {
-                let columns: Vec<mysql::Column> = set.columns().as_ref().to_vec();
-                affected += set.affected_rows();
-                let mut rows = Vec::new();
-                for row in set {
-                    let row = row?;
-                    rows.push(
-                        row.unwrap()
-                            .into_iter()
-                            .zip(&columns)
-                            .map(|(value, column)| decode(value, column))
-                            .collect(),
-                    );
+            ran.run(&mut conn, &sql[range], usize::MAX)?;
+        }
+        Ok(ran.finish(started))
+    }
+
+    /// A query that only reads runs under `sql_select_limit`, one row past
+    /// `limit`, so the server stops there; the session's own limit is put
+    /// back before anything else runs. That setting leaves subqueries,
+    /// `INSERT … SELECT` and procedures alone: what those return past the
+    /// limit is read and let go.
+    fn execute_limited(&self, sql: &str, limit: usize) -> Result<(QueryResult, bool)> {
+        let started = Instant::now();
+        let keep = limit.saturating_add(1);
+        let mut conn = self.conn.lock().unwrap();
+        let mut ran = Ran::default();
+        // The session's limit while ours is set, to put back.
+        let mut theirs: Option<u64> = None;
+        let outcome = (|| -> Result<()> {
+            for range in tm_sql::split(sql, Dialect::Mysql) {
+                let statement = &sql[range];
+                let query = tm_sql::is_plain_query(statement, Dialect::Mysql);
+                if query && theirs.is_none() {
+                    // A server without the setting runs the query whole.
+                    let own = conn.query_first::<u64, _>("SELECT @@SESSION.sql_select_limit").ok().flatten();
+                    if let Some(own) = own {
+                        conn.query_drop(format!("SET SESSION sql_select_limit = {}", own.min(keep as u64)))?;
+                        theirs = Some(own);
+                    }
+                } else if let Some(own) = theirs.filter(|_| !query) {
+                    conn.query_drop(format!("SET SESSION sql_select_limit = {own}"))?;
+                    theirs = None;
                 }
-                if !columns.is_empty() {
-                    last = QueryResult {
-                        columns: columns.iter().map(|c| c.name_str().into_owned()).collect(),
-                        rows,
-                        affected: None,
-                        elapsed: Default::default(),
-                    };
-                }
+                ran.run(&mut conn, statement, keep)?;
             }
-        }
-        if !last.has_rows() {
-            last.affected = Some(affected);
-        }
-        last.elapsed = started.elapsed();
-        Ok(last)
+            Ok(())
+        })();
+        let restored = match theirs {
+            Some(own) => conn.query_drop(format!("SET SESSION sql_select_limit = {own}")),
+            None => Ok(()),
+        };
+        // The query's own error first.
+        outcome?;
+        restored?;
+        let mut result = ran.finish(started);
+        let more = result.rows.len() > limit;
+        result.rows.truncate(limit);
+        Ok((result, more))
     }
 
     /// Rows as the server sends them: a table of any size in bounded

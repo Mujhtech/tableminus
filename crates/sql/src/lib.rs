@@ -308,6 +308,17 @@ pub fn is_read_only(sql: &str, dialect: Dialect) -> bool {
     })
 }
 
+/// True when `statement` is one query that only reads rows: SELECT, VALUES,
+/// TABLE, or a WITH of them, with no INSERT, UPDATE, DELETE, MERGE or INTO
+/// in it (so not `SELECT … INTO` or `… FOR UPDATE` either). Its rows can be
+/// stopped early, by a cursor or a row limit, without changing what it does.
+pub fn is_plain_query(statement: &str, dialect: Dialect) -> bool {
+    const WRITES: &[&str] = &["INSERT", "UPDATE", "DELETE", "MERGE", "INTO"];
+    let words = words(statement, dialect);
+    matches!(words.first().map(String::as_str), Some("SELECT" | "WITH" | "VALUES" | "TABLE"))
+        && !words.iter().any(|w| WRITES.contains(&w.as_str()))
+}
+
 /// True when a statement is an UPDATE or DELETE without WHERE, which
 /// changes every row of its table. Safe mode points them out.
 pub fn lacks_where(sql: &str, dialect: Dialect) -> bool {
@@ -843,6 +854,23 @@ mod tests {
         assert!(!ro("TRUNCATE t"));
         assert!(is_read_only("PRAGMA table_info(t)", Dialect::Sqlite));
         assert!(!is_read_only("PRAGMA journal_mode = WAL", Dialect::Sqlite));
+    }
+
+    #[test]
+    fn plain_queries_only_read_rows() {
+        let plain = |sql| is_plain_query(sql, Dialect::Postgres);
+        assert!(plain("SELECT * FROM t"));
+        assert!(plain("(SELECT 1) UNION (SELECT 2)"));
+        assert!(plain("WITH x AS (SELECT 1) SELECT * FROM x"));
+        assert!(plain("VALUES (1), (2)"));
+        assert!(plain("TABLE t"));
+        assert!(plain("SELECT replace(name, 'a', 'b'), 'insert into' FROM t -- update"));
+        assert!(!plain("WITH gone AS (DELETE FROM t RETURNING *) SELECT * FROM gone"));
+        assert!(!plain("SELECT * INTO t2 FROM t"));
+        assert!(!plain("SELECT * FROM t FOR UPDATE"));
+        assert!(!plain("INSERT INTO t SELECT 1"));
+        assert!(!plain("SHOW search_path"));
+        assert!(!plain("EXPLAIN SELECT 1"));
     }
 
     #[test]
