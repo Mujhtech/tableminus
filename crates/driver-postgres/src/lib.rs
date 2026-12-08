@@ -20,8 +20,8 @@ use postgres::{
 };
 use postgres_native_tls::MakeTlsConnector;
 use tm_core::{
-    ColumnInfo, ConnectionConfig, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, ObjectKind, QueryResult,
-    TableColumns, TableInfo, TableKind, TableStats, TableStructure, TriggerInfo, Value,
+    CheckInfo, ColumnInfo, ConnectionConfig, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, ObjectKind,
+    QueryResult, TableColumns, TableInfo, TableKind, TableStats, TableStructure, TriggerInfo, Value,
 };
 
 /// `format('%I.%I', schema, name)::regclass`, for catalog queries.
@@ -535,9 +535,34 @@ impl Database for Postgres {
             indexes: self.indexes(table)?,
             foreign_keys: self.foreign_keys(table)?,
             triggers: self.triggers(table)?,
+            checks: self.checks(table)?,
             ddl: self.ddl_with(table, &columns)?,
             columns,
         })
+    }
+
+    /// A check on one column names it, as a column's own check is kept.
+    fn checks(&self, table: &TableInfo) -> Result<Vec<CheckInfo>> {
+        let schema = table.schema.as_deref().unwrap_or("public");
+        let mut client = self.client.lock().unwrap();
+        let rows = self.catalog(
+            &mut client,
+            &format!(
+                "SELECT c.conname::text, pg_get_constraintdef(c.oid, true), \
+                        (SELECT a.attname::text FROM pg_attribute a \
+                         WHERE a.attrelid = c.conrelid AND a.attnum = c.conkey[1] AND cardinality(c.conkey) = 1) \
+                 FROM pg_constraint c WHERE c.conrelid = {REGCLASS} AND c.contype = 'c' ORDER BY 1"
+            ),
+            &[&schema, &table.name],
+        )?;
+        Ok(rows
+            .iter()
+            .map(|row| CheckInfo {
+                name: row.get(0),
+                expression: tm_core::check_condition(&row.get::<_, String>(1)),
+                column: row.get(2),
+            })
+            .collect())
     }
 
     fn ddl(&self, table: &TableInfo) -> Result<Option<String>> {
@@ -916,6 +941,34 @@ mod tests {
         assert_eq!(decode(Some("12.50"), Some(&Type::NUMERIC)), Value::from("12.50"));
         assert_eq!(decode(Some("x"), None), Value::from("x"));
         assert_eq!(decode(None, Some(&Type::INT4)), Value::Null);
+    }
+
+    /// Checks listed, added and dropped as the Structure view does, against
+    /// `TM_TEST_POSTGRES`.
+    #[test]
+    fn checks_against_a_live_server() {
+        let Some(url) = std::env::var("TM_TEST_POSTGRES").ok() else {
+            return;
+        };
+        let db = Postgres::connect(&ConnectionConfig::from_url(&url).unwrap()).unwrap();
+        db.execute(
+            "DROP TABLE IF EXISTS tm_test_checks; \
+             CREATE TABLE tm_test_checks (price numeric CHECK (price > 0), qty int, \
+               CONSTRAINT qty_sane CHECK (qty BETWEEN 0 AND 100 AND qty <> price))",
+        )
+        .unwrap();
+        let table = TableInfo { schema: Some("public".into()), ..TableInfo::new("tm_test_checks") };
+        let names = |db: &Postgres| -> Vec<(String, Option<String>)> {
+            db.checks(&table).unwrap().into_iter().map(|c| (c.name, c.column)).collect()
+        };
+        assert_eq!(names(&db), [("qty_sane".into(), None), ("tm_test_checks_price_check".into(), Some("price".into()))]);
+        let checks = db.checks(&table).unwrap();
+        assert!(checks[1].expression.starts_with("price > "), "{}", checks[1].expression);
+        db.execute("ALTER TABLE \"public\".\"tm_test_checks\" ADD CONSTRAINT \"big\" CHECK (qty < 50)").unwrap();
+        assert_eq!(names(&db)[0], ("big".into(), Some("qty".into())));
+        db.execute("ALTER TABLE \"public\".\"tm_test_checks\" DROP CONSTRAINT \"big\"").unwrap();
+        assert_eq!(names(&db).len(), 2);
+        db.execute("DROP TABLE tm_test_checks").unwrap();
     }
 
     /// Runs against a real server when `TM_TEST_POSTGRES` holds a URL such as

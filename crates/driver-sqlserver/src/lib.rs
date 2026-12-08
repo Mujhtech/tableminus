@@ -10,8 +10,8 @@ use anyhow::{Context as _, Result, bail};
 use futures::TryStreamExt as _;
 use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, FromSql, QueryItem, ToSql};
 use tm_core::{
-    ColumnInfo, ConnectionConfig, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, ObjectKind, QueryResult,
-    TableInfo, TableKind, TableStats, TriggerInfo, Value,
+    CheckInfo, ColumnInfo, ConnectionConfig, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, ObjectKind,
+    QueryResult, TableInfo, TableKind, TableStats, TriggerInfo, Value,
 };
 use tokio::{net::TcpStream, runtime::Runtime};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt as _};
@@ -359,6 +359,23 @@ impl Database for SqlServer {
             .collect())
     }
 
+    fn checks(&self, table: &TableInfo) -> Result<Vec<CheckInfo>> {
+        Ok(self
+            .strings(
+                "SELECT k.name, k.definition, COALESCE(c.name, '') FROM sys.check_constraints k \
+                 LEFT JOIN sys.columns c ON c.object_id = k.parent_object_id AND c.column_id = k.parent_column_id \
+                 WHERE k.parent_object_id = OBJECT_ID(@P1) ORDER BY k.name",
+                &[&object_name(table)],
+            )?
+            .into_iter()
+            .map(|row| CheckInfo {
+                name: row[0].clone(),
+                expression: tm_core::check_condition(&row[1]),
+                column: (!row[2].is_empty()).then(|| row[2].clone()),
+            })
+            .collect())
+    }
+
     /// SQL Server has no `SHOW CREATE TABLE`; this builds one from the
     /// catalog. Views come straight from their definition.
     fn ddl(&self, table: &TableInfo) -> Result<Option<String>> {
@@ -620,6 +637,40 @@ mod tests {
         assert!(!is_plain_write("DELETE FROM t OUTPUT deleted.id"));
         assert!(!is_plain_write("SELECT 1"));
         assert!(!is_plain_write("EXEC sp_who"));
+    }
+
+    /// Checks listed, added and dropped as the Structure view does, against
+    /// `TM_TEST_SQLSERVER`.
+    #[test]
+    fn checks_against_a_live_server() {
+        let Ok(url) = std::env::var("TM_TEST_SQLSERVER") else {
+            return;
+        };
+        let mut config = ConnectionConfig::from_url(&url).unwrap();
+        config.options.insert("trust_cert".into(), "true".into());
+        let db = SqlServer::connect(&config).unwrap();
+        db.execute(
+            "IF OBJECT_ID('tm_checks') IS NOT NULL DROP TABLE tm_checks;\n\
+             CREATE TABLE tm_checks (price int CONSTRAINT price_ok CHECK (price > 0), qty int, \
+               CONSTRAINT qty_ok CHECK (qty < price * 10))",
+        )
+        .unwrap();
+        let table = TableInfo { schema: Some("dbo".into()), ..TableInfo::new("tm_checks") };
+        let found = |db: &SqlServer| -> Vec<(String, String, Option<String>)> {
+            db.checks(&table).unwrap().into_iter().map(|c| (c.name, c.expression, c.column)).collect()
+        };
+        assert_eq!(
+            found(&db),
+            [
+                ("price_ok".into(), "[price]>(0)".into(), Some("price".into())),
+                ("qty_ok".into(), "[qty]<[price]*(10)".into(), None),
+            ]
+        );
+        db.execute("ALTER TABLE [dbo].[tm_checks] ADD CONSTRAINT [big] CHECK (qty < 50)").unwrap();
+        assert_eq!(found(&db)[0].0, "big");
+        db.execute("ALTER TABLE [dbo].[tm_checks] DROP CONSTRAINT [big]").unwrap();
+        assert_eq!(found(&db).len(), 2);
+        db.execute("DROP TABLE tm_checks").unwrap();
     }
 
     /// Runs against a real server when `TM_TEST_SQLSERVER` holds a URL such

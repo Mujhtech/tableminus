@@ -5,8 +5,8 @@ use std::{sync::Mutex, time::Instant};
 use anyhow::{Context as _, Result};
 use rusqlite::{Connection, types::ValueRef};
 use tm_core::{
-    ColumnInfo, Database, Dialect, ForeignKey, IndexInfo, QueryResult, TableColumns, TableInfo, TableKind, TableStats,
-    TriggerInfo, Value,
+    CheckInfo, ColumnInfo, Database, Dialect, ForeignKey, IndexInfo, QueryResult, TableColumns, TableInfo, TableKind,
+    TableStats, TriggerInfo, Value,
 };
 
 pub struct Sqlite {
@@ -293,6 +293,16 @@ impl Database for Sqlite {
         Ok(Some(ddl))
     }
 
+    /// SQLite keeps no list of them: they're read from the CREATE TABLE.
+    fn checks(&self, table: &TableInfo) -> Result<Vec<CheckInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let sql: Option<String> = conn
+            .prepare("SELECT sql FROM sqlite_master WHERE name = ?1 AND type = 'table'")?
+            .query_row([&table.name], |row| row.get(0))
+            .ok();
+        Ok(sql.map(|sql| tm_sql::table_checks(&sql)).unwrap_or_default())
+    }
+
     fn triggers(&self, table: &TableInfo) -> Result<Vec<TriggerInfo>> {
         let conn = self.conn.lock().unwrap();
         let mut statement =
@@ -463,6 +473,17 @@ mod tests {
         })
         .unwrap();
         pages
+    }
+
+    #[test]
+    fn checks_come_from_the_create_table() {
+        let db = Sqlite::in_memory().unwrap();
+        db.execute("CREATE TABLE t (n INTEGER CONSTRAINT positive CHECK (n > 0), m INTEGER, CHECK (m <> n))").unwrap();
+        let checks = db.checks(&TableInfo::new("t")).unwrap();
+        let found: Vec<(&str, &str, Option<&str>)> =
+            checks.iter().map(|c| (c.name.as_str(), c.expression.as_str(), c.column.as_deref())).collect();
+        assert_eq!(found, vec![("positive", "n > 0", Some("n")), ("", "m <> n", None)]);
+        assert!(db.checks(&TableInfo::new("missing")).unwrap().is_empty());
     }
 
     #[test]

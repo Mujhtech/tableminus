@@ -21,8 +21,8 @@ use duckdb::{
     },
 };
 use tm_core::{
-    ColumnInfo, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, ObjectKind, QueryResult, TableInfo, TableKind,
-    TableStats, Value,
+    CheckInfo, ColumnInfo, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, ObjectKind, QueryResult, TableInfo,
+    TableKind, TableStats, Value,
 };
 
 pub struct DuckDb {
@@ -270,6 +270,27 @@ impl Database for DuckDb {
                     nullable: row[2].as_deref() == Some("YES"),
                     default: row[3].clone(),
                     comment: tm_core::comment(row[4].clone()),
+                }
+            })
+            .collect())
+    }
+
+    fn checks(&self, table: &TableInfo) -> Result<Vec<CheckInfo>> {
+        let schema = Dialect::DuckDb.quote_str(&schema_name(table));
+        let name = Dialect::DuckDb.quote_str(&table.name);
+        Ok(self
+            .strings(&format!(
+                "SELECT constraint_name, constraint_text, constraint_column_names FROM duckdb_constraints() \
+                 WHERE schema_name = {schema} AND table_name = {name} AND constraint_type = 'CHECK' \
+                 ORDER BY constraint_index"
+            ))?
+            .into_iter()
+            .map(|row| {
+                let columns = list(row[2].as_ref());
+                CheckInfo {
+                    name: row[0].clone().unwrap_or_default(),
+                    expression: tm_core::check_condition(row[1].as_deref().unwrap_or_default()),
+                    column: (columns.len() == 1).then(|| columns[0].clone()),
                 }
             })
             .collect())
@@ -567,6 +588,17 @@ mod tests {
                 .is_err()
         );
         assert_eq!(db.count(&TableInfo::new("parent"), None).unwrap(), 2);
+    }
+
+    #[test]
+    fn lists_a_tables_checks() {
+        let db = db();
+        db.execute("CREATE TABLE priced (price INTEGER CHECK (price > 0), qty INTEGER, CHECK (qty < price * 10))")
+            .unwrap();
+        let checks = db.checks(&TableInfo::new("priced")).unwrap();
+        let found: Vec<(&str, Option<&str>)> =
+            checks.iter().map(|c| (c.expression.as_str(), c.column.as_deref())).collect();
+        assert_eq!(found, vec![("price > 0", Some("price")), ("qty < (price * 10)", None)]);
     }
 
     #[test]

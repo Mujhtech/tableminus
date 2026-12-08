@@ -9,8 +9,8 @@ use mysql::{
     prelude::Queryable,
 };
 use tm_core::{
-    ColumnInfo, ConnectionConfig, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, ObjectKind, QueryResult,
-    TableColumns, TableInfo, TableKind, TableStats, TriggerInfo, Value,
+    CheckInfo, ColumnInfo, ConnectionConfig, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, ObjectKind,
+    QueryResult, TableColumns, TableInfo, TableKind, TableStats, TriggerInfo, Value,
 };
 
 /// `character_set` of binary columns (BLOB, VARBINARY, BINARY).
@@ -364,6 +364,30 @@ impl Database for Mysql {
         Ok(triggers)
     }
 
+    /// MariaDB lists a table's checks by its name; MySQL (8.0.16 and later)
+    /// by the constraints of the table. Older servers have none.
+    fn checks(&self, table: &TableInfo) -> Result<Vec<CheckInfo>> {
+        let mut conn = self.conn.lock().unwrap();
+        let params = (table.schema.clone(), table.name.clone());
+        let mariadb = "SELECT CAST(CONSTRAINT_NAME AS CHAR), CAST(CHECK_CLAUSE AS CHAR) \
+                       FROM information_schema.CHECK_CONSTRAINTS \
+                       WHERE CONSTRAINT_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ? ORDER BY 1";
+        let mysql = "SELECT CAST(c.CONSTRAINT_NAME AS CHAR), CAST(c.CHECK_CLAUSE AS CHAR) \
+                     FROM information_schema.TABLE_CONSTRAINTS t \
+                     JOIN information_schema.CHECK_CONSTRAINTS c \
+                       ON c.CONSTRAINT_SCHEMA = t.CONSTRAINT_SCHEMA AND c.CONSTRAINT_NAME = t.CONSTRAINT_NAME \
+                     WHERE t.TABLE_SCHEMA = COALESCE(?, DATABASE()) AND t.TABLE_NAME = ? \
+                       AND t.CONSTRAINT_TYPE = 'CHECK' ORDER BY 1";
+        let rows: Vec<(String, String)> = match conn.exec(mariadb, params.clone()) {
+            Ok(rows) => rows,
+            Err(_) => conn.exec(mysql, params).unwrap_or_default(),
+        };
+        Ok(rows
+            .into_iter()
+            .map(|(name, clause)| CheckInfo { name, expression: tm_core::check_condition(&clause), column: None })
+            .collect())
+    }
+
     /// InnoDB's row count is an estimate; small tables are counted exactly.
     fn estimated_rows(&self, table: &TableInfo) -> Result<Option<u64>> {
         let mut conn = self.conn.lock().unwrap();
@@ -611,6 +635,31 @@ mod tests {
         assert_eq!(said.message, "Table 'shop.user' doesn't exist");
         assert_eq!(said.codes().as_deref(), Some("Error 1146 · SQLSTATE 42S02"));
         assert!(err.chain().next().and_then(server_error).is_none());
+    }
+
+    /// Checks listed, added and dropped as the Structure view does, against
+    /// `TM_TEST_MYSQL`: MySQL 8.0.16 and later, or MariaDB.
+    #[test]
+    fn checks_against_a_live_server() {
+        let Some(url) = std::env::var("TM_TEST_MYSQL").ok() else {
+            return;
+        };
+        let db = Mysql::connect(&ConnectionConfig::from_url(&url).unwrap()).unwrap();
+        db.execute(
+            "DROP TABLE IF EXISTS tm_test_checks; \
+             CREATE TABLE tm_test_checks (price INT CHECK (price > 0), qty INT, CHECK (qty < 100))",
+        )
+        .unwrap();
+        let table = TableInfo::new("tm_test_checks");
+        let checks = db.checks(&table).unwrap();
+        let conditions: Vec<&str> = checks.iter().map(|c| c.expression.as_str()).collect();
+        assert_eq!(conditions.len(), 2, "{conditions:?}");
+        assert!(conditions.contains(&"`price` > 0") && conditions.contains(&"`qty` < 100"), "{conditions:?}");
+        db.execute("ALTER TABLE `tm_test_checks` ADD CONSTRAINT `big` CHECK (qty < 50)").unwrap();
+        assert!(db.checks(&table).unwrap().iter().any(|c| c.name == "big" && c.expression == "`qty` < 50"));
+        db.execute("ALTER TABLE `tm_test_checks` DROP CONSTRAINT `big`").unwrap();
+        assert_eq!(db.checks(&table).unwrap().len(), 2);
+        db.execute("DROP TABLE tm_test_checks").unwrap();
     }
 
     /// Runs against a real server when `TM_TEST_MYSQL` holds a URL such as

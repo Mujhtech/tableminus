@@ -214,6 +214,43 @@ pub struct TriggerInfo {
     pub definition: Option<String>,
 }
 
+/// A CHECK constraint on a table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckInfo {
+    /// Empty where the engine keeps no name for it (SQLite).
+    pub name: String,
+    /// The condition, without `CHECK` and the parentheses around it.
+    pub expression: String,
+    /// The column it's written with, when it's a column's own.
+    pub column: Option<String>,
+}
+
+/// The condition of a `CHECK (…)` definition, as engines print it:
+/// `CHECK ((price > 0))` and `(price > 0)` both give `price > 0`.
+pub fn check_condition(definition: &str) -> String {
+    let mut text = definition.trim();
+    if text.len() >= 5 && text[..5].eq_ignore_ascii_case("check") {
+        text = text[5..].trim_start();
+    }
+    // Parentheses that hold the whole of it, as often as they're doubled.
+    while let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        let mut depth = 0i32;
+        let whole = inner.chars().all(|c| {
+            depth += match c {
+                '(' => 1,
+                ')' => -1,
+                _ => 0,
+            };
+            depth >= 0
+        });
+        if !whole || depth != 0 {
+            break;
+        }
+        text = inner.trim();
+    }
+    text.to_string()
+}
+
 /// Size and row count of a table, as far as the engine knows them cheaply.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TableStats {
@@ -281,6 +318,7 @@ pub struct TableStructure {
     pub indexes: Vec<IndexInfo>,
     pub foreign_keys: Vec<ForeignKey>,
     pub triggers: Vec<TriggerInfo>,
+    pub checks: Vec<CheckInfo>,
     /// `CREATE TABLE` / `CREATE VIEW` text, when the server can produce it.
     pub ddl: Option<String>,
 }
@@ -329,13 +367,19 @@ pub trait Database: Send + Sync {
         Ok(vec![])
     }
 
-    /// Columns, indexes, foreign keys, triggers and DDL together.
+    /// CHECK constraints on the table.
+    fn checks(&self, _table: &TableInfo) -> Result<Vec<CheckInfo>> {
+        Ok(vec![])
+    }
+
+    /// Columns, indexes, foreign keys, triggers, checks and DDL together.
     fn structure(&self, table: &TableInfo) -> Result<TableStructure> {
         Ok(TableStructure {
             columns: self.columns(table)?,
             indexes: self.indexes(table)?,
             foreign_keys: self.foreign_keys(table)?,
             triggers: self.triggers(table)?,
+            checks: self.checks(table)?,
             ddl: self.ddl(table)?,
         })
     }
@@ -483,6 +527,16 @@ pub trait Database: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_lose_their_keyword_and_outer_parentheses() {
+        assert_eq!(check_condition("CHECK ((price > (0)::numeric))"), "price > (0)::numeric");
+        assert_eq!(check_condition("(`qty` >= 0)"), "`qty` >= 0");
+        assert_eq!(check_condition("check(a > 0)"), "a > 0");
+        // Not one pair around it all: kept.
+        assert_eq!(check_condition("(a > 0) AND (b > 0)"), "(a > 0) AND (b > 0)");
+        assert_eq!(check_condition("CHECK (a > 0) NOT VALID"), "(a > 0) NOT VALID");
+    }
 
     #[test]
     fn columns_gather_by_table_in_their_order() {

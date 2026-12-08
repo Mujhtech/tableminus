@@ -17,8 +17,8 @@ use std::{
 use anyhow::{Context as _, Result, anyhow};
 use oracle::{Connection, sql_type::OracleType};
 use tm_core::{
-    ColumnInfo, ConnectionConfig, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, ObjectKind, QueryResult,
-    TableInfo, TableKind, TableStats, TriggerInfo, Value,
+    CheckInfo, ColumnInfo, ConnectionConfig, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, ObjectKind,
+    QueryResult, TableInfo, TableKind, TableStats, TriggerInfo, Value,
 };
 
 /// Rows a statement returns at most.
@@ -313,6 +313,27 @@ impl Database for Oracle {
             });
         }
         Ok(triggers)
+    }
+
+    /// Oracle keeps NOT NULL as a check too: those named by the system,
+    /// `"COLUMN" IS NOT NULL`, are left out.
+    fn checks(&self, table: &TableInfo) -> Result<Vec<CheckInfo>> {
+        let (owner, name) = self.owner_and_name(table)?;
+        let rows = self.strings(
+            "SELECT constraint_name, search_condition_vc, generated FROM all_constraints \
+             WHERE owner = :1 AND table_name = :2 AND constraint_type = 'C' ORDER BY constraint_name",
+            &[&owner, &name],
+        )?;
+        let not_null = |row: &[String]| {
+            let condition = row[1].trim();
+            row[2] == "GENERATED NAME"
+                && condition.strip_suffix(" IS NOT NULL").is_some_and(|c| c.starts_with('"') && c.ends_with('"'))
+        };
+        Ok(rows
+            .into_iter()
+            .filter(|row| !not_null(row))
+            .map(|row| CheckInfo { name: row[0].clone(), expression: tm_core::check_condition(&row[1]), column: None })
+            .collect())
     }
 
     fn ddl(&self, table: &TableInfo) -> Result<Option<String>> {

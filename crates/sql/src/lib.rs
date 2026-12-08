@@ -5,6 +5,7 @@
 //! and identifier quotes, comments, PostgreSQL dollar quotes, and the
 //! `BEGIN … END` bodies of triggers and routines.
 
+mod checks;
 mod commands;
 mod complete;
 mod fixes;
@@ -15,6 +16,7 @@ mod typing;
 
 use std::ops::Range;
 
+pub use checks::table_checks;
 pub use commands::{MONGO_METHODS, MONGO_OPERATORS, REDIS_COMMANDS};
 pub use complete::{
     Completions, Fit, SchemaTable, Suggestion, SuggestionKind, complete, complete_invoked, fit, opens_on_space,
