@@ -122,6 +122,9 @@ pub struct Settings {
     pub record_history: bool,
     /// Open the connections left open at quitting again at launch.
     pub reopen_at_startup: bool,
+    /// Seconds a query tab's run may take before it is cancelled; 0 lets
+    /// it run.
+    pub query_timeout: u64,
     /// Ping servers every 30 seconds, for connections that set no keep
     /// alive of their own.
     pub keep_alive: bool,
@@ -237,6 +240,7 @@ impl Default for Settings {
             font_size: 13,
             record_history: true,
             reopen_at_startup: true,
+            query_timeout: 0,
             keep_alive: true,
             editor: EditorSettings::default(),
             ai: AiSettings::default(),
@@ -254,6 +258,7 @@ impl Settings {
         }
         self.font_size = self.font_size.clamp(9, 24);
         self.editor.indent_width = self.editor.indent_width.clamp(1, 8);
+        self.query_timeout = self.query_timeout.min(24 * 60 * 60);
         if self.agents.port < 1024 {
             self.agents.port = AgentSettings::default().port;
         }

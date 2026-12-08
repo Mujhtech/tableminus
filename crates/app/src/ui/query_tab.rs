@@ -105,6 +105,12 @@ pub struct QueryTab {
     param_values: HashMap<String, String>,
     /// Writes the file a moment after the last edit, when Preferences say.
     _autosave: Task<()>,
+    /// Counts runs, so a run's timeout leaves later ones alone.
+    runs: u64,
+    /// The run in progress went past Preferences' query timeout and was
+    /// cancelled.
+    timed_out: bool,
+    _timeout: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -175,6 +181,9 @@ impl QueryTab {
             taking_completion: false,
             param_values: HashMap::new(),
             _autosave: Task::ready(()),
+            runs: 0,
+            timed_out: false,
+            _timeout: Task::ready(()),
             _subscriptions: subscriptions,
         }
     }
@@ -481,6 +490,25 @@ impl QueryTab {
     fn execute(&mut self, sql: String, limit: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.running = true;
         self.status = Some((true, "Running…".into()));
+        self.runs += 1;
+        self.timed_out = false;
+        let timeout = AppState::settings(cx).query_timeout;
+        self._timeout = match timeout {
+            0 => Task::ready(()),
+            seconds => {
+                let run = self.runs;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_secs(seconds)).await;
+                    this.update(cx, |this, cx| {
+                        if this.running && this.runs == run {
+                            this.timed_out = true;
+                            this.cancel(cx);
+                        }
+                    })
+                    .ok();
+                })
+            }
+        };
         cx.notify();
 
         let db = self.db.clone();
@@ -530,9 +558,16 @@ impl QueryTab {
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            let (outcomes, elapsed) = task.await;
+            let (mut outcomes, elapsed) = task.await;
             this.update_in(cx, |this, window, cx| {
                 this.running = false;
+                this._timeout = Task::ready(());
+                // Say why it stopped, before what the server said.
+                if std::mem::take(&mut this.timed_out) {
+                    if let Some((_, Err(err))) = outcomes.last_mut() {
+                        *err = format!("Stopped after {timeout} seconds, the query timeout in Preferences. {err}");
+                    }
+                }
                 this.show_outcomes(outcomes, elapsed, Some(run), window, cx);
                 cx.emit(QueryTabEvent::Saved);
                 cx.notify();

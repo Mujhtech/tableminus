@@ -76,6 +76,7 @@ pub struct SettingsView {
     page_size: Entity<InputState>,
     query_rows: Entity<InputState>,
     font_size: Entity<InputState>,
+    query_timeout: Entity<InputState>,
     agents_port: Entity<InputState>,
     /// The agents on this Mac, on the Agents pane.
     agent_setup: Entity<super::agent_setup::AgentSetup>,
@@ -114,6 +115,7 @@ impl SettingsView {
         let page_size = number(settings.page_size.to_string(), window, cx);
         let query_rows = number(settings.query_rows.to_string(), window, cx);
         let font_size = number(settings.font_size.to_string(), window, cx);
+        let query_timeout = number(settings.query_timeout.to_string(), window, cx);
         let agents_port = cx.new(|cx| InputState::new(window, cx).default_value(settings.agents.port.to_string()));
         let commit = |field: fn(&mut Settings, &str)| {
             move |this: &mut Self, input: Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>| {
@@ -148,6 +150,18 @@ impl SettingsView {
             cx.subscribe_in(&font_size, window, {
                 let f = commit(|s, v| s.font_size = v.parse().unwrap_or(s.font_size));
                 move |this, input, event, window, cx| f(this, input.clone(), event, window, cx)
+            }),
+            cx.subscribe_in(&query_timeout, window, {
+                let f = commit(|s, v| s.query_timeout = v.parse().unwrap_or(s.query_timeout));
+                move |this, input, event, window, cx| f(this, input.clone(), event, window, cx)
+            }),
+            cx.subscribe_in(&query_timeout, window, |this, _, event: &NumberInputEvent, window, cx| {
+                let NumberInputEvent::Step(action) = event;
+                let up = *action == StepAction::Increment;
+                // In half minutes, from a round number; down from the first
+                // is no limit.
+                let step = |s: u64| if up { (s / 30 + 1) * 30 } else { s.saturating_sub(1) / 30 * 30 };
+                this.change(|s| s.query_timeout = step(s.query_timeout), window, cx);
             }),
             cx.subscribe_in(&font_size, window, |this, _, event: &NumberInputEvent, window, cx| {
                 let NumberInputEvent::Step(action) = event;
@@ -184,6 +198,7 @@ impl SettingsView {
             page_size,
             query_rows,
             font_size,
+            query_timeout,
             agents_port,
             agent_setup: cx.new(super::agent_setup::AgentSetup::new),
             ai_key,
@@ -349,6 +364,7 @@ impl SettingsView {
         self.page_size.update(cx, |input, cx| input.set_value(saved.page_size.to_string(), window, cx));
         self.query_rows.update(cx, |input, cx| input.set_value(saved.query_rows.to_string(), window, cx));
         self.font_size.update(cx, |input, cx| input.set_value(saved.font_size.to_string(), window, cx));
+        self.query_timeout.update(cx, |input, cx| input.set_value(saved.query_timeout.to_string(), window, cx));
         self.agents_port.update(cx, |input, cx| input.set_value(saved.agents.port.to_string(), window, cx));
         cx.notify();
     }
@@ -585,6 +601,9 @@ impl SettingsView {
             section(
                 Some("Connections"),
                 vec![
+                    Row::new("Query timeout")
+                        .description("Seconds a query tab may run before it is cancelled; 0 for no limit")
+                        .control(Self::number(&self.query_timeout, 120.)),
                     Row::new("Keep connections alive")
                         .description(format!(
                             "Ping servers every {} seconds so idle connections stay open, unless a connection sets its own",
