@@ -84,7 +84,8 @@ INSERT INTO users (id, email, active, role, bio) VALUES
   ('2f1c7a52-6e1b-4c1e-9c39-0d9b0f6f1a03', 'cy@example.com', 1, '', NULL);
 INSERT INTO orders (user_id, total, shipped, note, flags, data, raw, at_time, yr, ratio)
 WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2500)
-SELECT CONCAT('2f1c7a52-6e1b-4c1e-9c39-0d9b0f6f1a0', 1 + i % 3), i / 4, IF(i = 7, '0000-00-00 00:00:00', '2024-02-29 13:14:15'),
+SELECT CONCAT('2f1c7a52-6e1b-4c1e-9c39-0d9b0f6f1a0', 1 + i % 3), i / 4,
+  CASE i WHEN 7 THEN '0000-00-00 00:00:00' WHEN 8 THEN '2024-03-00 10:00:00' ELSE '2024-02-29 13:14:15' END,
   IF(i = 1, 'quote '' tab \t backslash \\ end', CONCAT('order — ', i)), IF(i % 2 = 0, 'gift,rush', NULL),
   JSON_OBJECT('n', i, 'tags', JSON_ARRAY('a', 'b')), UNHEX('00FF10'), '12:30:00', 2024, i / 3
 FROM n;
@@ -155,7 +156,7 @@ fn migrates_and_resumes() {
     let blockers: Vec<_> = plan.blockers().collect();
     assert!(blockers.is_empty(), "{blockers:#?}");
     let warnings: Vec<&str> = plan.warnings().map(|w| w.text.as_str()).collect();
-    assert!(warnings.iter().any(|w| w.contains("orders.shipped") && w.contains("zero date")), "{warnings:#?}");
+    assert!(warnings.iter().any(|w| w.contains("orders.shipped: 2 rows") && w.contains("zero date")), "{warnings:#?}");
     assert!(warnings.iter().any(|w| w.contains("users.bio") && w.contains("NUL")), "{warnings:#?}");
     assert!(!warnings.iter().any(|w| w.contains("orders.note")), "an em dash isn't a NUL byte: {warnings:#?}");
     assert!(warnings.iter().any(|w| w.contains("users.role") && w.contains("empty marker")), "{warnings:#?}");
@@ -206,6 +207,7 @@ fn migrates_and_resumes() {
     assert_eq!(one(pg, "SELECT role::text FROM shop.users WHERE email = 'cy@example.com'"), Value::from(""));
     assert_eq!(one(pg, "SELECT note FROM shop.orders WHERE id = 10"), Value::from("quote ' tab \t backslash \\ end"));
     assert_eq!(one(pg, "SELECT shipped IS NULL FROM shop.orders WHERE id = 16"), Value::Bool(true));
+    assert_eq!(one(pg, "SELECT shipped IS NULL FROM shop.orders WHERE id = 17"), Value::Bool(true), "2024-03-00");
     assert_eq!(one(pg, "SELECT encode(raw, 'hex') FROM shop.orders WHERE id = 10"), Value::from("00ff10"));
     assert_eq!(one(pg, "SELECT data->>'n' FROM shop.orders WHERE id = 11"), Value::from("2"));
     assert_eq!(one(pg, "SELECT flags FROM shop.orders WHERE id = 11"), Value::from("gift,rush"));

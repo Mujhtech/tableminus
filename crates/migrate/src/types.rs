@@ -137,6 +137,20 @@ pub fn is_temporal(mysql_type: &str) -> bool {
     ["date", "datetime", "timestamp"].iter().any(|p| mysql_type.starts_with(p))
 }
 
+/// A MySQL date or timestamp, as text, with a zero year, month or day:
+/// the zero date `0000-00-00`, and others MySQL takes without
+/// `NO_ZERO_IN_DATE` (MariaDB's default), as `2024-03-00`. PostgreSQL has
+/// none of them.
+pub fn zero_in_date(text: &str) -> bool {
+    text.get(..4) == Some("0000") || text.get(5..7) == Some("00") || text.get(8..10) == Some("00")
+}
+
+/// The MySQL condition true of the column `quoted` where [`zero_in_date`]
+/// is.
+pub fn zero_in_date_sql(quoted: &str) -> String {
+    format!("YEAR({quoted}) = 0 OR MONTH({quoted}) = 0 OR DAYOFMONTH({quoted}) = 0")
+}
+
 /// MySQL `TIME`: a duration, wider than PostgreSQL's time of day.
 pub fn is_time(mysql_type: &str) -> bool {
     mysql_type.starts_with("time") && !mysql_type.starts_with("timestamp")
@@ -276,7 +290,7 @@ pub fn pg_default(raw: &str, extra: &str, pg_type: &str, mariadb: bool) -> Resul
         }
         raw.to_string()
     };
-    if temporal && literal.starts_with("0000-00-00") {
+    if temporal && zero_in_date(&literal) {
         return Err(format!("the zero date default {literal} has no PostgreSQL equal"));
     }
     Ok(Some(match pg_type {
@@ -369,6 +383,7 @@ mod tests {
         assert_eq!(mysql("2.50", "", "NUMERIC(5,2)"), Ok(Some("2.50".into())));
         assert!(mysql("(uuid())", "default_generated", "CHAR(36)").is_err());
         assert!(mysql("0000-00-00 00:00:00", "", "TIMESTAMP").is_err());
+        assert!(mysql("2024-03-00", "", "DATE").is_err());
         let maria = |raw: &str, t: &str| pg_default(raw, "", t, true);
         assert_eq!(maria("NULL", "TEXT"), Ok(None));
         assert_eq!(maria("'it''s'", "TEXT"), Ok(Some("'it''s'".into())));

@@ -159,6 +159,7 @@ impl Plan {
 /// What a scan of a table found in one column.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ColumnCheck {
+    /// Dates with a zero year, month or day (see [`types::zero_in_date`]).
     pub zero_dates: u64,
     pub nul_bytes: u64,
     /// `TIME` values outside a day.
@@ -206,7 +207,7 @@ pub fn check(
             let cast = casts.lookup(&table.name, &c.name, t).is_some();
             let sum = |condition: String| format!("COALESCE(SUM({condition}), 0)");
             if types::is_temporal(t) {
-                parts.push((c.name.clone(), "zero", sum(format!("CAST({q} AS CHAR) LIKE '0000-00-00%'"))));
+                parts.push((c.name.clone(), "zero", sum(types::zero_in_date_sql(&q))));
             }
             if types::is_textual(t) {
                 // In bytes: under MySQL 8's accent-blind collations NUL
@@ -569,11 +570,11 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
             if checked.zero_dates > 0 {
                 let rows = format!("{} row{}", group(checked.zero_dates), if checked.zero_dates == 1 { "" } else { "s" });
                 if c.nullable {
-                    warn(&mut plan, Some(name), format!("{place}: {rows} hold the zero date 0000-00-00, which becomes NULL."));
+                    warn(&mut plan, Some(name), format!("{place}: {rows} hold a zero date (a zero year, month or day, as in 0000-00-00 or 2024-03-00), which becomes NULL."));
                 } else {
                     block(&mut plan, Some(name), format!(
-                        "{place} is NOT NULL but {rows} hold the zero date 0000-00-00, which PostgreSQL can't store. Fix them in MySQL (SELECT * FROM {} WHERE CAST({} AS CHAR) LIKE '0000-00-00%'), or make the column nullable.",
-                        quote_my(name), quote_my(&c.name)
+                        "{place} is NOT NULL but {rows} hold a zero date (a zero year, month or day, as in 0000-00-00 or 2024-03-00), which PostgreSQL can't store. Fix them in MySQL (SELECT * FROM {} WHERE {}), or make the column nullable.",
+                        quote_my(name), types::zero_in_date_sql(&quote_my(&c.name))
                     ));
                 }
             }

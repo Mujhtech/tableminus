@@ -15,7 +15,8 @@ pub enum Kind {
     /// Text in UUID form, or 16 bytes.
     Uuid,
     Bytea,
-    /// Dates and timestamps: MySQL's zero date becomes NULL.
+    /// Dates and timestamps: one with a zero year, month or day (MySQL's
+    /// zero date, or `2024-03-00`) becomes NULL.
     Temporal,
     /// Numbers and anything else, as they come.
     Plain,
@@ -63,7 +64,7 @@ fn field(value: &Value, kind: Kind, ix: usize, out: &mut Vec<u8>, changed: &mut 
         }
         (Kind::Bytea, Value::Blob(bytes)) => bytea(bytes, out),
         (Kind::Bytea, Value::Text(text)) => bytea(text.as_bytes(), out),
-        (Kind::Temporal, Value::Text(text)) if text.starts_with("0000-00-00") => {
+        (Kind::Temporal, Value::Text(text)) if crate::types::zero_in_date(text) => {
             changed.zero_dates[ix] += 1;
             out.extend_from_slice(b"\\N");
         }
@@ -126,6 +127,13 @@ mod tests {
         );
         assert_eq!(changed.nul_bytes, [0, 1, 0, 0, 0, 0, 0]);
         assert_eq!(changed.zero_dates, [0, 0, 0, 1, 0, 0, 0]);
+        // A zero month, day or year is as far from PostgreSQL as the zero date.
+        let (mut out, mut changed) = (Vec::new(), Changed::default());
+        let dates = ["2024-00-15", "2024-03-00 10:00:00", "0000-01-01", "2024-03-01 00:00:00", "1000-01-01"];
+        let rows: Vec<Vec<Value>> = dates.iter().map(|d| vec![Value::from(*d)]).collect();
+        encode(&rows, &[Kind::Temporal], &mut out, &mut changed).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "\\N\n\\N\n\\N\n2024-03-01 00:00:00\n1000-01-01\n");
+        assert_eq!(changed.zero_dates, [3]);
         let mut out = Vec::new();
         assert!(encode(&[vec![Value::Int(2)]], &[Kind::Bool], &mut out, &mut changed).is_err());
     }
