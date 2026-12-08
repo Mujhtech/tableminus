@@ -444,7 +444,7 @@ impl Render for SettingsView {
                 };
                 // Where the page ends unscrolled; a long one scrolls.
                 let bottom = last.bottom() - scroll.offset().y;
-                let height = (bottom + px(PAD_BOTTOM)).ceil().min(px(MAX_HEIGHT));
+                let height = (bottom + px(PAD_BOTTOM)).ceil().clamp(px(MIN_HEIGHT), px(MAX_HEIGHT));
                 if fitted.get() == Some(height) || (window.viewport_size().height - height).abs() < px(1.) {
                     return;
                 }
@@ -500,6 +500,9 @@ fn moved_note(kind: DataFolder, moved: &Moved, folder: &Path) -> String {
 
 /// The tallest the window grows to fit a page; longer ones scroll.
 const MAX_HEIGHT: f32 = 760.;
+/// The least it shrinks to for a short page: room for the tallest of its
+/// menus (the AI provider's) to open below its button, not cut off.
+const MIN_HEIGHT: f32 = 500.;
 
 /// A setting: its name and what it does on the left, its control on the
 /// right, as the Mac's own settings show them.
