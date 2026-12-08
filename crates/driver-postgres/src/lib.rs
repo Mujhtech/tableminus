@@ -6,16 +6,22 @@
 //! integers, floats, booleans and bytea into typed values.
 
 use std::{
+    collections::HashMap,
     sync::{Mutex, OnceLock},
     time::Instant,
 };
 
 use anyhow::{Context as _, Result};
-use postgres::{CancelToken, Client, SimpleQueryMessage, config::SslMode, types::Type};
+use postgres::{
+    CancelToken, Client, Row, SimpleQueryMessage, Statement,
+    config::SslMode,
+    error::SqlState,
+    types::{ToSql, Type},
+};
 use postgres_native_tls::MakeTlsConnector;
 use tm_core::{
     ColumnInfo, ConnectionConfig, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, ObjectKind, QueryResult,
-    TableColumns, TableInfo, TableKind, TableStats, TriggerInfo, Value,
+    TableColumns, TableInfo, TableKind, TableStats, TableStructure, TriggerInfo, Value,
 };
 
 /// `format('%I.%I', schema, name)::regclass`, for catalog queries.
@@ -70,6 +76,9 @@ pub struct Postgres {
     /// Whether the server takes a cursor in a request of several
     /// statements, learned the first time it's needed.
     cursors: OnceLock<bool>,
+    /// Catalog queries, prepared once: asked again (each table opened),
+    /// one costs a round trip, not two. Their text is fixed, so these are few.
+    prepared: Mutex<HashMap<String, Statement>>,
 }
 
 /// Whether a server whose `version()` says this runs a cursor declared in
@@ -182,7 +191,116 @@ impl Postgres {
             client: Mutex::new(client),
             tls,
             cursors: OnceLock::new(),
+            prepared: Mutex::default(),
         })
+    }
+}
+
+impl Postgres {
+    /// The table as `CREATE TABLE` (or its view's definition), from
+    /// `columns` already read.
+    fn ddl_with(&self, table: &TableInfo, columns: &[ColumnInfo]) -> Result<Option<String>> {
+        let schema = table.schema.as_deref().unwrap_or("public");
+        let name = Dialect::Postgres.qualified(&TableInfo {
+            schema: Some(schema.into()),
+            ..table.clone()
+        });
+        let mut client = self.client.lock().unwrap();
+        let kind: String = self
+            .catalog_one(
+                &mut client,
+                &format!("SELECT relkind::text FROM pg_class WHERE oid = {REGCLASS}"),
+                &[&schema, &table.name],
+            )?
+            .get(0);
+        if kind == "v" || kind == "m" {
+            let definition: String = self
+                .catalog_one(
+                    &mut client,
+                    &format!("SELECT pg_get_viewdef({REGCLASS}, true)"),
+                    &[&schema, &table.name],
+                )?
+                .get(0);
+            let what = if kind == "m" { "MATERIALIZED VIEW" } else { "VIEW" };
+            return Ok(Some(format!("CREATE {what} {name} AS\n{}", definition.trim())));
+        }
+
+        let mut lines: Vec<String> = columns
+            .iter()
+            .map(|c| {
+                let mut line = format!("  {} {}", Dialect::Postgres.quote_ident(&c.name), c.data_type);
+                if let Some(default) = &c.default {
+                    line.push_str(&format!(" DEFAULT {default}"));
+                }
+                if !c.nullable {
+                    line.push_str(" NOT NULL");
+                }
+                line
+            })
+            .collect();
+        for row in self.catalog(
+            &mut client,
+            &format!(
+                "SELECT conname::text, pg_get_constraintdef(oid, true) FROM pg_constraint \
+                 WHERE conrelid = {REGCLASS} AND contype <> 'n' \
+                 ORDER BY contype = 'p' DESC, contype, conname"
+            ),
+            &[&schema, &table.name],
+        )? {
+            let (constraint, definition): (String, String) = (row.get(0), row.get(1));
+            lines.push(format!(
+                "  CONSTRAINT {} {definition}",
+                Dialect::Postgres.quote_ident(&constraint)
+            ));
+        }
+        let mut ddl = format!("CREATE TABLE {name} (\n{}\n);", lines.join(",\n"));
+        for row in self.catalog(
+            &mut client,
+            &format!(
+                "SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i \
+                 WHERE i.indrelid = {REGCLASS} \
+                   AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.indexrelid) \
+                 ORDER BY 1"
+            ),
+            &[&schema, &table.name],
+        )? {
+            ddl.push_str(&format!("\n{};", row.get::<_, String>(0)));
+        }
+        Ok(Some(ddl))
+    }
+
+    /// `sql`'s rows, prepared once for the connection (see `prepared`).
+    fn catalog(
+        &self,
+        client: &mut Client,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, postgres::Error> {
+        let prepare = |client: &mut Client| -> Result<Statement, postgres::Error> {
+            let mut prepared = self.prepared.lock().unwrap();
+            if let Some(statement) = prepared.get(sql) {
+                return Ok(statement.clone());
+            }
+            let statement = client.prepare(sql)?;
+            prepared.insert(sql.to_string(), statement.clone());
+            Ok(statement)
+        };
+        let statement = prepare(client)?;
+        match client.query(&statement, params) {
+            // Dropped by the session (DISCARD ALL, or a pooler's other
+            // server): prepare it again.
+            Err(err) if err.code() == Some(&SqlState::INVALID_SQL_STATEMENT_NAME) => {
+                self.prepared.lock().unwrap().remove(sql);
+                let statement = prepare(client)?;
+                client.query(&statement, params)
+            }
+            rows => rows,
+        }
+    }
+
+    /// `catalog`'s first row.
+    fn catalog_one(&self, client: &mut Client, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Row> {
+        self.catalog(client, sql, params)?.into_iter().next().context("the catalog has no such row")
     }
 }
 
@@ -248,7 +366,8 @@ impl Database for Postgres {
     fn columns(&self, table: &TableInfo) -> Result<Vec<ColumnInfo>> {
         let schema = table.schema.as_deref().unwrap_or("public");
         let mut client = self.client.lock().unwrap();
-        let rows = client.query(
+        let rows = self.catalog(
+            &mut client,
             "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
                     pg_get_expr(d.adbin, d.adrelid), COALESCE(a.attnum = ANY(i.indkey), false), \
                     col_description(a.attrelid, a.attnum) \
@@ -277,7 +396,8 @@ impl Database for Postgres {
     /// The tables and views `tables` lists.
     fn all_columns(&self) -> Result<Option<Vec<TableColumns>>> {
         let mut client = self.client.lock().unwrap();
-        let rows = client.query(
+        let rows = self.catalog(
+            &mut client,
             "SELECT n.nspname::text, c.relname::text, a.attname::text, format_type(a.atttypid, a.atttypmod) \
              FROM pg_attribute a \
              JOIN pg_class c ON c.oid = a.attrelid \
@@ -295,7 +415,8 @@ impl Database for Postgres {
     fn indexes(&self, table: &TableInfo) -> Result<Vec<IndexInfo>> {
         let schema = table.schema.as_deref().unwrap_or("public");
         let mut client = self.client.lock().unwrap();
-        let rows = client.query(
+        let rows = self.catalog(
+            &mut client,
             &format!(
                 "SELECT ic.relname::text, i.indisunique, i.indisprimary, \
                         ARRAY(SELECT pg_get_indexdef(i.indexrelid, k, true) \
@@ -330,7 +451,8 @@ impl Database for Postgres {
                        JOIN pg_attribute a ON a.attrelid = con.{rel} AND a.attnum = k.n ORDER BY k.o)"
             )
         };
-        let rows = client.query(
+        let rows = self.catalog(
+            &mut client,
             &format!(
                 "SELECT con.conname::text, {}, rn.nspname::text, rc.relname::text, {}, \
                         con.confupdtype::text, con.confdeltype::text \
@@ -368,7 +490,8 @@ impl Database for Postgres {
                        JOIN pg_attribute a ON a.attrelid = con.{rel} AND a.attnum = k.n ORDER BY k.o)"
             )
         };
-        let rows = client.query(
+        let rows = self.catalog(
+            &mut client,
             &format!(
                 "SELECT n.nspname::text, c.relname::text, con.conname::text, {}, \
                         rn.nspname::text, rc.relname::text, {} \
@@ -405,79 +528,29 @@ impl Database for Postgres {
 
     /// Postgres has no `SHOW CREATE TABLE`; this rebuilds one from the
     /// catalog: columns, constraints, then the other indexes.
-    fn ddl(&self, table: &TableInfo) -> Result<Option<String>> {
-        let schema = table.schema.as_deref().unwrap_or("public");
-        let name = Dialect::Postgres.qualified(&TableInfo {
-            schema: Some(schema.into()),
-            ..table.clone()
-        });
+    /// Columns read once, for themselves and the DDL.
+    fn structure(&self, table: &TableInfo) -> Result<TableStructure> {
         let columns = self.columns(table)?;
-        let mut client = self.client.lock().unwrap();
-        let kind: String = client
-            .query_one(
-                &format!("SELECT relkind::text FROM pg_class WHERE oid = {REGCLASS}"),
-                &[&schema, &table.name],
-            )?
-            .get(0);
-        if kind == "v" || kind == "m" {
-            let definition: String = client
-                .query_one(
-                    &format!("SELECT pg_get_viewdef({REGCLASS}, true)"),
-                    &[&schema, &table.name],
-                )?
-                .get(0);
-            let what = if kind == "m" { "MATERIALIZED VIEW" } else { "VIEW" };
-            return Ok(Some(format!("CREATE {what} {name} AS\n{}", definition.trim())));
-        }
+        Ok(TableStructure {
+            indexes: self.indexes(table)?,
+            foreign_keys: self.foreign_keys(table)?,
+            triggers: self.triggers(table)?,
+            ddl: self.ddl_with(table, &columns)?,
+            columns,
+        })
+    }
 
-        let mut lines: Vec<String> = columns
-            .iter()
-            .map(|c| {
-                let mut line = format!("  {} {}", Dialect::Postgres.quote_ident(&c.name), c.data_type);
-                if let Some(default) = &c.default {
-                    line.push_str(&format!(" DEFAULT {default}"));
-                }
-                if !c.nullable {
-                    line.push_str(" NOT NULL");
-                }
-                line
-            })
-            .collect();
-        for row in client.query(
-            &format!(
-                "SELECT conname::text, pg_get_constraintdef(oid, true) FROM pg_constraint \
-                 WHERE conrelid = {REGCLASS} AND contype <> 'n' \
-                 ORDER BY contype = 'p' DESC, contype, conname"
-            ),
-            &[&schema, &table.name],
-        )? {
-            let (constraint, definition): (String, String) = (row.get(0), row.get(1));
-            lines.push(format!(
-                "  CONSTRAINT {} {definition}",
-                Dialect::Postgres.quote_ident(&constraint)
-            ));
-        }
-        let mut ddl = format!("CREATE TABLE {name} (\n{}\n);", lines.join(",\n"));
-        for row in client.query(
-            &format!(
-                "SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i \
-                 WHERE i.indrelid = {REGCLASS} \
-                   AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = i.indexrelid) \
-                 ORDER BY 1"
-            ),
-            &[&schema, &table.name],
-        )? {
-            ddl.push_str(&format!("\n{};", row.get::<_, String>(0)));
-        }
-        Ok(Some(ddl))
+    fn ddl(&self, table: &TableInfo) -> Result<Option<String>> {
+        self.ddl_with(table, &self.columns(table)?)
     }
 
     fn triggers(&self, table: &TableInfo) -> Result<Vec<TriggerInfo>> {
         let schema = table.schema.as_deref().unwrap_or("public");
         let mut client = self.client.lock().unwrap();
         // CockroachDB before v24.3 has no triggers (or no pg_trigger rows).
-        let rows = client
-            .query(
+        let rows = self
+            .catalog(
+                &mut client,
                 &format!(
                     "SELECT t.tgname::text, pg_get_triggerdef(t.oid, true) FROM pg_trigger t \
                      WHERE t.tgrelid = {REGCLASS} AND NOT t.tgisinternal ORDER BY 1"
@@ -503,10 +576,11 @@ impl Database for Postgres {
     fn estimated_rows(&self, table: &TableInfo) -> Result<Option<u64>> {
         let schema = table.schema.as_deref().unwrap_or("public");
         let mut client = self.client.lock().unwrap();
-        let row = client.query_one(&format!("SELECT c.reltuples::float8 FROM pg_class c WHERE c.oid = {REGCLASS}"), &[
-            &schema,
-            &table.name,
-        ])?;
+        let row = self.catalog_one(
+            &mut client,
+            &format!("SELECT c.reltuples::float8 FROM pg_class c WHERE c.oid = {REGCLASS}"),
+            &[&schema, &table.name],
+        )?;
         // -1 (or NULL, on CockroachDB): never analyzed.
         Ok(row.try_get::<_, Option<f64>>(0)?.filter(|n| *n >= 0.0).map(|n| n as u64))
     }
