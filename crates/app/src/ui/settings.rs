@@ -23,7 +23,7 @@ use gpui_kit::{
 };
 use super::toast::{Toast, ToastExt as _};
 use tm_ai::{Client, Provider};
-use tm_core::SafeMode;
+use tm_core::{ParamStyle, SafeMode};
 use tm_store::{AgentChanges, Appearance, CompleteKey, Settings};
 
 use crate::{
@@ -632,6 +632,27 @@ impl SettingsView {
                     }))
                 })
             });
+        let style = typing.param_style;
+        let view = cx.entity().downgrade();
+        let styles = Button::new("param-style")
+            .outline()
+            .small()
+            .label(style.label())
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                ParamStyle::ALL.into_iter().fold(menu, |menu, choice| {
+                    let view = view.clone();
+                    menu.item(PopupMenuItem::new(choice.label()).checked(choice == style).on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| this.change(|s| s.editor.param_style = choice, window, cx)).ok();
+                    }))
+                })
+            });
+        let sigil = style.sigil() as char;
+        let example = div()
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(format!("SELECT * FROM users WHERE id = {sigil}id"));
         let tab_says = if typing.hard_tabs {
             format!("Tab types a tab, {width} spaces wide; Format SQL indents with them too")
         } else {
@@ -656,6 +677,22 @@ impl SettingsView {
             section(
                 Some("Indentation"),
                 vec![Row::new("Indent with").description(tab_says).control(h_flex().gap_2().child(indent_with).child(widths))],
+                cx,
+            ),
+            section(
+                Some("Query parameters"),
+                vec![
+                    Row::new("Ask for parameters")
+                        .description(format!("Before a query runs, a field for each {sigil}name in it"))
+                        .control(Self::switch("query-params", typing.params, |s, on| s.editor.params = on, cx)),
+                    Row::new("Look in quoted text too")
+                        .description(format!("'{sigil}name' inside a string counts as one"))
+                        .control(Self::switch("params-in-strings", typing.params_in_strings, |s, on| {
+                            s.editor.params_in_strings = on
+                        }, cx)),
+                    Row::new("Parameters look like").control(styles),
+                    Row::new("Example").control(example),
+                ],
                 cx,
             ),
         ]

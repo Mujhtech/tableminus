@@ -7,6 +7,7 @@
 mod config;
 mod dialect;
 mod logged;
+mod param_style;
 mod safe_mode;
 pub mod time;
 mod value;
@@ -18,6 +19,7 @@ use anyhow::Result;
 pub use config::{ConnectionConfig, Driver, Entry, Field, FieldSpec, SshConfig, Tag, split_uri_credentials};
 pub use dialect::Dialect;
 pub use logged::{Console, ConsoleEntry, Logged, redact_passwords};
+pub use param_style::ParamStyle;
 pub use safe_mode::{Ask, SafeMode};
 pub use value::{SortKey, Value};
 

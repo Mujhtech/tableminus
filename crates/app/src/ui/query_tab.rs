@@ -4,6 +4,7 @@
 //! everything. Each statement that returns rows gets its own result tab.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -100,6 +101,8 @@ pub struct QueryTab {
     pub modified: bool,
     /// Tab took the completion: the Enter it sends is the editor's.
     taking_completion: bool,
+    /// What was typed for each query parameter, offered again next run.
+    param_values: HashMap<String, String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -167,6 +170,7 @@ impl QueryTab {
             path: None,
             modified: false,
             taking_completion: false,
+            param_values: HashMap::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -407,7 +411,31 @@ impl QueryTab {
             return;
         }
         let limit = Some(AppState::settings(cx).query_rows).filter(|&rows| rows > 0);
-        self.run_sql(sql, limit, window, cx);
+        let typing = AppState::settings(cx).editor;
+        let found = match typing.params {
+            true => tm_sql::params(&sql, dialect, typing.param_style, typing.params_in_strings),
+            false => Vec::new(),
+        };
+        if found.is_empty() {
+            return self.run_sql(sql, limit, window, cx);
+        }
+        // Ask for each name once, in the order they first appear.
+        let mut names: Vec<String> = Vec::new();
+        for param in &found {
+            if !names.contains(&param.name) {
+                names.push(param.name.clone());
+            }
+        }
+        let weak = cx.entity().downgrade();
+        let on_ok = move |values: HashMap<String, String>, window: &mut Window, cx: &mut App| {
+            let bound = tm_sql::bind(&sql, &found, &values);
+            weak.update(cx, |tab, cx| {
+                tab.param_values.extend(values);
+                tab.run_sql(bound, limit, window, cx);
+            })
+            .ok();
+        };
+        super::params_dialog::open(names, typing.param_style, &self.param_values, on_ok, window, cx);
     }
 
     /// Run `sql`, keeping at most `limit` rows of each result, once the

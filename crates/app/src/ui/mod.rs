@@ -25,6 +25,7 @@ mod inspector;
 mod json_text;
 mod lookup;
 mod new_table;
+mod params_dialog;
 pub mod picker;
 mod processes;
 mod query_tab;

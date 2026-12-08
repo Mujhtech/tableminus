@@ -9,6 +9,7 @@ mod commands;
 mod complete;
 mod filter;
 mod keywords;
+mod params;
 mod typing;
 
 use std::ops::Range;
@@ -17,6 +18,7 @@ pub use commands::{MONGO_METHODS, MONGO_OPERATORS, REDIS_COMMANDS};
 pub use complete::{Completions, SchemaTable, Suggestion, SuggestionKind, complete};
 pub use filter::{Filter, Operator, where_clause};
 pub use keywords::KEYWORDS;
+pub use params::{Param, bind, params};
 pub use typing::keyword_before;
 use tm_core::Dialect;
 

@@ -15,7 +15,7 @@ use std::{
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use tm_ai::{AiSettings, Provider, Role};
-use tm_core::ConnectionConfig;
+use tm_core::{ConnectionConfig, ParamStyle};
 
 pub use secrets::{Keychain, MemorySecrets, Secrets};
 
@@ -125,7 +125,7 @@ pub struct Settings {
     pub agents: AgentSettings,
 }
 
-/// How the SQL editor helps while typing and indents.
+/// How the SQL editor helps while typing, indents and runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EditorSettings {
@@ -139,6 +139,11 @@ pub struct EditorSettings {
     pub hard_tabs: bool,
     /// Spaces to an indent (and to a tab).
     pub indent_width: u8,
+    /// Ask for `:name` parameters before a query runs.
+    pub params: bool,
+    /// Look for them inside quoted text too.
+    pub params_in_strings: bool,
+    pub param_style: ParamStyle,
 }
 
 impl Default for EditorSettings {
@@ -149,6 +154,9 @@ impl Default for EditorSettings {
             complete_with: CompleteKey::EnterOrTab,
             hard_tabs: false,
             indent_width: 2,
+            params: false,
+            params_in_strings: false,
+            param_style: ParamStyle::Colon,
         }
     }
 }
