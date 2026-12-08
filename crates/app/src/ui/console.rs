@@ -2,18 +2,22 @@
 //! connection, newest last, with its time and any error (⌘⇧L).
 
 use std::{
+    collections::HashSet,
+    ops::Range,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, UNIX_EPOCH},
 };
 
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, FocusableExt as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
-        checkbox::Checkbox,
-        h_flex, v_flex,
+        h_flex,
+        input::{Input, InputEvent, InputState},
+        tab::{Tab, TabBar},
+        v_flex,
     },
     prelude::FluentBuilder as _,
     *,
@@ -24,30 +28,69 @@ use tm_core::{Console, ConsoleEntry};
 /// INSERTs can be megabytes, and laying text out takes time.
 const SHOWN_BYTES: usize = 4 * 1024;
 
+/// A request this long reads as slow: its time shows in the warning colour.
+const SLOW: Duration = Duration::from_secs(1);
+
+const ROW: &str = "console-entry";
+
+/// Which entries the console lists.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Show {
+    All,
+    /// Statements, not the app's `-- …` metadata requests.
+    Queries,
+    Errors,
+}
+
+impl Show {
+    fn includes(self, entry: &ConsoleEntry) -> bool {
+        match self {
+            Show::All => true,
+            Show::Queries => !is_meta(entry),
+            Show::Errors => entry.error.is_some(),
+        }
+    }
+}
+
+/// A metadata request the app made, named by a `-- comment`.
+fn is_meta(entry: &ConsoleEntry) -> bool {
+    entry.text.starts_with("-- ")
+}
+
+/// Open a statement from the console in a query tab of its own.
+pub struct OpenStatement(pub String);
+
+impl EventEmitter<OpenStatement> for ConsolePanel {}
+
 pub struct ConsolePanel {
     console: Console,
-    /// Hide `-- …` metadata requests, showing only statements.
-    statements_only: bool,
+    /// Colour statements as SQL: not a Redis or MongoDB connection's.
+    sql: bool,
+    show: Show,
+    search: Entity<InputState>,
     /// The console's version when it was last read.
     seen: usize,
-    /// Entries the console keeps.
+    /// Entries the console keeps, and how many of those failed.
     total: usize,
+    errors: usize,
     /// The entries listed, oldest first.
     shown: Rc<Vec<Arc<ConsoleEntry>>>,
-    /// Lays out only the entries in view.
+    /// Lays out only the entries in view, and follows new ones in while it
+    /// shows the newest.
     list: ListState,
     _poll: Task<()>,
+    _search: Subscription,
 }
 
 impl ConsolePanel {
-    pub fn new(console: Console, cx: &mut Context<Self>) -> Self {
+    pub fn new(console: Console, sql: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // The console fills from background threads; look for news twice a second.
         let poll = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(500)).await;
                 let Ok(()) = this.update(cx, |this, cx| {
                     if this.console.version() != this.seen {
-                        this.reload();
+                        this.reload(false, cx);
                         cx.notify();
                     }
                 }) else {
@@ -55,62 +98,264 @@ impl ConsolePanel {
                 };
             }
         });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let searched = cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.reload(true, cx);
+                cx.notify();
+            }
+        });
+        let list = ListState::new(0, ListAlignment::Top, px(200.));
+        list.set_follow_mode(FollowMode::Tail);
         let mut this = Self {
             console,
-            statements_only: false,
+            sql,
+            show: Show::All,
+            search,
             seen: 0,
             total: 0,
+            errors: 0,
             shown: Rc::default(),
-            list: ListState::new(0, ListAlignment::Top, px(200.)),
+            list,
             _poll: poll,
+            _search: searched,
         };
-        this.reload();
+        this.reload(true, cx);
         this
     }
 
-    /// Read the console again, and scroll to its newest entry.
-    fn reload(&mut self) {
+    /// Read the console again. Entries only added at the end join the list
+    /// as it is, so a reader scrolled up keeps their place; `refilter`
+    /// lists them all again, from the newest.
+    fn reload(&mut self, refilter: bool, cx: &App) {
         self.seen = self.console.version();
         let entries = self.console.entries();
         self.total = entries.len();
-        let statements_only = self.statements_only;
-        let shown = entries.into_iter().filter(|e| !statements_only || !e.text.starts_with("-- "));
-        self.shown = Rc::new(shown.collect());
-        self.list.reset(self.shown.len());
-        self.list.scroll_to_end();
+        self.errors = entries.iter().filter(|e| e.error.is_some()).count();
+        let query = self.search.read(cx).value().to_lowercase();
+        let show = self.show;
+        let shown: Vec<Arc<ConsoleEntry>> =
+            entries.into_iter().filter(|e| show.includes(e) && matches(e, &query)).collect();
+        let old = &self.shown;
+        let kept = |ix: usize| shown.get(ix).zip(old.get(ix)).is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+        let appended = !refilter && (old.is_empty() || (kept(0) && kept(old.len() - 1)));
+        if appended {
+            self.list.splice(old.len()..old.len(), shown.len() - old.len());
+        } else {
+            self.list.reset(shown.len());
+            self.list.scroll_to_end();
+        }
+        self.shown = Rc::new(shown);
+    }
+
+    fn set_show(&mut self, show: Show, cx: &mut Context<Self>) {
+        self.show = show;
+        self.reload(true, cx);
+        cx.notify();
+    }
+
+    /// The entries listed, as text: each one's time and how long it took,
+    /// then the whole statement and any error.
+    fn log_text(&self) -> String {
+        self.shown
+            .iter()
+            .map(|e| {
+                let error = e.error.as_ref().map(|err| format!("-- Error: {err}\n")).unwrap_or_default();
+                format!("-- {} ({})\n{}\n{error}", clock(e.at), duration(e.elapsed), e.text)
+            })
+            .collect()
+    }
+
+    /// One entry: when it ran and for how long, the statement (the start
+    /// of a long one) coloured as SQL, and any error. Its buttons show on
+    /// hover.
+    fn render_entry(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(entry) = self.shown.get(ix).cloned() else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let meta = is_meta(&entry);
+        let failed = entry.error.is_some();
+        let text = super::inspector::head(&entry.text, SHOWN_BYTES);
+        let left = entry.text.len() - text.len();
+        let statement = match meta || !self.sql {
+            true => StyledText::new(text.to_string()),
+            false => StyledText::new(text.to_string()).with_highlights(highlights(text, cx)),
+        };
+        let open = (!meta).then(|| {
+            let sql = entry.text.clone();
+            Button::new(("console-open", ix))
+                .ghost()
+                .xsmall()
+                .icon(IconName::SquareTerminal)
+                .tooltip("Open in a query tab")
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenStatement(sql.clone()))))
+        });
+        let copy = {
+            let text = entry.text.clone();
+            Button::new(("console-copy-entry", ix))
+                .ghost()
+                .xsmall()
+                .icon(IconName::Copy)
+                .tooltip("Copy")
+                .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
+        };
+        h_flex()
+            .id((ROW, ix))
+            .group(ROW)
+            .w_full()
+            .items_start()
+            .gap_2()
+            .pl(px(6.))
+            .pr_1()
+            .py(px(3.))
+            // Failures stand out with a bar at their edge.
+            .border_l_2()
+            .border_color(if failed { danger } else { transparent_black() })
+            .when(failed, |d| d.bg(danger.opacity(0.05)))
+            .hover(|d| d.bg(theme.list_hover))
+            .child(div().w(px(56.)).flex_shrink_0().text_color(muted).child(clock(entry.at)))
+            .child(
+                div()
+                    .w(px(52.))
+                    .flex_shrink_0()
+                    .text_right()
+                    .text_color(if entry.elapsed >= SLOW { theme.warning } else { muted })
+                    .child(duration(entry.elapsed)),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(div().when(meta, |d| d.italic().text_color(muted)).child(statement))
+                    .when(left > 0, |d| {
+                        let more = format!("{} more", super::structure_view::human_bytes(left as u64));
+                        d.child(div().italic().text_color(muted).child(more))
+                    })
+                    .when_some(entry.error.clone(), |d, error| {
+                        d.child(
+                            h_flex()
+                                .gap_1()
+                                .items_start()
+                                .text_color(danger)
+                                .child(Icon::new(IconName::CircleX).xsmall().mt(px(1.)).flex_shrink_0())
+                                .child(div().flex_1().min_w_0().child(error)),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_0p5()
+                    .opacity(0.)
+                    .group_hover(ROW, |s| s.opacity(1.))
+                    .children(open)
+                    .child(copy),
+            )
+            .into_any_element()
     }
 }
 
-/// One entry: when it ran and for how long, the statement (the start of a
-/// long one) and any error.
-fn entry_row(entry: &ConsoleEntry, cx: &App) -> AnyElement {
-    let muted = cx.theme().muted_foreground;
-    let meta = entry.text.starts_with("-- ");
-    let text = super::inspector::head(&entry.text, SHOWN_BYTES);
-    let left = entry.text.len() - text.len();
-    v_flex()
-        .w_full()
-        .py_0p5()
-        .child(
-            h_flex()
-                .gap_2()
-                .items_start()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(muted)
-                        .child(format!("{} {:>5} ms", clock(entry.at), entry.elapsed.as_millis())),
-                )
-                .child(div().flex_1().when(meta, |d| d.text_color(muted)).child(text.to_string())),
-        )
-        .when(left > 0, |d| {
-            let more = format!("{} more", super::structure_view::human_bytes(left as u64));
-            d.child(div().pl(px(96.)).italic().text_color(muted).child(more))
-        })
-        .when_some(entry.error.clone(), |d, error| {
-            d.child(div().pl(px(96.)).text_color(cx.theme().danger).child(error))
-        })
-        .into_any_element()
+/// Whether `entry` holds `query` (lower case) in its text or error.
+fn matches(entry: &ConsoleEntry, query: &str) -> bool {
+    query.is_empty()
+        || entry.text.to_lowercase().contains(query)
+        || entry.error.as_ref().is_some_and(|e| e.to_lowercase().contains(query))
+}
+
+/// `<1 ms`, `14 ms`, `1.25 s`, `2 m 05 s`.
+fn duration(elapsed: Duration) -> String {
+    let ms = elapsed.as_secs_f64() * 1000.;
+    match ms {
+        ms if ms < 1. => "<1 ms".into(),
+        ms if ms < 1000. => format!("{ms:.0} ms"),
+        ms if ms < 60_000. => format!("{:.2} s", ms / 1000.),
+        _ => format!("{} m {:02} s", elapsed.as_secs() / 60, elapsed.as_secs() % 60),
+    }
+}
+
+/// SQL's words, upper case, as autocomplete offers them.
+static KEYWORDS: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| tm_sql::KEYWORDS.iter().flat_map(|k| k.split_whitespace()).collect());
+
+/// Colour runs for a statement, in the editor's colours: keywords, quoted
+/// strings, numbers and comments.
+fn highlights(text: &str, cx: &App) -> Vec<(Range<usize>, HighlightStyle)> {
+    let theme = &cx.theme().highlight_theme;
+    let styles = ["keyword", "string", "number", "comment"].map(|name| theme.style(name));
+    sql_runs(text)
+        .into_iter()
+        .filter_map(|(range, kind)| Some((range, styles[kind as usize]?)))
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Run {
+    Keyword,
+    String,
+    Number,
+    Comment,
+}
+
+/// Where `text`'s keywords, strings, numbers and comments are. Every range
+/// starts and ends at ASCII, so on characters' edges.
+fn sql_runs(text: &str) -> Vec<(Range<usize>, Run)> {
+    let bytes = text.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    // To the closing `quote` (doubled, it is one inside), or the end.
+    let closing = |from: usize, quote: u8| {
+        let mut i = from + 1;
+        while i < bytes.len() {
+            if bytes[i] == quote {
+                if bytes.get(i + 1) == Some(&quote) {
+                    i += 2;
+                    continue;
+                }
+                return i + 1;
+            }
+            i += 1;
+        }
+        bytes.len()
+    };
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        let b = bytes[i];
+        let run = if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i = text[i..].find('\n').map_or(bytes.len(), |n| i + n);
+            Some(Run::Comment)
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = text[i + 2..].find("*/").map_or(bytes.len(), |n| i + 2 + n + 2);
+            Some(Run::Comment)
+        } else if b == b'\'' {
+            i = closing(i, b);
+            Some(Run::String)
+        } else if b == b'"' || b == b'`' || b == b'[' {
+            // A quoted name: not coloured, and no keyword inside.
+            i = if b == b'[' { closing(i, b']') } else { closing(i, b) };
+            None
+        } else if b.is_ascii_digit() {
+            while i < bytes.len() && (word(bytes[i]) || bytes[i] == b'.') {
+                i += 1;
+            }
+            Some(Run::Number)
+        } else if word(b) {
+            while i < bytes.len() && word(bytes[i]) {
+                i += 1;
+            }
+            KEYWORDS.contains(text[start..i].to_ascii_uppercase().as_str()).then_some(Run::Keyword)
+        } else {
+            i += 1;
+            None
+        };
+        if let Some(run) = run {
+            runs.push((start..i, run));
+        }
+    }
+    runs
 }
 
 /// `14:03:07`, local time.
@@ -156,11 +401,24 @@ fn local_offset_seconds() -> i64 {
 
 impl Render for ConsolePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let total = self.total;
-        let shown = self.shown.clone();
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let (shown, total) = (self.shown.len(), self.total);
+        let count = match shown == total {
+            true => format!("{total} entries"),
+            false => format!("{shown} of {total}"),
+        };
+        let errors = match self.errors {
+            0 => "Errors".to_string(),
+            n => format!("Errors ({n})"),
+        };
+        let empty = (shown == 0).then(|| match total {
+            0 => "Statements sent to the database appear here",
+            _ => "No entries match",
+        });
         v_flex()
             .size_full()
-            .bg(cx.theme().background)
+            .bg(theme.background)
             .child(
                 h_flex()
                     .h(px(super::chrome::STRIP_HEIGHT))
@@ -168,36 +426,45 @@ impl Render for ConsolePanel {
                     .px_2()
                     .gap_2()
                     .border_b_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().title_bar)
+                    .border_color(theme.border)
+                    .bg(theme.title_bar)
                     .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Console"))
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{total} entries")))
+                    .child(div().text_xs().text_color(muted).child(count))
+                    .child(
+                        TabBar::new("console-show")
+                            .segmented()
+                            .xsmall()
+                            .child(Tab::new().label("All"))
+                            .child(Tab::new().label("Queries"))
+                            .child(Tab::new().label(errors))
+                            .selected_index(self.show as usize)
+                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                let show = match ix {
+                                    1 => Show::Queries,
+                                    2 => Show::Errors,
+                                    _ => Show::All,
+                                };
+                                this.set_show(show, cx);
+                            })),
+                    )
                     .child(div().flex_1())
                     .child(
-                        Checkbox::new("console-statements-only").focus_ring(false)
-                            .small()
-                            .label("Statements only")
-                            .checked(self.statements_only)
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                this.statements_only = *on;
-                                this.reload();
-                                cx.notify();
-                            })),
+                        div().w(px(200.)).child(
+                            Input::new(&self.search)
+                                .xsmall()
+                                .cleanable(true)
+                                .prefix(Icon::new(IconName::Search).xsmall().text_color(muted)),
+                        ),
                     )
                     .child(
                         Button::new("console-copy")
                             .ghost()
                             .xsmall()
                             .icon(IconName::Copy)
-                            .tooltip("Copy the log")
+                            .tooltip("Copy the entries listed")
+                            .disabled(shown == 0)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let text: String = this
-                                    .console
-                                    .entries()
-                                    .iter()
-                                    .map(|e| format!("-- {} ({} ms)\n{}\n", clock(e.at), e.elapsed.as_millis(), e.text))
-                                    .collect();
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                cx.write_to_clipboard(ClipboardItem::new_string(this.log_text()));
                             })),
                     )
                     .child(
@@ -206,9 +473,10 @@ impl Render for ConsolePanel {
                             .xsmall()
                             .icon(IconName::Trash)
                             .tooltip("Clear")
+                            .disabled(total == 0)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.console.clear();
-                                this.reload();
+                                this.reload(true, cx);
                                 cx.notify();
                             })),
                     ),
@@ -217,19 +485,56 @@ impl Render for ConsolePanel {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .px_2()
                     .py_1()
-                    .font_family(cx.theme().mono_font_family.clone())
+                    .font_family(theme.mono_font_family.clone())
                     .text_xs()
-                    .child(list(self.list.clone(), move |ix, _, cx| entry_row(&shown[ix], cx)).size_full()),
+                    .map(|d| match empty {
+                        Some(text) => d
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family(theme.font_family.clone())
+                            .text_color(muted)
+                            .child(text),
+                        None => d.child(
+                            list(self.list.clone(), cx.processor(|this, ix: usize, _, cx| this.render_entry(ix, cx)))
+                                .size_full(),
+                        ),
+                    }),
             )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::clock;
+    use super::{Run, clock, duration, sql_runs};
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn durations_read_in_their_unit() {
+        assert_eq!(duration(Duration::from_micros(300)), "<1 ms");
+        assert_eq!(duration(Duration::from_millis(14)), "14 ms");
+        assert_eq!(duration(Duration::from_millis(1250)), "1.25 s");
+        assert_eq!(duration(Duration::from_secs(125)), "2 m 05 s");
+    }
+
+    #[test]
+    fn statements_colour_keywords_strings_numbers_and_comments() {
+        let text = "select \"from\", 'it''s', 42 FROM t_1 -- note\nwhere é = 1.5";
+        let runs: Vec<(&str, Run)> = sql_runs(text).into_iter().map(|(r, kind)| (&text[r], kind)).collect();
+        assert_eq!(
+            runs,
+            vec![
+                ("select", Run::Keyword),
+                ("'it''s'", Run::String),
+                ("42", Run::Number),
+                ("FROM", Run::Keyword),
+                ("-- note", Run::Comment),
+                ("where", Run::Keyword),
+                ("1.5", Run::Number),
+            ]
+        );
+    }
 
     #[test]
     fn clock_reads_hours_minutes_seconds() {

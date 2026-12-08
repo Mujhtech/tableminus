@@ -34,7 +34,7 @@ use super::{
     assistant::{AssistantEvent, AssistantPanel},
     backup,
     completion::SharedSchema,
-    console::ConsolePanel,
+    console::{ConsolePanel, OpenStatement},
     diagram::{DiagramEvent, DiagramTab},
     export,
     guard::{self, Guard},
@@ -406,10 +406,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
-        let subscriptions = vec![cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())];
+        let mut subscriptions = vec![cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())];
         let console = Console::default();
         let db: Arc<dyn Database> = Arc::new(Logged::new(link.clone(), console.clone()));
-        let console_panel = cx.new(|cx| ConsolePanel::new(console.clone(), cx));
+        // Redis commands and MongoDB calls aren't coloured as SQL.
+        let sql = !matches!(config.driver.dialect(), tm_core::Dialect::Redis | tm_core::Dialect::Mongo);
+        let console_panel = cx.new(|cx| ConsolePanel::new(console.clone(), sql, window, cx));
+        subscriptions.push(cx.subscribe_in(&console_panel, window, |this, _, open: &OpenStatement, window, cx| {
+            this.new_query(&open.0, window, cx)
+        }));
         let toggled = folds(&config, cx);
         let schema: SharedSchema = Default::default();
         let assistant = cx.new(|cx| {
