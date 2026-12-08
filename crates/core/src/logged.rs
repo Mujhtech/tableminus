@@ -39,6 +39,8 @@ pub struct Console {
     running: Arc<Mutex<(usize, Option<Instant>)>>,
     started: Arc<AtomicUsize>,
     failed: Arc<AtomicUsize>,
+    /// Called at each change; see [`Console::watch`].
+    watchers: Arc<Mutex<Vec<Box<dyn Fn() -> bool + Send + Sync>>>>,
 }
 
 /// Counts a request as running until dropped (on error and panic too).
@@ -50,6 +52,8 @@ impl<'a> Running<'a> {
         let mut running = console.running.lock().unwrap();
         running.0 += 1;
         running.1.get_or_insert_with(Instant::now);
+        drop(running);
+        console.changed();
         Self(console)
     }
 }
@@ -61,6 +65,8 @@ impl Drop for Running<'_> {
         if running.0 == 0 {
             running.1 = None;
         }
+        drop(running);
+        self.0.changed();
     }
 }
 
@@ -98,6 +104,20 @@ impl Console {
         }
         entries.push_back(Arc::new(entry));
         self.version.fetch_add(1, Ordering::SeqCst);
+        drop(entries);
+        self.changed();
+    }
+
+    /// Call `watcher` at each change (an entry added, the log cleared, a
+    /// request started or ended), on the thread that made it, so a view
+    /// can wake then rather than look every so often. It's dropped once it
+    /// returns false.
+    pub fn watch(&self, watcher: impl Fn() -> bool + Send + Sync + 'static) {
+        self.watchers.lock().unwrap().push(Box::new(watcher));
+    }
+
+    fn changed(&self) {
+        self.watchers.lock().unwrap().retain(|watcher| watcher());
     }
 
     /// Every entry, oldest first. Their text is shared, not copied: a
@@ -123,6 +143,7 @@ impl Console {
     pub fn clear(&self) {
         self.entries.lock().unwrap().clear();
         self.version.fetch_add(1, Ordering::SeqCst);
+        self.changed();
     }
 }
 
@@ -388,6 +409,27 @@ mod tests {
         assert_eq!(entries[1].error.as_deref(), Some("syntax error"));
         assert_eq!(entries[2].text, "-- transaction\nDELETE FROM t;\n");
         assert_eq!(entries[3].text, "SELECT * FROM \"t\" LIMIT 10 OFFSET 0");
+    }
+
+    #[test]
+    fn watchers_hear_each_change_until_they_stop() {
+        let console = Console::default();
+        let (heard, stopped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        console.watch({
+            let heard = heard.clone();
+            move || heard.fetch_add(1, Ordering::SeqCst) < usize::MAX
+        });
+        console.watch({
+            let stopped = stopped.clone();
+            move || stopped.fetch_add(1, Ordering::SeqCst) == usize::MAX
+        });
+        let db = Logged::new(Arc::new(Fake), console.clone());
+        db.execute("SELECT 1").unwrap();
+        // Started, written down, ended.
+        assert_eq!(heard.load(Ordering::SeqCst), 3);
+        assert_eq!(stopped.load(Ordering::SeqCst), 1);
+        console.clear();
+        assert_eq!(heard.load(Ordering::SeqCst), 4);
     }
 
     #[test]

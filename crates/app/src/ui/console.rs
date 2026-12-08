@@ -24,6 +24,14 @@ use gpui_kit::{
 };
 use tm_core::{Console, ConsoleEntry};
 
+/// A signal at each change to `console` (see [`Console::watch`]); changes
+/// made before it's read come as one.
+pub(super) fn changes(console: &Console) -> async_channel::Receiver<()> {
+    let (signal, changed) = async_channel::bounded(1);
+    console.watch(move || !matches!(signal.try_send(()), Err(async_channel::TrySendError::Closed(_))));
+    changed
+}
+
 /// Bytes of a statement shown; the copied log has all of it. A dump's
 /// INSERTs can be megabytes, and laying text out takes time.
 const SHOWN_BYTES: usize = 4 * 1024;
@@ -84,10 +92,11 @@ pub struct ConsolePanel {
 
 impl ConsolePanel {
     pub fn new(console: Console, sql: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // The console fills from background threads; look for news twice a second.
+        // The console fills from background threads: show what's new when
+        // it changes, at most ten times a second.
+        let changed = changes(&console);
         let poll = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(500)).await;
+            while changed.recv().await.is_ok() {
                 let Ok(()) = this.update(cx, |this, cx| {
                     if this.console.version() != this.seen {
                         this.reload(false, cx);
@@ -96,6 +105,7 @@ impl ConsolePanel {
                 }) else {
                     break;
                 };
+                cx.background_executor().timer(Duration::from_millis(100)).await;
             }
         });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));

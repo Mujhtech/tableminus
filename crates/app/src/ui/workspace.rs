@@ -664,16 +664,25 @@ impl Workspace {
         self.activate(active, window, cx);
     }
 
-    /// Every request goes through the console (tabs, dialogs, the sidebar),
-    /// on background threads: look at it a few times a second.
-    /// Keep `busy` in step with the console. Every request shows for at
-    /// least [`MIN_BUSY`], so even a fast one is seen to happen.
+    /// Keep `busy` in step with the console, which every request goes
+    /// through (tabs, dialogs, the sidebar) on background threads. Every
+    /// request shows for at least [`MIN_BUSY`], so even a fast one is seen
+    /// to happen: while one runs or shows, look a few times a second; else
+    /// sleep until the console changes.
     fn watch_busy(&self, cx: &mut Context<Self>) -> Task<()> {
         let mut seen = self.console.started();
         let mut until = std::time::Instant::now();
+        let changed = super::console::changes(&self.console);
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(60)).await;
+                let Ok(quiet) = this.update(cx, |this, _| !this.busy && !this.console.is_busy()) else {
+                    return;
+                };
+                if !quiet {
+                    cx.background_executor().timer(std::time::Duration::from_millis(60)).await;
+                } else if changed.recv().await.is_err() {
+                    return;
+                }
                 let alive = this.update(cx, |this, cx| {
                     let now = std::time::Instant::now();
                     let started = this.console.started();
