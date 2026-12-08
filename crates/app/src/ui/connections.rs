@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, FocusableExt as _, Icon, IndexPath, Sizable as _, StyledExt as _,
+        ActiveTheme as _, Disableable as _, FocusableExt as _, Icon, IndexPath, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         h_flex,
@@ -208,6 +208,23 @@ impl Form {
 
 /// Engines per row in the "Select a connection type" grid.
 const PICKER_COLUMNS: usize = 5;
+/// A tile of that grid: width and height.
+const PICKER_TILE: (f32, f32) = (108., 84.);
+
+/// Other names the picker finds an engine by: services that speak its
+/// protocol, and its usual short names.
+fn engine_aliases(driver: Driver) -> &'static str {
+    match driver {
+        Driver::Postgres => "pg supabase neon timescale",
+        Driver::Mysql => "mariadb planetscale",
+        Driver::Cockroach => "crdb",
+        Driver::SqlServer => "mssql azure",
+        Driver::Mongo => "atlas",
+        Driver::BigQuery => "google gcp",
+        Driver::Redis => "upstash",
+        _ => "",
+    }
+}
 
 pub struct ConnectionsView {
     connections: Vec<ConnectionConfig>,
@@ -216,8 +233,8 @@ pub struct ConnectionsView {
     form: Option<Form>,
     /// The "Select a connection type" sheet, with the engine picked in it.
     picker: Option<Driver>,
-    /// The picker's grid, for the arrow keys and Enter.
-    picker_focus: FocusHandle,
+    /// The picker's search, which also takes its arrow keys and Enter.
+    picker_search: Entity<InputState>,
     /// The highlighted connection in the list.
     selected: Option<u64>,
     status: Option<(bool, SharedString)>,
@@ -246,8 +263,17 @@ impl ConnectionsView {
         let url = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Paste a URL: postgres://, mongodb+srv://, redis://…")
         });
+        let picker_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let subscriptions = vec![
             cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify()),
+            // The pick stays among the engines the search leaves.
+            cx.subscribe(&picker_search, |this, _, _: &InputEvent, cx| {
+                let engines = this.picker_engines(cx);
+                if let Some(picked) = this.picker.filter(|picked| !engines.contains(picked)) {
+                    this.picker = Some(engines.first().copied().unwrap_or(picked));
+                }
+                cx.notify();
+            }),
             cx.subscribe_in(&url, window, |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     this.open_url(window, cx);
@@ -261,7 +287,7 @@ impl ConnectionsView {
             url,
             form: None,
             picker: None,
-            picker_focus: cx.focus_handle(),
+            picker_search,
             selected: None,
             status: None,
             connecting: None,
@@ -919,17 +945,41 @@ impl ConnectionsView {
         self.form = None;
         self.status = None;
         self.picker = Some(self.picker.unwrap_or(Driver::Postgres));
-        self.picker_focus.focus(window, cx);
+        self.picker_search.update(cx, |search, cx| {
+            search.set_value("", window, cx);
+            search.focus(window, cx);
+        });
         cx.notify();
     }
 
+    /// The engines the picker's search finds, in the grid's order.
+    fn picker_engines(&self, cx: &App) -> Vec<Driver> {
+        let query = self.picker_search.read(cx).value().trim().to_lowercase();
+        Driver::ALL
+            .into_iter()
+            .filter(|driver| {
+                query.is_empty()
+                    || driver.label().to_lowercase().contains(&query)
+                    || engine_aliases(*driver).split(' ').any(|alias| alias.starts_with(&query))
+            })
+            .collect()
+    }
+
     /// Arrow keys move through the picker's grid and Enter creates a
-    /// connection of the engine picked; in the URL field they edit the URL.
+    /// connection of the engine picked, while typing searches; in the URL
+    /// field they edit the URL.
     fn picker_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(picked) = self.picker.filter(|_| self.picker_focus.is_focused(window)) else {
+        let Some(picked) = self.picker.filter(|_| !self.url.read(cx).focus_handle(cx).is_focused(window)) else {
             return;
         };
-        let ix = Driver::ALL.iter().position(|d| *d == picked).unwrap_or(0);
+        // ⌘← and the like stay the search field's.
+        if event.keystroke.modifiers.number_of_modifiers() > 0 {
+            return;
+        }
+        let engines = self.picker_engines(cx);
+        let Some(ix) = engines.iter().position(|d| *d == picked) else {
+            return;
+        };
         let next = match event.keystroke.key.as_str() {
             "left" => ix.checked_sub(1),
             "right" => Some(ix + 1),
@@ -943,7 +993,7 @@ impl ConnectionsView {
             _ => return,
         };
         cx.stop_propagation();
-        if let Some(driver) = next.and_then(|ix| Driver::ALL.get(ix)) {
+        if let Some(driver) = next.and_then(|ix| engines.get(ix)) {
             self.picker = Some(*driver);
             cx.notify();
         }
@@ -1224,19 +1274,22 @@ impl ConnectionsView {
             let on = driver == picked;
             v_flex()
                 .id(SharedString::from(format!("pick-{}", driver.short())))
-                .w(px(96.))
-                .h(px(80.))
+                .w(px(PICKER_TILE.0))
+                .h(px(PICKER_TILE.1))
                 .items_center()
                 .justify_center()
-                .gap_1p5()
+                .gap_2()
                 .rounded(px(8.))
                 .border_1()
+                .cursor_pointer()
                 .border_color(if on { cx.theme().ring } else { transparent_black() })
                 .when(on, |d| d.bg(cx.theme().list_active))
                 .when(!on, |d| d.hover(|d| d.bg(cx.theme().list_hover)))
-                .child(driver_badge(driver, 36., cx))
+                .child(driver_badge(driver, 40., cx))
                 .child(
                     div()
+                        .max_w_full()
+                        .px_1()
                         .text_xs()
                         .whitespace_nowrap()
                         .overflow_hidden()
@@ -1245,35 +1298,71 @@ impl ConnectionsView {
                 )
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     this.picker = Some(driver);
-                    this.picker_focus.focus(window, cx);
+                    // The keys go on moving through the grid.
+                    this.picker_search.update(cx, |search, cx| search.focus(window, cx));
                     if event.click_count() >= 2 {
                         this.new_connection(driver, window, cx);
                     }
                     cx.notify();
                 }))
         };
+        let engines = self.picker_engines(cx);
+        let query = self.picker_search.read(cx).value().trim().to_string();
+        let url_typed = !self.url.read(cx).value().trim().is_empty();
+        let muted = cx.theme().muted_foreground;
+        // Three rows' height, so the sheet keeps its size while searching.
+        let grid_height = 3. * PICKER_TILE.1 + 2. * 4.;
         v_flex()
-            .p_5()
-            .gap_4()
-            .child(div().text_base().font_semibold().child("Select a connection type"))
+            .capture_key_down(cx.listener(Self::picker_key))
+            .child(
+                h_flex()
+                    .px_5()
+                    .pt_5()
+                    .pb_4()
+                    .gap_3()
+                    .child(div().flex_1().text_base().font_semibold().child("Select a connection type"))
+                    .child(
+                        div().w(px(200.)).child(
+                            Input::new(&self.picker_search)
+                                .small()
+                                .cleanable(true)
+                                .prefix(Icon::new(IconName::Search).small().text_color(muted)),
+                        ),
+                    ),
+            )
             .child(
                 v_flex()
                     .id("picker-grid")
-                    .track_focus(&self.picker_focus)
-                    .items_center()
+                    .px_5()
+                    .min_h(px(grid_height))
                     .gap_1()
-                    .on_key_down(cx.listener(Self::picker_key))
-                    .children(Driver::ALL.chunks(PICKER_COLUMNS).map(|row| {
+                    .when(engines.is_empty(), |d| {
+                        let none = format!("No engine matches \u{201c}{query}\u{201d}");
+                        d.items_center().justify_center().child(div().text_sm().text_color(muted).child(none))
+                    })
+                    .children(engines.chunks(PICKER_COLUMNS).map(|row| {
                         h_flex().gap_1().children(row.iter().map(|driver| tile(*driver, cx)))
                     })),
             )
             .when_some(self.status.clone().filter(|(ok, _)| !ok), |d, (_, message)| {
-                d.child(div().text_xs().text_color(cx.theme().danger).child(super::toast::sentence(message)))
+                let message = super::toast::sentence(message);
+                d.child(div().px_5().pt_3().text_xs().text_color(cx.theme().danger).child(message))
             })
             .child(
                 h_flex()
+                    .mt_4()
+                    .px_5()
+                    .py_3()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.url).small()))
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.url)
+                                .small()
+                                .prefix(Icon::new(IconName::Link).small().text_color(muted)),
+                        ),
+                    )
                     .child(Button::new("picker-cancel").ghost().label("Cancel").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.picker = None;
@@ -1281,15 +1370,19 @@ impl ConnectionsView {
                             cx.notify();
                         },
                     )))
-                    .child(Button::new("picker-create").primary().label("Create").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            if this.url.read(cx).value().trim().is_empty() {
-                                this.new_connection(picked, window, cx);
-                            } else {
-                                this.open_url(window, cx);
-                            }
-                        },
-                    ))),
+                    .child(
+                        Button::new("picker-create")
+                            .primary()
+                            .label("Create")
+                            .disabled(engines.is_empty() && !url_typed)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.url.read(cx).value().trim().is_empty() {
+                                    this.new_connection(picked, window, cx);
+                                } else {
+                                    this.open_url(window, cx);
+                                }
+                            })),
+                    ),
             )
     }
 
@@ -1618,7 +1711,9 @@ impl Render for ConnectionsView {
             Some(self.sheet("form-sheet", 560., content, cx).into_any_element())
         } else if let Some(picked) = self.picker {
             let content = self.render_picker(picked, cx).into_any_element();
-            Some(self.sheet("picker-sheet", 600., content, cx).into_any_element())
+            // Five tiles a row, and the sheet's padding.
+            let width = PICKER_COLUMNS as f32 * PICKER_TILE.0 + (PICKER_COLUMNS - 1) as f32 * 4. + 40.;
+            Some(self.sheet("picker-sheet", width, content, cx).into_any_element())
         } else {
             None
         };
