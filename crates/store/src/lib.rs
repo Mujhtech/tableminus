@@ -144,6 +144,8 @@ pub struct EditorSettings {
     /// Look for them inside quoted text too.
     pub params_in_strings: bool,
     pub param_style: ParamStyle,
+    /// Write a query opened from a file back to it as it is edited.
+    pub autosave_files: bool,
 }
 
 impl Default for EditorSettings {
@@ -157,6 +159,7 @@ impl Default for EditorSettings {
             params: false,
             params_in_strings: false,
             param_style: ParamStyle::Colon,
+            autosave_files: false,
         }
     }
 }

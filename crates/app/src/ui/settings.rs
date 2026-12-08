@@ -662,6 +662,11 @@ impl SettingsView {
             section(
                 Some("SQL editor"),
                 vec![
+                    Row::new("Save query files as you type")
+                        .description("A query opened from or saved to a .sql file writes back to it; ⌘S does otherwise")
+                        .control(Self::switch("autosave-files", typing.autosave_files, |s, on| {
+                            s.editor.autosave_files = on
+                        }, cx)),
                     Row::new("Keywords in capitals")
                         .description("SELECT, FROM, WHERE… as a space or bracket follows them")
                         .control(Self::switch("uppercase-keywords", typing.uppercase_keywords, |s, on| {

@@ -103,6 +103,8 @@ pub struct QueryTab {
     taking_completion: bool,
     /// What was typed for each query parameter, offered again next run.
     param_values: HashMap<String, String>,
+    /// Writes the file a moment after the last edit, when Preferences say.
+    _autosave: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -141,13 +143,14 @@ impl QueryTab {
                 window,
                 // ⌘↩ and ⇧⌘↩ come as RunCurrent and RunAll: the editor passes
                 // them on as well as saying PressEnter, which would run twice.
-                |this, _, event: &InputEvent, _, cx| match event {
+                |this, _, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
                         if !this.modified {
                             this.modified = true;
                             cx.notify();
                         }
                         cx.emit(QueryTabEvent::Edited);
+                        this.autosave(window, cx);
                     }
                     _ => {}
                 },
@@ -171,6 +174,7 @@ impl QueryTab {
             modified: false,
             taking_completion: false,
             param_values: HashMap::new(),
+            _autosave: Task::ready(()),
             _subscriptions: subscriptions,
         }
     }
@@ -315,6 +319,23 @@ impl QueryTab {
             this.update_in(cx, |this, window, cx| this.write_to(path, window, cx)).ok();
         })
         .detach();
+    }
+
+    /// Write the query back to its file shortly, if it has one and
+    /// Preferences → Editor say so; typing on puts it off.
+    fn autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.path.is_none() || !AppState::settings(cx).editor.autosave_files {
+            return;
+        }
+        self._autosave = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(800)).await;
+            this.update_in(cx, |this, window, cx| {
+                if let Some(path) = this.path.clone().filter(|_| this.modified) {
+                    this.write_to(path, window, cx);
+                }
+            })
+            .ok();
+        });
     }
 
     fn write_to(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
