@@ -134,6 +134,9 @@ pub struct Settings {
     pub csv: CsvSettings,
     /// Number rows down the left of tables and query results.
     pub row_numbers: bool,
+    /// Shortcuts changed in Preferences → Keymap: keys (such as
+    /// `cmd-shift-k`) by action name, empty for none.
+    pub keymap: BTreeMap<String, String>,
     /// Tables the engine's statistics put above this many rows show that
     /// estimate rather than being counted; 0 counts every table.
     pub estimate_rows_over: u64,
@@ -355,6 +358,7 @@ impl Default for Settings {
             editor: EditorSettings::default(),
             csv: CsvSettings::default(),
             row_numbers: false,
+            keymap: BTreeMap::new(),
             estimate_rows_over: 1_000_000,
             ai: AiSettings::default(),
             agents: AgentSettings::default(),

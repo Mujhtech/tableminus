@@ -283,6 +283,17 @@ impl AppView {
                         .ok();
                     }
                     true
+                } else if let Some(keys) = step.strip_prefix("key-other:") {
+                    let here = cx.window_handle();
+                    let other = cx.update(|_, cx| cx.windows()).unwrap_or_default().into_iter().find(|h| *h != here);
+                    if let Some(handle) = other {
+                        cx.update_window(handle, |_, window, cx| {
+                            dev::draw(window, cx);
+                            dev::press(keys, window, cx);
+                        })
+                        .ok();
+                    }
+                    true
                 } else if let Some(text) = step.strip_prefix("type:") {
                     // Typing goes to the input the last frame registered.
                     cx.update(|window, cx| {

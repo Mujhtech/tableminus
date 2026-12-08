@@ -1,5 +1,7 @@
 //! Every action the app handles, and the default keymap.
 
+use std::rc::Rc;
+
 use gpui_kit::*;
 
 actions!(
@@ -141,53 +143,130 @@ actions!(
     ]
 );
 
+/// Where a shortcut is listed in Preferences → Keymap.
+pub const NAVIGATE: &str = "Navigate";
+pub const TABLE_GRID: &str = "Table grid";
+pub const SQL_EDITOR: &str = "SQL editor";
+
+/// A shortcut Preferences → Keymap can change.
+pub struct Shortcut {
+    pub group: &'static str,
+    pub label: &'static str,
+    /// Its keys unless changed; the first is the one shown.
+    pub keys: &'static [&'static str],
+    /// Where it is bound: each of its keys is bound in each.
+    contexts: &'static [Option<&'static str>],
+    action: fn() -> Box<dyn Action>,
+}
+
+impl Shortcut {
+    /// Its action's name, which Preferences keep changed keys under.
+    pub fn id(&self) -> &'static str {
+        (self.action)().name()
+    }
+
+    /// Its keys as `keymap` (Preferences') has them: as changed, none when
+    /// cleared, else its own.
+    pub fn keys_in(&self, keymap: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+        match keymap.get(self.id()) {
+            Some(keys) if keys.is_empty() => vec![],
+            Some(keys) => vec![keys.clone()],
+            None => self.keys.iter().map(|keys| keys.to_string()).collect(),
+        }
+    }
+
+    /// Whether `other` is bound where this one is too. One bound in no
+    /// context works everywhere (and outranks the rest).
+    pub fn shares_context(&self, other: &Shortcut) -> bool {
+        self.contexts.contains(&None)
+            || other.contexts.contains(&None)
+            || self.contexts.iter().any(|context| other.contexts.contains(context))
+    }
+}
+
+macro_rules! shortcut {
+    ($group:expr, $label:expr, $action:expr, [$($keys:expr),+], [$($context:expr),+]) => {
+        Shortcut {
+            group: $group,
+            label: $label,
+            keys: &[$($keys),+],
+            contexts: &[$($context),+],
+            action: || Box::new($action),
+        }
+    };
+}
+
+const WORKSPACE: Option<&str> = Some("Workspace");
+const TABLE_TAB: Option<&str> = Some("TableTab");
+const QUERY_TAB: Option<&str> = Some("QueryTab");
+
+/// The shortcuts that can be changed, in Preferences' order.
+pub static SHORTCUTS: &[Shortcut] = &[
+    shortcut!(NAVIGATE, "New query", NewQuery, ["cmd-t"], [WORKSPACE]),
+    shortcut!(NAVIGATE, "Close tab", CloseTab, ["cmd-w"], [WORKSPACE]),
+    shortcut!(NAVIGATE, "Next tab", NextTab, ["ctrl-tab", "cmd-}"], [WORKSPACE]),
+    shortcut!(NAVIGATE, "Previous tab", PrevTab, ["ctrl-shift-tab", "cmd-{"], [WORKSPACE]),
+    shortcut!(NAVIGATE, "Open a table", QuickOpen, ["cmd-p"], [WORKSPACE]),
+    shortcut!(NAVIGATE, "Reload", Reload, ["cmd-r"], [WORKSPACE]),
+    shortcut!(NAVIGATE, "Switch database", SwitchDatabase, ["cmd-k"], [WORKSPACE]),
+    shortcut!(NAVIGATE, "Sidebar", ToggleSidebar, ["cmd-0"], [WORKSPACE]),
+    shortcut!(NAVIGATE, "Console", ToggleConsole, ["cmd-shift-l"], [WORKSPACE]),
+    shortcut!(NAVIGATE, "Details panel", ToggleInspector, ["cmd-shift-d"], [WORKSPACE]),
+    shortcut!(NAVIGATE, "Assistant", ToggleAssistant, ["cmd-shift-a"], [WORKSPACE]),
+    shortcut!(NAVIGATE, "ER diagram", ShowDiagram, ["cmd-shift-r"], [WORKSPACE]),
+    shortcut!(NAVIGATE, "New table", NewTable, ["cmd-shift-n"], [WORKSPACE]),
+    shortcut!(NAVIGATE, "Open SQL file", OpenSqlFile, ["cmd-o"], [WORKSPACE]),
+    shortcut!(NAVIGATE, "New window", NewWindow, ["cmd-n"], [None]),
+    shortcut!(NAVIGATE, "Open another connection", OpenConnection, ["cmd-shift-o"], [None]),
+    shortcut!(NAVIGATE, "Next connection", NextConnection, ["cmd-ctrl-]"], [None]),
+    shortcut!(NAVIGATE, "Previous connection", PrevConnection, ["cmd-ctrl-["], [None]),
+    shortcut!(NAVIGATE, "Agent activity", ShowAgents, ["cmd-shift-m"], [None]),
+    shortcut!(NAVIGATE, "Preferences", OpenSettings, ["cmd-,"], [None]),
+    // Every open table's changes, from wherever focus is; a table's
+    // structure takes ⌘S for its own.
+    shortcut!(TABLE_GRID, "Commit changes", Commit, ["cmd-s"], [WORKSPACE]),
+    shortcut!(TABLE_GRID, "Preview changes", PreviewChanges, ["cmd-shift-p"], [WORKSPACE]),
+    shortcut!(TABLE_GRID, "Insert row", InsertRow, ["cmd-i"], [TABLE_TAB]),
+    shortcut!(TABLE_GRID, "Duplicate row", DuplicateRow, ["cmd-d"], [TABLE_TAB]),
+    shortcut!(TABLE_GRID, "Delete rows", DeleteRows, ["cmd-backspace"], [TABLE_TAB]),
+    shortcut!(TABLE_GRID, "Add a filter", AddFilter, ["cmd-f"], [TABLE_TAB]),
+    shortcut!(TABLE_GRID, "Copy rows as TSV", CopyRowsTsv, ["cmd-shift-c"], [TABLE_TAB, QUERY_TAB]),
+    shortcut!(TABLE_GRID, "Export", ExportData, ["cmd-e"], [TABLE_TAB, QUERY_TAB]),
+    // The editor runs it itself (as its own ⌘↩); this one serves the
+    // rest of the tab, and names the key in tooltips.
+    shortcut!(SQL_EDITOR, "Run current", RunCurrent, ["cmd-enter"], [QUERY_TAB]),
+    shortcut!(SQL_EDITOR, "Run all", RunAll, ["cmd-shift-enter"], [QUERY_TAB]),
+    shortcut!(SQL_EDITOR, "Cancel the query", CancelQuery, ["cmd-."], [QUERY_TAB]),
+    shortcut!(SQL_EDITOR, "Explain", Explain, ["cmd-shift-e"], [QUERY_TAB]),
+    shortcut!(SQL_EDITOR, "Explain with AI", ExplainWithAi, ["cmd-alt-e"], [QUERY_TAB]),
+    shortcut!(SQL_EDITOR, "Format SQL", FormatSql, ["cmd-i"], [QUERY_TAB]),
+    shortcut!(SQL_EDITOR, "Comment lines", ToggleComment, ["cmd-/"], [QUERY_TAB]),
+    // Deeper than the Workspace's ⌘S (commit every table's changes): a
+    // query tab saves its file, as an editor does.
+    shortcut!(SQL_EDITOR, "Save query", SaveQuery, ["cmd-s"], [QUERY_TAB]),
+    shortcut!(SQL_EDITOR, "Save query as", SaveQueryAs, ["cmd-alt-shift-s"], [QUERY_TAB]),
+    shortcut!(SQL_EDITOR, "Save as favorite", SaveFavorite, ["cmd-shift-s"], [QUERY_TAB]),
+];
+
+/// Bind `keys` to `action` in `context`, unless they don't parse.
+fn binding(keys: &str, action: Box<dyn Action>, context: Option<&str>, cx: &App) -> Option<KeyBinding> {
+    let context = context.map(|context| KeyBindingContextPredicate::parse(context).ok().map(Rc::new));
+    KeyBinding::load(keys, action, context.flatten(), false, None, cx).ok()
+}
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-t", NewQuery, Some("Workspace")),
-        KeyBinding::new("cmd-w", CloseTab, Some("Workspace")),
-        KeyBinding::new("cmd-r", Reload, Some("Workspace")),
-        KeyBinding::new("ctrl-tab", NextTab, Some("Workspace")),
-        KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Workspace")),
-        KeyBinding::new("cmd-}", NextTab, Some("Workspace")),
-        KeyBinding::new("cmd-{", PrevTab, Some("Workspace")),
-        KeyBinding::new("cmd-p", QuickOpen, Some("Workspace")),
-        KeyBinding::new("cmd-0", ToggleSidebar, Some("Workspace")),
-        KeyBinding::new("cmd-k", SwitchDatabase, Some("Workspace")),
-        KeyBinding::new("cmd-shift-l", ToggleConsole, Some("Workspace")),
-        KeyBinding::new("cmd-shift-n", NewTable, Some("Workspace")),
-        KeyBinding::new("cmd-o", OpenSqlFile, Some("Workspace")),
-        KeyBinding::new("cmd-n", NewWindow, None),
-        KeyBinding::new("cmd-shift-o", OpenConnection, None),
-        KeyBinding::new("cmd-shift-m", ShowAgents, None),
-        KeyBinding::new("cmd-ctrl-]", NextConnection, None),
-        KeyBinding::new("cmd-ctrl-[", PrevConnection, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
         // Deeper than the Root's tab-focus binding, so these win while a
         // cell is being edited.
         KeyBinding::new("tab", NextCell, Some("CellEditor")),
         KeyBinding::new("shift-tab", PrevCell, Some("CellEditor")),
         KeyBinding::new("escape", CancelCellEdit, Some("CellEditor")),
-        KeyBinding::new("cmd-f", AddFilter, Some("TableTab")),
         // The grids copy a cell (or a selected row), and a table's grid
         // pastes into one; inputs inside the tabs bind ⌘C and ⌘V
         // themselves, deeper, and keep copying and pasting text.
         KeyBinding::new("cmd-c", gpui_kit::component::input::Copy, Some("TableTab")),
         KeyBinding::new("cmd-v", gpui_kit::component::input::Paste, Some("TableTab")),
         KeyBinding::new("cmd-c", gpui_kit::component::input::Copy, Some("QueryTab")),
-        // Every open table's changes, from wherever focus is; a table's
-        // structure takes ⌘S for its own.
-        KeyBinding::new("cmd-s", Commit, Some("Workspace")),
-        KeyBinding::new("cmd-shift-p", PreviewChanges, Some("Workspace")),
-        KeyBinding::new("cmd-i", InsertRow, Some("TableTab")),
-        KeyBinding::new("cmd-d", DuplicateRow, Some("TableTab")),
-        KeyBinding::new("cmd-backspace", DeleteRows, Some("TableTab")),
-        KeyBinding::new("cmd-shift-c", CopyRowsTsv, Some("TableTab")),
-        KeyBinding::new("cmd-shift-c", CopyRowsTsv, Some("QueryTab")),
-        KeyBinding::new("cmd-e", ExportData, Some("TableTab")),
-        KeyBinding::new("cmd-e", ExportData, Some("QueryTab")),
-        KeyBinding::new("cmd-shift-d", ToggleInspector, Some("Workspace")),
-        KeyBinding::new("cmd-shift-a", ToggleAssistant, Some("Workspace")),
-        KeyBinding::new("cmd-shift-r", ShowDiagram, Some("Workspace")),
         // As in drawing apps: ⇧1 fits, ⇧2 zooms to the selection, ⇧0 is
         // 100% (⌘0 is the sidebar's).
         KeyBinding::new("cmd-=", ZoomIn, Some("Diagram")),
@@ -196,19 +275,51 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-2", ZoomToSelection, Some("Diagram")),
         KeyBinding::new("shift-0", ActualSize, Some("Diagram")),
         KeyBinding::new("escape", Deselect, Some("Diagram")),
-        // The editor runs it itself (as its own ⌘↩); this one serves the
-        // rest of the tab, and names the key in tooltips.
-        KeyBinding::new("cmd-enter", RunCurrent, Some("QueryTab")),
-        KeyBinding::new("cmd-shift-enter", RunAll, Some("QueryTab")),
-        KeyBinding::new("cmd-i", FormatSql, Some("QueryTab")),
-        KeyBinding::new("cmd-shift-s", SaveFavorite, Some("QueryTab")),
-        // Deeper than the Workspace's ⌘S (commit every table's changes): a
-        // query tab saves its file, as an editor does.
-        KeyBinding::new("cmd-s", SaveQuery, Some("QueryTab")),
-        KeyBinding::new("cmd-alt-shift-s", SaveQueryAs, Some("QueryTab")),
-        KeyBinding::new("cmd-/", ToggleComment, Some("QueryTab")),
-        KeyBinding::new("cmd-.", CancelQuery, Some("QueryTab")),
-        KeyBinding::new("cmd-shift-e", Explain, Some("QueryTab")),
-        KeyBinding::new("cmd-alt-e", ExplainWithAi, Some("QueryTab")),
     ]);
+    let mut bindings = Vec::new();
+    for shortcut in SHORTCUTS {
+        for keys in shortcut.keys {
+            for context in shortcut.contexts {
+                bindings.extend(binding(keys, (shortcut.action)(), *context, cx));
+            }
+        }
+    }
+    cx.bind_keys(bindings);
+}
+
+thread_local! {
+    /// Each changed shortcut's keys as bound now, by id.
+    static BOUND: std::cell::RefCell<std::collections::HashMap<&'static str, Vec<String>>> = Default::default();
+}
+
+/// Bind the keys Preferences → Keymap give, in place of the ones bound
+/// before (GPUI can't take a binding back, so an `Unbind` after it outranks
+/// it). Whether anything changed, for the menus to show it.
+pub fn apply_keymap(cx: &mut App) -> bool {
+    let keymap = crate::state::AppState::settings(cx).keymap;
+    let mut bindings = Vec::new();
+    BOUND.with_borrow_mut(|bound| {
+        for shortcut in SHORTCUTS {
+            let id = shortcut.id();
+            let wanted = shortcut.keys_in(&keymap);
+            let had = bound.get(id).cloned().unwrap_or_else(|| shortcut.keys.iter().map(|k| k.to_string()).collect());
+            if wanted == had {
+                continue;
+            }
+            for context in shortcut.contexts {
+                for keys in &had {
+                    bindings.extend(binding(keys, Box::new(Unbind(id.into())), *context, cx));
+                }
+                for keys in &wanted {
+                    bindings.extend(binding(keys, (shortcut.action)(), *context, cx));
+                }
+            }
+            bound.insert(id, wanted);
+        }
+    });
+    let changed = !bindings.is_empty();
+    if changed {
+        cx.bind_keys(bindings);
+    }
+    changed
 }

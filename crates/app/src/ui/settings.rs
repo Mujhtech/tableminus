@@ -9,8 +9,9 @@ use std::{cell::Cell, rc::Rc};
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
-        button::Button,
+        ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
+        button::{Button, ButtonVariants as _},
+        kbd::Kbd,
         menu::{DropdownMenu as _, PopupMenuItem},
         h_flex,
         input::{Input, InputEvent, InputState, NumberInput, NumberInputEvent, StepAction},
@@ -26,6 +27,7 @@ use tm_ai::{Client, Provider};
 use tm_core::{ParamStyle, SafeMode};
 use tm_store::{AgentChanges, Appearance, CompleteKey, CsvDelimiter, CsvQuoting, DecimalMark, LineBreak, Settings};
 
+use super::actions::{self, SHORTCUTS, Shortcut};
 use crate::{
     state::AppState,
     themes::{self, Palette},
@@ -55,6 +57,7 @@ enum Page {
     General,
     Editor,
     Table,
+    Keymap,
     Security,
     Ai,
     Agents,
@@ -66,6 +69,7 @@ impl Page {
             Page::General => "General",
             Page::Editor => "Editor",
             Page::Table => "Table",
+            Page::Keymap => "Keymap",
             Page::Security => "Security",
             Page::Ai => "AI",
             Page::Agents => "Agents",
@@ -94,6 +98,13 @@ pub struct SettingsView {
     drag: super::chrome::WindowDrag,
     /// The window height last asked for, to fit the page.
     fitted: Rc<Cell<Option<Pixels>>>,
+    /// The page, when taller than the window may be.
+    scroll: ScrollHandle,
+    /// The shortcut (by id) the next keys pressed go to, on Keymap.
+    recording: Option<&'static str>,
+    _recorder: Option<Subscription>,
+    /// Why the keys just pressed weren't taken.
+    key_note: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -229,6 +240,10 @@ impl SettingsView {
             ai_checking: false,
             drag: Default::default(),
             fitted: Rc::default(),
+            scroll: ScrollHandle::new(),
+            recording: None,
+            _recorder: None,
+            key_note: None,
             _subscriptions: subscriptions,
         };
         this.load_ai_fields(window, cx);
@@ -239,6 +254,8 @@ impl SettingsView {
         if self.page != page {
             // The window fits the new page as it draws.
             self.page = page;
+            self.scroll.set_offset(point(px(0.), px(0.)));
+            self.stop_recording(cx);
             if page == Page::Agents {
                 self.agent_setup.update(cx, |setup, cx| setup.refresh(cx));
             }
@@ -398,12 +415,14 @@ impl Render for SettingsView {
             Page::General => self.general(&settings, cx),
             Page::Editor => self.editor(&settings, cx),
             Page::Table => self.table(&settings, cx),
+            Page::Keymap => self.keymap(&settings, cx),
             Page::Security => self.security(&settings, cx),
             Page::Ai => self.ai(&settings, cx),
             Page::Agents => self.agents(&settings, cx),
         };
         // The window takes the height of what the page shows.
         let fitted = self.fitted.clone();
+        let scroll = self.scroll.clone();
         let content = v_flex()
             .px_5()
             .pt_4()
@@ -414,7 +433,9 @@ impl Render for SettingsView {
                 let Some(last) = bounds.last() else {
                     return;
                 };
-                let height = (last.bottom() + px(PAD_BOTTOM)).ceil();
+                // Where the page ends unscrolled; a long one scrolls.
+                let bottom = last.bottom() - scroll.offset().y;
+                let height = (bottom + px(PAD_BOTTOM)).ceil().min(px(MAX_HEIGHT));
                 if fitted.get() == Some(height) || (window.viewport_size().height - height).abs() < px(1.) {
                     return;
                 }
@@ -427,7 +448,7 @@ impl Render for SettingsView {
             .text_color(cx.theme().foreground)
             .relative()
             .child(self.render_chrome(cx))
-            .child(content)
+            .child(div().id("page").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(content))
             .children(super::toast::layer(window, cx))
     }
 }
@@ -446,6 +467,8 @@ fn note(text: &'static str, cx: &App) -> AnyElement {
 
 /// Space under the last group.
 const PAD_BOTTOM: f32 = 20.;
+/// The tallest the window grows to fit a page; longer ones scroll.
+const MAX_HEIGHT: f32 = 760.;
 
 /// A setting: its name and what it does on the left, its control on the
 /// right, as the Mac's own settings show them.
@@ -577,6 +600,7 @@ impl SettingsView {
                         .child(pane(Page::General, IconName::Settings, cx))
                         .child(pane(Page::Editor, IconName::SquareCode, cx))
                         .child(pane(Page::Table, IconName::Table, cx))
+                        .child(pane(Page::Keymap, IconName::Keyboard, cx))
                         .child(pane(Page::Security, IconName::ShieldCheck, cx))
                         .child(pane(Page::Ai, IconName::Sparkles, cx))
                         .child(pane(Page::Agents, IconName::Bot, cx)),
@@ -852,6 +876,143 @@ impl SettingsView {
                 cx,
             ),
         ]
+    }
+
+    /// The shortcuts that can be changed, by group.
+    fn keymap(&self, settings: &Settings, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let hint = self
+            .key_note
+            .clone()
+            .unwrap_or_else(|| "Click a shortcut, then press the new keys. Delete clears it, Escape cancels.".into());
+        let warn = self.key_note.is_some();
+        let mut out = vec![
+            div()
+                .text_sm()
+                .text_color(if warn { cx.theme().danger } else { cx.theme().muted_foreground })
+                .child(hint)
+                .into_any_element(),
+        ];
+        for group in [actions::NAVIGATE, actions::TABLE_GRID, actions::SQL_EDITOR] {
+            let rows = SHORTCUTS
+                .iter()
+                .enumerate()
+                .filter(|(_, shortcut)| shortcut.group == group)
+                .map(|(ix, shortcut)| self.shortcut_row(ix, shortcut, settings, cx))
+                .collect();
+            out.push(section(Some(group), rows, cx));
+        }
+        out
+    }
+
+    /// A shortcut's keys, as a button that records new ones, and a way
+    /// back to its own when changed.
+    fn shortcut_row(&self, ix: usize, shortcut: &'static Shortcut, settings: &Settings, cx: &mut Context<Self>) -> Row {
+        let id = shortcut.id();
+        let keys = shortcut.keys_in(&settings.keymap);
+        let shown = |keys: &[String]| match keys {
+            [] => "None".to_string(),
+            keys => keys
+                .iter()
+                .filter_map(|k| Keystroke::parse_with_os(k, OperatingSystem::Mac).ok())
+                .map(|k| Kbd::format(&k))
+                .collect::<Vec<_>>()
+                .join("  "),
+        };
+        let recording = self.recording == Some(id);
+        let keys_button = Button::new(("keys", ix))
+            .outline()
+            .small()
+            .min_w(px(110.))
+            .label(if recording { "Press keys…".to_string() } else { shown(&keys) })
+            .selected(recording)
+            .on_click(cx.listener(move |this, _, window, cx| match this.recording == Some(id) {
+                true => this.stop_recording(cx),
+                false => this.record(id, window, cx),
+            }));
+        let own: Vec<String> = shortcut.keys.iter().map(|k| k.to_string()).collect();
+        let reset = settings.keymap.contains_key(id).then(|| {
+            Button::new(("reset-keys", ix))
+                .ghost()
+                .xsmall()
+                .icon(IconName::RotateCcw)
+                .tooltip(format!("Back to {}", shown(&own)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.change(|s| _ = s.keymap.remove(id), window, cx);
+                }))
+        });
+        // Another shortcut on the same keys where this one works too.
+        let clash = SHORTCUTS.iter().find(|other| {
+            other.id() != id
+                && shortcut.shares_context(other)
+                && other.keys_in(&settings.keymap).iter().any(|k| keys.contains(k))
+        });
+        let row = Row::new(shortcut.label);
+        let row = match clash {
+            Some(other) => row.description(format!("{} has these keys too", other.label)),
+            None => row,
+        };
+        row.control(h_flex().gap_1().children(reset).child(keys_button))
+    }
+
+    /// Take the next keys pressed in this window as shortcut `id`'s, before
+    /// they do what they do now.
+    fn record(&mut self, id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let here = window.window_handle();
+        let view = cx.entity().downgrade();
+        self.recording = Some(id);
+        self.key_note = None;
+        self._recorder = Some(cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != here {
+                return;
+            }
+            cx.stop_propagation();
+            let keystroke = event.keystroke.clone();
+            view.update(cx, |this, cx| this.take_keys(keystroke, window, cx)).ok();
+        }));
+        cx.notify();
+    }
+
+    fn stop_recording(&mut self, cx: &mut Context<Self>) {
+        if self.recording.take().is_some() {
+            self._recorder = None;
+            cx.notify();
+        }
+    }
+
+    /// Keys pressed while recording: the shortcut's new keys, none
+    /// (Delete), or no change (Escape).
+    fn take_keys(&mut self, keystroke: Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.recording else {
+            return;
+        };
+        let held = keystroke.modifiers;
+        let bare = !(held.platform || held.control || held.alt);
+        let key = keystroke.key.as_str();
+        let function_key = key.len() > 1 && key.starts_with('f') && key[1..].parse::<u8>().is_ok();
+        match key {
+            "escape" if bare => {}
+            "backspace" | "delete" if bare => self.change(|s| _ = s.keymap.insert(id.into(), String::new()), window, cx),
+            // A bare key would be typed rather than typing in the editor.
+            _ if bare && !function_key => {
+                self.key_note = Some("Hold ⌘, ⌃ or ⌥ with the key (F-keys need none), or press Escape".into());
+                cx.notify();
+                return;
+            }
+            _ => {
+                let keys = keystroke.unparse(OperatingSystem::Mac);
+                let own = SHORTCUTS.iter().find(|s| s.id() == id).is_some_and(|s| s.keys == [keys.as_str()]);
+                self.change(
+                    |s| match own {
+                        true => _ = s.keymap.remove(id),
+                        false => _ = s.keymap.insert(id.into(), keys),
+                    },
+                    window,
+                    cx,
+                );
+            }
+        }
+        self.key_note = None;
+        self.stop_recording(cx);
     }
 
     /// Safe mode: the level new connections start with, and when to ask

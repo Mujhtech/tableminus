@@ -13,7 +13,8 @@
 //!   clicks at a point of the window, in points from its top left
 //!   (`dblclick:X,Y` double-clicks, `rclick:X,Y` right-clicks for a context
 //!   menu; `click-other:X,Y` clicks in the first
-//!   other window, such as Preferences; `hover:X,Y` only moves there, for
+//!   other window, such as Preferences, and `key-other:KEYS` presses keys
+//!   there; `hover:X,Y` only moves there, for
 //!   a tooltip; `drag:X,Y,X2,Y2` presses at one point and lets go at the
 //!   other, and `timed-drag:X,Y,X2,Y2` does so drawing a frame per move
 //!   and prints the frames' times (`timed-type:TEXT` types TEXT a key a

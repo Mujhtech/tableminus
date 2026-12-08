@@ -24,7 +24,15 @@ fn main() {
             cx.on_action(|_: &NewWindow, cx| open_main_window(false, Vec::new(), cx));
             cx.on_action(|_: &OpenSettings, cx| open_settings(cx));
             cx.on_action(|_: &ShowAgents, cx| open_agents(cx));
+            // Shortcuts changed in Preferences, and the menus naming them.
+            ui::actions::apply_keymap(cx);
             cx.set_menus(menus());
+            cx.observe_global::<state::AppState>(|cx| {
+                if ui::actions::apply_keymap(cx) {
+                    cx.set_menus(menus());
+                }
+            })
+            .detach();
             cx.on_app_quit(|cx| {
                 ui::remember_open(cx);
                 async {}
