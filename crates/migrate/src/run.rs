@@ -35,6 +35,9 @@ pub struct Checkpoint {
     pub tables: BTreeMap<String, TableCheckpoint>,
     /// Every row was copied.
     pub data: bool,
+    /// The scans the run's plan was made from: a resumed run keeps those of
+    /// the tables it copied, as their types were chosen from them.
+    pub scans: crate::Scans,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -183,6 +186,9 @@ pub fn run(run: &Run, checkpoint: &mut Checkpoint, save: &mut dyn FnMut(&Checkpo
     }
     let resuming = checkpoint.structure || !checkpoint.tables.is_empty();
     checkpoint.options = plan.options.clone();
+    if !resuming {
+        checkpoint.scans = plan.scans.clone();
+    }
     {
         let mut status = run.status.lock().unwrap();
         status.tables = plan
@@ -398,7 +404,11 @@ fn copy_table(run: &Run, table: &TablePlan, checkpoint: &mut Checkpoint, save: &
         });
         let mut data = Vec::new();
         for rows in rx {
-            let rows = rows.with_context(|| format!("reading {name}"))?;
+            let rows = match rows {
+                // Stop may have cancelled the read.
+                Err(_) if run.stopped() => return Ok(Outcome::Stopped),
+                rows => rows.with_context(|| format!("reading {name}"))?,
+            };
             data.clear();
             copy::encode(&rows, &kinds, &mut data, &mut changed).with_context(|| format!("converting a row of {name}"))?;
             if replay {

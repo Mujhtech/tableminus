@@ -3,7 +3,10 @@
 //! schema can't say, from the data, with what needs a human said up front.
 //! Nothing is written until the plan has no blockers.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -140,6 +143,9 @@ pub struct Plan {
     /// Functions and procedures, then views, then triggers.
     #[serde(default)]
     pub objects: Vec<ObjectPlan>,
+    /// The scans the plan was made from.
+    #[serde(default)]
+    pub scans: Scans,
 }
 
 impl Plan {
@@ -157,7 +163,8 @@ impl Plan {
 }
 
 /// What a scan of a table found in one column.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ColumnCheck {
     /// Dates with a zero year, month or day (see [`types::zero_in_date`]).
     pub zero_dates: u64,
@@ -174,8 +181,31 @@ pub struct ColumnCheck {
     pub max: Option<u128>,
 }
 
+impl ColumnCheck {
+    /// Found nothing that changes or stops the move.
+    pub fn is_clean(&self) -> bool {
+        let ColumnCheck { zero_dates, nul_bytes, long_times, enum_markers, not_uuids, not_booleans, max } = self;
+        [zero_dates, nul_bytes, long_times, enum_markers, not_uuids, not_booleans].iter().all(|n| **n == 0)
+            && max.is_none_or(|m| m <= i64::MAX as u128)
+    }
+}
+
 /// Per `(table, column)`.
 pub type Checks = BTreeMap<(String, String), ColumnCheck>;
+
+/// A scan of a table's data: the statement, and what it found in each
+/// column where it found anything.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scan {
+    /// Not saved: a saved scan stands for a table already copied.
+    #[serde(skip)]
+    pub sql: String,
+    pub columns: BTreeMap<String, ColumnCheck>,
+}
+
+/// Scans by table, kept to skip reading a table again.
+pub type Scans = BTreeMap<String, Scan>;
 
 /// What the target schema already has.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -189,59 +219,54 @@ const UUID_PATTERN: &str = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-
 
 /// Columns whose type alone can't tell how they convert, as a scan of the
 /// data must: one `SELECT` of aggregates per table.
+///
+/// A table scanned before (in `scans`) isn't read again while the
+/// statement that would scan it is the same and it found nothing: a cast
+/// or another setting changes the plan, not the data, and what a scan
+/// found is what a fix in MySQL would change, so those tables are read
+/// again. The `settled` tables (copied by a run being resumed) keep any
+/// scan they have: the target's types were chosen from it. What this
+/// reads is added to `scans`; `stop` ends it between tables with
+/// [`Stopped`](crate::Stopped), or during one once the statement is
+/// cancelled.
 pub fn check(
     db: &dyn Database,
     catalog: &Catalog,
     chosen: &BTreeSet<String>,
-    casts: &Casts,
+    scans: &mut Scans,
+    settled: &BTreeSet<String>,
+    stop: &AtomicBool,
     progress: &mut dyn FnMut(&str, usize, usize),
 ) -> Result<Checks> {
     let candidates = uuid_candidates(catalog, chosen);
     let tables: Vec<&Table> = catalog.tables.iter().filter(|t| chosen.contains(&t.name)).collect();
-    let mut checks = Checks::new();
     for (n, table) in tables.iter().enumerate() {
-        progress(&table.name, n, tables.len());
-        let mut parts: Vec<(String, &'static str, String)> = Vec::new();
-        for c in &table.columns {
-            let (q, t) = (quote_my(&c.name), c.column_type.as_str());
-            let cast = casts.lookup(&table.name, &c.name, t).is_some();
-            let sum = |condition: String| format!("COALESCE(SUM({condition}), 0)");
-            if types::is_temporal(t) {
-                parts.push((c.name.clone(), "zero", sum(types::zero_in_date_sql(&q))));
-            }
-            if types::is_textual(t) {
-                // In bytes: under MySQL 8's accent-blind collations NUL
-                // matches other characters.
-                parts.push((c.name.clone(), "nul", sum(format!("INSTR(CAST({q} AS BINARY), X'00') > 0"))));
-            }
-            if types::is_time(t) && !cast {
-                parts.push((c.name.clone(), "time", sum(format!("{q} < '00:00:00' OR {q} > '23:59:59.999999'"))));
-            }
-            if t.starts_with("enum(") && !types::enum_values(t).iter().any(|v| v.is_empty()) {
-                // The marker is the enum's index 0.
-                parts.push((c.name.clone(), "enum", sum(format!("{q} + 0 = 0"))));
-            }
-            if candidates.contains(&(table.name.clone(), c.name.clone())) && !cast {
-                let bad = if types::is_binary_uuid_shape(t) {
-                    format!("{q} IS NOT NULL AND LENGTH({q}) <> 16")
-                } else {
-                    format!("{q} IS NOT NULL AND {q} NOT REGEXP '{UUID_PATTERN}'")
-                };
-                parts.push((c.name.clone(), "uuid", sum(bad)));
-            }
-            if types::is_boolean(t) && t.starts_with("tinyint") && !cast {
-                parts.push((c.name.clone(), "bool", sum(format!("{q} NOT IN (0, 1)"))));
-            }
-            if types::is_unsigned_bigint(t) && !cast {
-                parts.push((c.name.clone(), "max", format!("MAX({q})")));
-            }
-        }
+        let parts = check_parts(table, &candidates);
         if parts.is_empty() {
+            scans.remove(&table.name);
             continue;
         }
         let select: Vec<&str> = parts.iter().map(|(_, _, sql)| sql.as_str()).collect();
-        let result = db.execute(&format!("SELECT {} FROM {}", select.join(", "), quote_my(&table.name)))?;
-        let Some(row) = result.rows.first() else { continue };
+        let sql = format!("SELECT {} FROM {}", select.join(", "), quote_my(&table.name));
+        let known = scans.get(&table.name).is_some_and(|scan| {
+            settled.contains(&table.name) || (scan.sql == sql && scan.columns.values().all(ColumnCheck::is_clean))
+        });
+        if known {
+            continue;
+        }
+        if stop.load(Ordering::SeqCst) {
+            return Err(crate::Stopped.into());
+        }
+        progress(&table.name, n, tables.len());
+        let result = match db.execute(&sql) {
+            Err(_) if stop.load(Ordering::SeqCst) => return Err(crate::Stopped.into()),
+            result => result?,
+        };
+        let mut scan = Scan { sql, columns: BTreeMap::new() };
+        let Some(row) = result.rows.first() else {
+            scans.insert(table.name.clone(), scan);
+            continue;
+        };
         for ((column, what, _), value) in parts.iter().zip(row) {
             let count = || match value {
                 Value::Int(n) => *n as u64,
@@ -249,7 +274,7 @@ pub fn check(
                 Value::Text(t) => t.parse().unwrap_or(0),
                 _ => 0,
             };
-            let check = checks.entry((table.name.clone(), column.clone())).or_default();
+            let check = scan.columns.entry(column.clone()).or_default();
             match *what {
                 "zero" => check.zero_dates = count(),
                 "nul" => check.nul_bytes = count(),
@@ -266,9 +291,63 @@ pub fn check(
                 }
             }
         }
+        scan.columns.retain(|_, check| *check != ColumnCheck::default());
+        scans.insert(table.name.clone(), scan);
+    }
+    // Stopped during the last scan: a cancel may yet reach the connection,
+    // so nothing more goes on it.
+    if stop.load(Ordering::SeqCst) {
+        return Err(crate::Stopped.into());
     }
     progress("", tables.len(), tables.len());
+    let mut checks = Checks::new();
+    for table in &tables {
+        for (column, check) in scans.get(&table.name).map(|scan| &scan.columns).into_iter().flatten() {
+            checks.insert((table.name.clone(), column.clone()), check.clone());
+        }
+    }
     Ok(checks)
+}
+
+/// The aggregates a scan of `table` reads: `(column, what, SQL)`. They
+/// don't depend on the casts, so a scan stands whatever casts are chosen
+/// later; the plan ignores what a cast makes moot.
+fn check_parts(table: &Table, candidates: &BTreeSet<(String, String)>) -> Vec<(String, &'static str, String)> {
+    let mut parts = Vec::new();
+    for c in &table.columns {
+        let (q, t) = (quote_my(&c.name), c.column_type.as_str());
+        let sum = |condition: String| format!("COALESCE(SUM({condition}), 0)");
+        if types::is_temporal(t) {
+            parts.push((c.name.clone(), "zero", sum(types::zero_in_date_sql(&q))));
+        }
+        if types::is_textual(t) {
+            // In bytes: under MySQL 8's accent-blind collations NUL
+            // matches other characters.
+            parts.push((c.name.clone(), "nul", sum(format!("INSTR(CAST({q} AS BINARY), X'00') > 0"))));
+        }
+        if types::is_time(t) {
+            parts.push((c.name.clone(), "time", sum(format!("{q} < '00:00:00' OR {q} > '23:59:59.999999'"))));
+        }
+        if t.starts_with("enum(") && !types::enum_values(t).iter().any(|v| v.is_empty()) {
+            // The marker is the enum's index 0.
+            parts.push((c.name.clone(), "enum", sum(format!("{q} + 0 = 0"))));
+        }
+        if candidates.contains(&(table.name.clone(), c.name.clone())) {
+            let bad = if types::is_binary_uuid_shape(t) {
+                format!("{q} IS NOT NULL AND LENGTH({q}) <> 16")
+            } else {
+                format!("{q} IS NOT NULL AND {q} NOT REGEXP '{UUID_PATTERN}'")
+            };
+            parts.push((c.name.clone(), "uuid", sum(bad)));
+        }
+        if types::is_boolean(t) && t.starts_with("tinyint") {
+            parts.push((c.name.clone(), "bool", sum(format!("{q} NOT IN (0, 1)"))));
+        }
+        if types::is_unsigned_bigint(t) {
+            parts.push((c.name.clone(), "max", format!("MAX({q})")));
+        }
+    }
+    parts
 }
 
 /// What the target schema holds now.
@@ -581,7 +660,8 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
             if checked.nul_bytes > 0 && kind == Kind::Text {
                 warn(&mut plan, Some(name), format!("{place}: {} value{} hold NUL bytes, which PostgreSQL text can't; they're dropped.", group(checked.nul_bytes), if checked.nul_bytes == 1 { "" } else { "s" }));
             }
-            if checked.long_times > 0 {
+            // A cast says what the values become; the scan reads them anyway.
+            if checked.long_times > 0 && cast.is_none() {
                 block(&mut plan, Some(name), format!("{place}: {} TIME value{} lie outside a day (MySQL TIME is a duration). Cast it to interval: {place}=interval.", group(checked.long_times), if checked.long_times == 1 { "" } else { "s" }));
             }
             if checked.not_booleans > 0 && kind == Kind::Bool {
@@ -1040,5 +1120,56 @@ mod tests {
         assert!(plan.tables[0].create.contains("\"user_id\" UUID"), "matches users.id when users moves later");
         let data_only = Options { phase: Phase::DataOnly, ..Default::default() };
         assert!(build(&catalog(), &Checks::new(), &data_only, &Target::default(), false).blockers().any(|b| b.text.contains("data-only")));
+    }
+
+    /// Answers every scan; orders has a zero date in each of its columns.
+    #[derive(Default)]
+    struct Scanned(std::sync::Mutex<Vec<String>>);
+
+    impl Database for Scanned {
+        fn dialect(&self) -> tm_core::Dialect {
+            tm_core::Dialect::Mysql
+        }
+        fn tables(&self) -> Result<Vec<tm_core::TableInfo>> {
+            Ok(vec![])
+        }
+        fn columns(&self, _: &tm_core::TableInfo) -> Result<Vec<tm_core::ColumnInfo>> {
+            Ok(vec![])
+        }
+        fn execute(&self, sql: &str) -> Result<tm_core::QueryResult> {
+            let table = sql.rsplit("FROM ").next().unwrap().trim_matches('`').to_string();
+            self.0.lock().unwrap().push(table.clone());
+            let found = Value::Int(if table == "orders" { 1 } else { 0 });
+            Ok(tm_core::QueryResult { rows: vec![vec![found; 16]], ..Default::default() })
+        }
+        fn execute_in_transaction(&self, _: &[String]) -> Result<u64> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn scans_are_kept_until_they_find_something() {
+        let (db, mut catalog) = (Scanned::default(), catalog());
+        let chosen: BTreeSet<String> = catalog.tables.iter().map(|t| t.name.clone()).collect();
+        let (mut scans, none, go) = (Scans::new(), BTreeSet::new(), AtomicBool::new(false));
+        let read = |catalog: &Catalog, scans: &mut Scans, settled: &BTreeSet<String>| {
+            check(&db, catalog, &chosen, scans, settled, &go, &mut |_, _, _| {}).unwrap();
+            std::mem::take(&mut *db.0.lock().unwrap())
+        };
+        assert_eq!(read(&catalog, &mut scans, &none), ["log", "orders", "users"]);
+        // What found nothing stands; orders' zero dates may have been fixed.
+        assert_eq!(read(&catalog, &mut scans, &none), ["orders"]);
+        // A table copied by the run being resumed keeps its scan.
+        assert!(read(&catalog, &mut scans, &BTreeSet::from(["orders".to_string()])).is_empty());
+        // A table whose columns changed is read again.
+        catalog.tables[2].columns.push(column("born", "date"));
+        assert_eq!(read(&catalog, &mut scans, &none), ["orders", "users"]);
+        assert_eq!(scans["orders"].columns["shipped"].zero_dates, 1);
+        assert!(!scans["users"].columns.values().any(|c| !c.is_clean()), "only what was found is kept");
+
+        let stop = AtomicBool::new(true);
+        let stopped = check(&db, &catalog, &chosen, &mut Scans::new(), &none, &stop, &mut |_, _, _| {}).unwrap_err();
+        assert!(stopped.is::<crate::Stopped>());
+        assert!(db.0.lock().unwrap().is_empty(), "nothing read once stopped");
     }
 }

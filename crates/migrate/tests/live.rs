@@ -13,7 +13,7 @@ use std::sync::{
 };
 
 use tm_core::{ConnectionConfig, Database, Driver, Value};
-use tm_migrate::{Checkpoint, Options, Outcome, Run, Status, run::run};
+use tm_migrate::{Checkpoint, Options, Outcome, Run, Scans, Status, run::run};
 
 fn port(name: &str) -> u16 {
     std::env::var(name).unwrap_or_else(|_| panic!("set {name}")).parse().unwrap()
@@ -152,7 +152,31 @@ fn migrates_and_resumes() {
     target.execute("DROP SCHEMA IF EXISTS shop CASCADE").unwrap();
 
     let options = Options { schema: "shop".into(), batch_size: 100, ..Default::default() };
-    let plan = tm_migrate::prepare(source.as_ref(), target.as_ref(), &options, false, &mut |_, _, _| {}).unwrap();
+    let never = AtomicBool::new(false);
+    // The plan, and the tables whose data it read.
+    let prepare = |source: &dyn Database,
+                   target: &dyn Database,
+                   options: &Options,
+                   resume: Option<&Checkpoint>,
+                   scans: &mut Scans| {
+        let mut read = Vec::new();
+        let mut heard = |table: &str, _, _| {
+            if !table.is_empty() {
+                read.push(table.to_string());
+            }
+        };
+        let plan = tm_migrate::prepare(source, target, options, resume, scans, &never, &mut heard).unwrap();
+        (plan, read)
+    };
+    let mut scans = Scans::new();
+    let (_, read) = prepare(source.as_ref(), target.as_ref(), &options, None, &mut scans);
+    assert_eq!(read, ["items", "log", "orders", "users"]);
+    // A cast changes the plan, not the data: only the tables where the
+    // scan found something are read again, as a fix in MySQL changes them.
+    let cast = Options { casts: "orders.at_time=interval".into(), ..options.clone() };
+    let (_, read) = prepare(source.as_ref(), target.as_ref(), &cast, None, &mut scans);
+    assert_eq!(read, ["orders", "users"]);
+    let (plan, _) = prepare(source.as_ref(), target.as_ref(), &options, None, &mut scans);
     let blockers: Vec<_> = plan.blockers().collect();
     assert!(blockers.is_empty(), "{blockers:#?}");
     let warnings: Vec<&str> = plan.warnings().map(|w| w.text.as_str()).collect();
@@ -180,7 +204,12 @@ fn migrates_and_resumes() {
 
     let source = mysql("tm_live");
     let target = postgres();
-    let plan = tm_migrate::prepare(source.as_ref(), target.as_ref(), &checkpoint.options, true, &mut |_, _, _| {}).unwrap();
+    // After a restart nothing is remembered but the checkpoint: the tables
+    // copied keep their saved scans, the rest are read again.
+    assert!(checkpoint.tables["items"].done && checkpoint.tables["log"].done);
+    let (plan, read) =
+        prepare(source.as_ref(), target.as_ref(), &checkpoint.options, Some(&checkpoint), &mut Scans::new());
+    assert_eq!(read, ["orders", "users"]);
     let stop = AtomicBool::new(false);
     let job = Run { source: source.as_ref(), target: target.as_ref(), plan: &plan, stop: &stop, status: &status };
     assert_eq!(run(&job, &mut checkpoint, &mut |_| {}).unwrap(), Outcome::Finished);
@@ -279,7 +308,8 @@ fn copies_a_large_table() {
     let target = postgres();
     target.execute("DROP SCHEMA IF EXISTS large CASCADE").unwrap();
     let options = Options { schema: "large".into(), ..Default::default() };
-    let plan = tm_migrate::prepare(source.as_ref(), target.as_ref(), &options, false, &mut |_, _, _| {}).unwrap();
+    let (scans, never) = (&mut Scans::new(), &AtomicBool::new(false));
+    let plan = tm_migrate::prepare(source.as_ref(), target.as_ref(), &options, None, scans, never, &mut |_, _, _| {}).unwrap();
     let (stop, status) = (AtomicBool::new(false), Mutex::new(Status::default()));
     let job = Run { source: source.as_ref(), target: target.as_ref(), plan: &plan, stop: &stop, status: &status };
     let started = std::time::Instant::now();

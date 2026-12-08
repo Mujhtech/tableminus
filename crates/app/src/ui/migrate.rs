@@ -3,7 +3,10 @@
 //!
 //! Check is the dry run. It reads the schema, asks the data what the
 //! schema can't say, and lists what each table becomes, what changes on
-//! the way, and what stops the move. Migrate makes the tables, copies the
+//! the way, and what stops the move. While the tab is open a table's data
+//! is read once, and again only where the check found something (what a
+//! fix in MySQL would change) or once its columns change: a new cast or
+//! setting plans again without reading the database. Migrate makes the tables, copies the
 //! rows from one snapshot, then adds indexes and keys. Stop keeps a
 //! checkpoint, and Resume goes on from it, after a restart too.
 
@@ -33,9 +36,9 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use tm_core::{ConnectionConfig, Driver, TableInfo, TableKind};
+use tm_core::{ConnectionConfig, Database, Driver, TableInfo, TableKind};
 use tm_migrate::{
-    Checkpoint, Options, Outcome, Phase, Plan, Run, Status, TableState,
+    Checkpoint, Options, Outcome, Phase, Plan, Run, Scans, Status, TableState,
     run::{self, TableProgress},
 };
 
@@ -87,6 +90,11 @@ pub struct MigrateTab {
     busy: Option<Busy>,
     /// The table being checked, its place and the count.
     checking: Arc<Mutex<(String, usize, usize)>>,
+    /// The scans of the database's tables so far.
+    scans: Arc<Mutex<Scans>>,
+    /// The MySQL connection while it checks the data, for Stop to cancel
+    /// the statement under way: a scan of a big table is one long one.
+    scanning: Arc<Mutex<Option<Arc<dyn Database>>>>,
     /// The plan of a run under way, as soon as it is made.
     planned: Arc<Mutex<Option<Arc<Plan>>>>,
     status: Arc<Mutex<Status>>,
@@ -106,9 +114,13 @@ pub struct MigrateTab {
 }
 
 impl Drop for MigrateTab {
-    /// Closing the tab stops a run between batches; its checkpoint stays.
+    /// Closing the tab stops a run between batches, and a check at once;
+    /// a run's checkpoint stays.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(source) = self.scanning.lock().unwrap().clone() {
+            std::thread::spawn(move || source.cancel());
+        }
     }
 }
 
@@ -160,6 +172,8 @@ impl MigrateTab {
             planned_for: None,
             busy: None,
             checking: Arc::default(),
+            scans: Arc::default(),
+            scanning: Arc::default(),
             planned: Arc::default(),
             status: Arc::default(),
             stop: Arc::default(),
@@ -305,6 +319,7 @@ impl MigrateTab {
         }
         let source = self.source.clone();
         let (stop, status, checking) = (self.stop.clone(), self.status.clone(), self.checking.clone());
+        let (scans, scanning) = (self.scans.clone(), self.scanning.clone());
         let shared_plan = self.planned.clone();
         let store = AppState::store(cx);
         let work = cx.background_spawn(async move {
@@ -322,8 +337,22 @@ impl MigrateTab {
                         let mut progress = |name: &str, n: usize, total: usize| {
                             *checking.lock().unwrap() = (name.to_string(), n, total);
                         };
-                        let plan = tm_migrate::prepare(source.as_ref(), target.as_ref(), &options, resuming, &mut progress)?;
-                        Arc::new(plan)
+                        let resume = resuming.then_some(&checkpoint);
+                        let mut known = scans.lock().unwrap().clone();
+                        *scanning.lock().unwrap() = Some(source.clone());
+                        let plan = tm_migrate::prepare(
+                            source.as_ref(),
+                            target.as_ref(),
+                            &options,
+                            resume,
+                            &mut known,
+                            &stop,
+                            &mut progress,
+                        );
+                        *scanning.lock().unwrap() = None;
+                        // Kept when stopped too: the next check goes on from there.
+                        *scans.lock().unwrap() = known;
+                        Arc::new(plan?)
                     }
                 };
                 planned = Some(plan.clone());
@@ -402,6 +431,7 @@ impl MigrateTab {
                 window.push_toast(Toast::success(format!("Migrated into {into}, schema {}.", self.schema_name(cx))), cx);
             }
             Ok(Some(Outcome::Stopped)) => self.ended = Some(Ended::Stopped),
+            Err(err) if err.is::<tm_migrate::Stopped>() => self.ended = Some(Ended::Stopped),
             Err(err) => {
                 let text: SharedString = super::error_text(&err).into();
                 if migrate && self.plan.is_some() {
@@ -417,6 +447,9 @@ impl MigrateTab {
 
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(source) = self.scanning.lock().unwrap().clone() {
+            cx.background_spawn(async move { source.cancel() }).detach();
+        }
         cx.notify();
     }
 
@@ -621,9 +654,23 @@ impl MigrateTab {
         };
         match self.busy {
             Some(Busy::Checking) => {
+                let stopping = self.stop.load(Ordering::SeqCst);
                 return row()
                     .child(Spinner::new().small().color(muted))
-                    .child(div().text_sm().child(self.checking_text()))
+                    .child(div().flex_1().min_w_0().text_sm().child(if stopping {
+                        "Stopping…".to_string()
+                    } else {
+                        self.checking_text()
+                    }))
+                    .child(
+                        Button::new("migrate-stop-check")
+                            .small()
+                            .outline()
+                            .icon(IconName::Square)
+                            .label("Stop")
+                            .disabled(stopping)
+                            .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                    )
                     .into_any_element();
             }
             Some(Busy::Migrating) => return self.render_running(cx).into_any_element(),
@@ -673,12 +720,12 @@ impl MigrateTab {
             Some(Ended::Stopped) | None => {}
         }
         let Some(plan) = &self.plan else {
-            return note(
-                IconName::Info,
-                muted,
-                "Check reads the database and shows what each table becomes, before anything is written.".into(),
-            )
-            .into_any_element();
+            let text = if matches!(self.ended, Some(Ended::Stopped)) {
+                "Stopped before anything was written. Check again to go on: the tables already read aren't read again."
+            } else {
+                "Check reads the database and shows what each table becomes, before anything is written."
+            };
+            return note(IconName::Info, muted, text.into()).into_any_element();
         };
         let blockers = plan.blockers().count();
         let warnings = plan.warnings().count();
@@ -746,7 +793,9 @@ impl MigrateTab {
             }
             None => (Duration::ZERO, 0.),
         };
-        let step = if self.stop.load(Ordering::SeqCst) {
+        let step = if self.stop.load(Ordering::SeqCst) && status.step.is_empty() {
+            "Stopping…".to_string()
+        } else if self.stop.load(Ordering::SeqCst) {
             "Stopping after this batch…".to_string()
         } else if status.step.is_empty() {
             self.checking_text()
