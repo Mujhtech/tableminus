@@ -81,3 +81,8 @@ zed-font-kit = { opt-level = 3 }
 etagere = { opt-level = 3 }
 image = { opt-level = 3 }
 png = { opt-level = 3 }
+
+# The symbol table: nothing reads it at run time (panics still say where),
+# and it's 32 MB of the app's 151.
+[profile.release]
+strip = true
