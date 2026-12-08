@@ -12,8 +12,7 @@ use gpui_kit::{
         h_flex,
         input::{Input, InputEvent, InputState},
         menu::{ContextMenuExt as _, PopupMenuItem},
-        select::{Select, SelectEvent, SelectState},
-        tab::{Tab, TabBar},
+        select::{Select, SelectEvent, SelectItem, SelectState},
         v_flex,
     },
     prelude::FluentBuilder as _,
@@ -116,6 +115,42 @@ fn file_driver(path: &str) -> Driver {
 
 type EngineSelect = SelectState<Vec<SharedString>>;
 
+/// A tag in the form's menu, beside the dot of its colour.
+#[derive(Clone)]
+struct TagItem {
+    tag: Tag,
+    color: Option<Hsla>,
+}
+
+impl TagItem {
+    fn row(&self) -> Div {
+        h_flex()
+            .gap_2()
+            .child(div().size(px(8.)).flex_shrink_0().rounded_full().when_some(self.color, |d, color| d.bg(color)))
+            .child(self.tag.label())
+    }
+}
+
+impl SelectItem for TagItem {
+    type Value = Tag;
+
+    fn title(&self) -> SharedString {
+        self.tag.label().into()
+    }
+
+    fn display_title(&self) -> Option<AnyElement> {
+        Some(self.row().into_any_element())
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.row()
+    }
+
+    fn value(&self) -> &Tag {
+        &self.tag
+    }
+}
+
 /// How the form takes one of the engine's settings.
 enum Control {
     Text(Entity<InputState>),
@@ -132,7 +167,7 @@ struct Form {
     base: ConnectionConfig,
     driver: Driver,
     engine: Entity<EngineSelect>,
-    tag: Tag,
+    tag: Entity<SelectState<Vec<TagItem>>>,
     use_ssh: bool,
     name: Entity<InputState>,
     group: Entity<InputState>,
@@ -140,6 +175,8 @@ struct Form {
     inputs: Vec<(FieldSpec, Control)>,
     /// Checkboxes (`Field::Flag`).
     flags: BTreeMap<&'static str, bool>,
+    /// The Advanced settings show.
+    advanced: bool,
     ssh_host: Entity<InputState>,
     ssh_port: Entity<InputState>,
     ssh_user: Entity<InputState>,
@@ -362,6 +399,9 @@ impl ConnectionsView {
                 }
             },
         );
+        let tags: Vec<TagItem> = Tag::ALL.map(|tag| TagItem { tag, color: tag_color(tag, cx) }).into();
+        let tag_ix = Tag::ALL.iter().position(|t| *t == config.tag).unwrap_or(0);
+        let tag = cx.new(|cx| SelectState::new(tags, Some(IndexPath::default().row(tag_ix)), window, cx));
         let mut field = |value: String, placeholder: &str| {
             let placeholder = placeholder.to_string();
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(value))
@@ -370,8 +410,12 @@ impl ConnectionsView {
             editing: existing.then_some(config.id),
             driver,
             engine,
-            tag: config.tag,
+            tag,
             use_ssh: config.ssh.is_some(),
+            // Open when one of them is set.
+            advanced: driver.fields().iter().any(|spec| {
+                spec.advanced && matches!(spec.field, Field::Option(key) if !config.option(key).is_empty())
+            }),
             name: field(config.name.clone(), "My database"),
             group: field(config.group.clone(), "None"),
             inputs,
@@ -461,7 +505,11 @@ impl ConnectionsView {
         if !name_typed {
             config.name.clear();
         }
+        let advanced = self.form.as_ref().is_some_and(|f| f.advanced);
         self.open_form(config, existing, window, cx);
+        if let Some(form) = &mut self.form {
+            form.advanced |= advanced;
+        }
     }
 
     fn form_config(&self, cx: &App) -> Option<ConnectionConfig> {
@@ -470,7 +518,7 @@ impl ConnectionsView {
         let mut config = ConnectionConfig {
             id: form.editing.unwrap_or(form.base.id),
             driver: form.driver,
-            tag: form.tag,
+            tag: form.tag.read(cx).selected_value().copied().unwrap_or_default(),
             group: text(&form.group),
             // Options belong to an engine; keep only this one's.
             options: BTreeMap::new(),
@@ -1115,7 +1163,8 @@ impl ConnectionsView {
             .id(id)
             .w(px(width))
             .max_h(relative(0.88))
-            .overflow_y_scroll()
+            // The content scrolls what it needs to: its buttons stay.
+            .overflow_hidden()
             .rounded(px(10.))
             .border_1()
             .border_color(cx.theme().border)
@@ -1280,7 +1329,8 @@ impl ConnectionsView {
         // Wide enough for the longest label ("Instant Client", "Auth
         // database") on one line.
         const LABEL_WIDTH: f32 = 104.;
-        let muted = cx.theme().muted_foreground;
+        let theme = cx.theme();
+        let (muted, border, fill) = (theme.muted_foreground, theme.border, theme.foreground.opacity(0.025));
         let label = move |text: &'static str| {
             div()
                 .w(px(LABEL_WIDTH))
@@ -1291,229 +1341,273 @@ impl ConnectionsView {
                 .text_color(muted)
                 .child(text)
         };
-        let row = |text: &'static str, input: &Entity<InputState>| {
-            h_flex()
-                .gap_3()
-                .child(label(text))
-                .child(div().flex_1().child(Input::new(input).small()))
+        let row = move |text: &'static str, control: AnyElement| {
+            h_flex().gap_3().child(label(text)).child(div().flex_1().min_w_0().child(control)).into_any_element()
         };
-        let tag_ix = Tag::ALL.iter().position(|t| *t == form.tag).unwrap_or(0);
+        // Rows in a rounded group, as Preferences shows its settings.
+        let group = move |rows: Vec<AnyElement>| {
+            v_flex()
+                .flex_shrink_0()
+                .gap_2()
+                .px_3()
+                .py_2p5()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(border)
+                .bg(fill)
+                .children(rows)
+        };
+        let heading = move |text: &'static str| div().px_1().text_xs().font_semibold().text_color(muted).child(text);
+        let caption = move |text: &'static str| div().px_1().text_xs().text_color(muted).child(text);
         let driver = form.driver;
         let tunnels = !driver.is_file_based() && !driver.is_cloud_api();
-        let hint = move |text: &'static str| {
-            div()
-                // Under the inputs: the label column and the row's gap.
-                .pl(px(LABEL_WIDTH + 12.))
-                .text_xs()
-                .text_color(muted)
-                .child(text)
+
+        // The engine's settings, the rarely changed ones apart. Host and
+        // port share a line, as do user and password.
+        let (mut main, mut advanced, mut tucked) = (Vec::new(), Vec::new(), Vec::new());
+        let mut ix = 0;
+        while ix < form.inputs.len() {
+            let (spec, control) = &form.inputs[ix];
+            let partner = form.inputs.get(ix + 1).filter(|(next, _)| {
+                matches!((spec.field, next.field), (Field::Host, Field::Port) | (Field::User, Field::Password))
+            });
+            let element = match partner {
+                Some((next, next_control)) => {
+                    let width = if next.field == Field::Port { 88. } else { 170. };
+                    h_flex()
+                        .gap_3()
+                        .child(label(spec.label))
+                        .child(div().flex_1().min_w_0().child(self.control(spec, control, cx)))
+                        .child(div().flex_shrink_0().text_sm().text_color(muted).child(next.label))
+                        .child(div().w(px(width)).flex_shrink_0().child(self.control(next, next_control, cx)))
+                        .into_any_element()
+                }
+                None => row(spec.label, self.control(spec, control, cx)),
+            };
+            if spec.advanced {
+                advanced.push(element);
+                tucked.push(spec.label);
+            } else {
+                main.push(element);
+            }
+            ix += if partner.is_some() { 2 } else { 1 };
+        }
+        for (key, on) in &form.flags {
+            let key = *key;
+            let text = driver
+                .fields()
+                .into_iter()
+                .find(|s| s.field == Field::Flag(key))
+                .map(|s| s.label)
+                .unwrap_or(key);
+            let checkbox = Checkbox::new(SharedString::from(format!("flag-{key}")))
+                .label(text)
+                .checked(*on)
+                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                    if let Some(form) = &mut this.form {
+                        form.flags.insert(key, *checked);
+                    }
+                    cx.notify();
+                }));
+            main.push(row("", checkbox.into_any_element()));
+        }
+        let hint = match driver {
+            Driver::Redis | Driver::Valkey => {
+                Some("Browse keys in the keys table; query tabs run Redis commands, one per line.")
+            }
+            Driver::Mongo => Some("Query tabs run shell calls such as db.users.find({ age: { $gt: 30 } })."),
+            Driver::BigQuery => Some(
+                "Without a key file, signs in as `gcloud auth login` did (or GOOGLE_APPLICATION_CREDENTIALS).",
+            ),
+            Driver::ClickHouse => Some("Connects over HTTP (port 8123, or 8443 with HTTPS)."),
+            Driver::Oracle => Some(
+                "Needs Oracle Instant Client (brew install instantclient-basic, or set its folder under Advanced).",
+            ),
+            Driver::SqlServer => Some("Azure SQL needs Encryption: Required."),
+            _ => None,
         };
 
-        v_flex()
-            .p_5()
+        let ssh = tunnels.then(|| {
+            let toggle = Checkbox::new("use-ssh")
+                .focus_ring(false)
+                .label("Connect over SSH")
+                .checked(form.use_ssh)
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    if let Some(form) = &mut this.form {
+                        form.use_ssh = *checked;
+                    }
+                    cx.notify();
+                }));
+            let mut rows = Vec::new();
+            if form.use_ssh {
+                rows.push(
+                    h_flex()
+                        .gap_3()
+                        .child(label("SSH host"))
+                        .child(div().flex_1().min_w_0().child(Input::new(&form.ssh_host).small()))
+                        .child(div().text_sm().text_color(muted).child("Port"))
+                        .child(div().w(px(88.)).flex_shrink_0().child(Input::new(&form.ssh_port).small()))
+                        .into_any_element(),
+                );
+                rows.push(row("SSH user", Input::new(&form.ssh_user).small().into_any_element()));
+                rows.push(row("Key file", self.path_input(&form.ssh_key, "browse-ssh-key", false, cx)));
+                rows.push(row("SSH password", Input::new(&form.ssh_password).small().into_any_element()));
+            }
+            v_flex().flex_shrink_0().gap_1p5().child(div().px_1().child(toggle)).when(form.use_ssh, |d| {
+                d.child(group(rows)).child(caption(
+                    "Uses your ssh config, agent and known hosts. Host and port above are as seen from the SSH \
+                     server. The password is kept in the keychain.",
+                ))
+            })
+        });
+
+        let advanced = (!advanced.is_empty()).then(|| {
+            let open = form.advanced;
+            v_flex()
+                .flex_shrink_0()
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("advanced")
+                                .ghost()
+                                .xsmall()
+                                .icon(if open { IconName::ChevronDown } else { IconName::ChevronRight })
+                                .label("Advanced")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(form) = &mut this.form {
+                                        form.advanced = !form.advanced;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        // What it holds, while it is closed.
+                        .when(!open, |d| {
+                            d.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(tucked.join(", ")),
+                            )
+                        }),
+                )
+                .when(open, |d| d.child(group(advanced)))
+        });
+
+        let header = h_flex()
+            .flex_shrink_0()
             .gap_2p5()
+            .px_5()
+            .pt_5()
+            .pb_3()
+            .child(driver_badge(driver, 28., cx))
             .child(
-                h_flex()
-                    .gap_2p5()
-                    .mb_1()
-                    .child(driver_badge(driver, 28., cx))
-                    .child(div().text_base().font_semibold().child(format!(
-                        "{} {} connection",
-                        if form.editing.is_some() { "Edit" } else { "New" },
-                        driver.label()
-                    ))),
+                div()
+                    .flex_1()
+                    .text_base()
+                    .font_semibold()
+                    .child(if form.editing.is_some() { "Edit connection" } else { "New connection" }),
             )
             .child(
+                div()
+                    .w(px(180.))
+                    .child(Select::new(&form.engine).small().menu_max_h(px(380.)).accessibility_label("Engine")),
+            );
+
+        let body = v_flex()
+            .id("form-body")
+            .flex_shrink_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .px_5()
+            .pb_4()
+            .gap_4()
+            .child(group(vec![
+                row("Name", Input::new(&form.name).small().into_any_element()),
+                // The tag in the colour the window and the list show it in.
                 h_flex()
                     .gap_3()
-                    .child(label("Engine"))
-                    .child(div().flex_1().child(Select::new(&form.engine).small().menu_max_h(px(380.)))),
-            )
-            .child(row("Name", &form.name))
-            .child(
-                h_flex().gap_3().child(label("Tag")).child(
-                    // Six choices: the macOS small control size fits them
-                    // in the field's width.
-                    TabBar::new("tag")
-                        .segmented()
-                        .xsmall()
-                        .children(Tag::ALL.into_iter().map(|tag| Tab::new().label(tag.label())))
-                        .selected_index(tag_ix)
-                        .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                            if let Some(form) = &mut this.form {
-                                form.tag = Tag::ALL[*ix];
-                            }
-                            cx.notify();
-                        })),
-                ),
-            )
-            .child(row("Group", &form.group))
-            .children({
-                // Host and port share a line, as do user and password.
-                let mut rows: Vec<AnyElement> = Vec::new();
-                let mut ix = 0;
-                while ix < form.inputs.len() {
-                    let (spec, control) = &form.inputs[ix];
-                    let partner = form.inputs.get(ix + 1).filter(|(next, _)| {
-                        matches!((spec.field, next.field), (Field::Host, Field::Port) | (Field::User, Field::Password))
-                    });
-                    rows.push(match partner {
-                        Some((next, next_control)) => {
-                            let width = if next.field == Field::Port { 88. } else { 170. };
-                            h_flex()
-                                .gap_3()
-                                .child(label(spec.label))
-                                .child(div().flex_1().child(self.control(spec, control, cx)))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(next.label),
-                                )
-                                .child(div().w(px(width)).flex_shrink_0().child(self.control(next, next_control, cx)))
-                                .into_any_element()
-                        }
-                        None => h_flex()
-                            .gap_3()
-                            .child(label(spec.label))
-                            .child(div().flex_1().child(self.control(spec, control, cx)))
-                            .into_any_element(),
-                    });
-                    ix += if partner.is_some() { 2 } else { 1 };
-                }
-                rows
-            })
-            .children(form.flags.iter().map(|(key, on)| {
-                let key = *key;
-                let text = driver
-                    .fields()
-                    .into_iter()
-                    .find(|s| s.field == Field::Flag(key))
-                    .map(|s| s.label)
-                    .unwrap_or(key);
-                h_flex().gap_3().child(label("")).child(
-                    Checkbox::new(SharedString::from(format!("flag-{key}")))
-                        .label(text)
-                        .checked(*on)
-                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                            if let Some(form) = &mut this.form {
-                                form.flags.insert(key, *checked);
-                            }
-                            cx.notify();
-                        })),
-                )
-            }))
-            .map(|d| match driver {
-                Driver::Redis | Driver::Valkey => {
-                    d.child(hint("Browse keys in the keys table; query tabs run Redis commands, one per line."))
-                }
-                Driver::Mongo => d.child(hint(
-                    "Query tabs run shell calls such as db.users.find({ age: { $gt: 30 } }).",
-                )),
-                Driver::BigQuery => d.child(hint(
-                    "Without a key file, signs in as `gcloud auth login` did (or GOOGLE_APPLICATION_CREDENTIALS).",
-                )),
-                Driver::ClickHouse => d.child(hint("Connects over HTTP (port 8123, or 8443 with HTTPS).")),
-                Driver::Oracle => d.child(hint(
-                    "Needs Oracle Instant Client (brew install instantclient-basic, or set its folder above).",
-                )),
-                Driver::SqlServer => d.child(hint("Azure SQL needs Encrypt: required.")),
-                _ => d,
-            })
-            .when(tunnels, |d| {
-                d.child(
-                    h_flex().gap_3().child(label("")).child(
-                        Checkbox::new("use-ssh").focus_ring(false)
-                            .label("Connect over SSH")
-                            .checked(form.use_ssh)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                if let Some(form) = &mut this.form {
-                                    form.use_ssh = *checked;
-                                }
-                                cx.notify();
-                            })),
-                    ),
-                )
-                .when(form.use_ssh, |d| {
-                    d.child(
-                        h_flex()
-                            .gap_3()
-                            .child(label("SSH host"))
-                            .child(div().flex_1().child(Input::new(&form.ssh_host).small()))
-                            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Port"))
-                            .child(div().w(px(88.)).child(Input::new(&form.ssh_port).small())),
-                    )
-                        .child(row("SSH user", &form.ssh_user))
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .child(label("Key file"))
-                                .child(div().flex_1().child(self.path_input(&form.ssh_key, "browse-ssh-key", false, cx))),
-                        )
-                        .child(row("SSH password", &form.ssh_password))
-                        .child(hint(
-                            "Uses your ssh config, agent and known hosts. Host and port above are as seen from the SSH server. \
-                             The password is kept in the keychain.",
-                        ))
-                })
-            })
-            .when_some(self.status.clone(), |d, (ok, message)| {
-                let message = super::toast::sentence(message);
-                d.child(
-                    div()
-                        .p_2()
-                        .rounded(px(6.))
-                        .text_sm()
-                        .bg(if ok {
-                            cx.theme().success.opacity(0.12)
-                        } else {
-                            cx.theme().danger.opacity(0.12)
-                        })
-                        .text_color(if ok {
-                            cx.theme().success
-                        } else {
-                            cx.theme().danger
-                        })
-                        .child(message),
-                )
-            })
-            .child(
-                h_flex()
-                    .mt_2()
-                    .gap_2()
-                    .justify_end()
-                    .child(div().flex_1())
+                    .child(label("Tag"))
                     .child(
-                        Button::new("cancel")
-                            .ghost()
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.form = None;
-                                this.status = None;
-                                cx.notify();
-                            })),
+                        div()
+                            .w(px(170.))
+                            .flex_shrink_0()
+                            .child(Select::new(&form.tag).small().accessibility_label("Tag")),
                     )
-                    .child(Button::new("test").label("Test").loading(self.connecting.is_some() && self.testing).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            if let Some(config) = this.form_config(cx) {
-                                this.connect(config, true, cx);
-                            }
-                        },
-                    )))
-                    .child(Button::new("save").label("Save").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.save_form(cx);
-                        },
-                    )))
-                    .child(
-                        Button::new("connect")
-                            .primary()
-                            .label("Connect")
-                            .loading(self.connecting.is_some() && !self.testing)
-                            .on_click(cx.listener(|this, _, _, cx| this.connect_form(cx))),
-                    ),
+                    .child(div().flex_shrink_0().text_sm().text_color(muted).child("Group"))
+                    .child(div().flex_1().min_w_0().child(Input::new(&form.group).small()))
+                    .into_any_element(),
+            ]))
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .gap_1p5()
+                    .child(heading("Connection"))
+                    .child(group(main))
+                    .when_some(hint, |d, hint| d.child(caption(hint))),
             )
+            .children(ssh)
+            .children(advanced);
+
+        let status = self.status.clone().map(|(ok, message)| {
+            let color = if ok { cx.theme().success } else { cx.theme().danger };
+            div()
+                .flex_shrink_0()
+                .mx_5()
+                .mb_3()
+                .p_2()
+                .rounded(px(6.))
+                .text_sm()
+                .bg(color.opacity(0.12))
+                .text_color(color)
+                .child(super::toast::sentence(message))
+        });
+
+        // Test stands apart from the buttons that finish the sheet.
+        let footer = h_flex()
+            .flex_shrink_0()
+            .gap_2()
+            .px_5()
+            .py_3()
+            .border_t_1()
+            .border_color(border)
+            .child(Button::new("test").label("Test").loading(self.connecting.is_some() && self.testing).on_click(
+                cx.listener(|this, _, _, cx| {
+                    if let Some(config) = this.form_config(cx) {
+                        this.connect(config, true, cx);
+                    }
+                }),
+            ))
+            .child(div().flex_1())
+            .child(Button::new("cancel").ghost().label("Cancel").on_click(cx.listener(|this, _, _, cx| {
+                this.form = None;
+                this.status = None;
+                cx.notify();
+            })))
+            .child(Button::new("save").label("Save").on_click(cx.listener(|this, _, _, cx| {
+                this.save_form(cx);
+            })))
+            .child(
+                Button::new("connect")
+                    .primary()
+                    .label("Connect")
+                    .loading(self.connecting.is_some() && !self.testing)
+                    .on_click(cx.listener(|this, _, _, cx| this.connect_form(cx))),
+            );
+
+        v_flex()
+            .flex_shrink_1()
+            .min_h(px(0.))
+            .child(header)
+            .child(body)
+            .children(status)
+            .child(footer)
     }
 }
 
