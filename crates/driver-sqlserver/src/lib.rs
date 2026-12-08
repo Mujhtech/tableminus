@@ -586,6 +586,20 @@ impl Database for SqlServer {
     }
 }
 
+/// What the server said, where `err` is a refusal from it: without the
+/// driver's `Token error: '…' on server … (code: 208, state: 1, class: 16)`.
+pub fn server_error(err: &(dyn std::error::Error + 'static)) -> Option<tm_core::ServerError> {
+    let said = match err.downcast_ref::<tiberius::error::Error>() {
+        Some(tiberius::error::Error::Server(said)) => said,
+        _ => err.downcast_ref::<tiberius::error::TokenError>()?,
+    };
+    Some(tm_core::ServerError {
+        message: said.message().to_string(),
+        code: Some(said.code().to_string()),
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

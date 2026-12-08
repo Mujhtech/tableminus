@@ -17,8 +17,8 @@ use std::{
 use anyhow::{Result, bail};
 use serde_json::Value as Json;
 use tm_core::{
-    ColumnInfo, ConnectionConfig, Database, Dialect, IndexInfo, ObjectInfo, ObjectKind, QueryResult, TableInfo,
-    TableKind, TableStats, Value,
+    ColumnInfo, ConnectionConfig, Database, Dialect, IndexInfo, ObjectInfo, ObjectKind, QueryResult, ServerError,
+    TableInfo, TableKind, TableStats, Value,
 };
 use tm_http::{Http, encode, truncate};
 
@@ -106,7 +106,7 @@ impl ClickHouse {
         *self.running.lock().unwrap() = None;
         let response = response?;
         if !response.ok() {
-            bail!("{}", truncate(response.text.trim(), 2000));
+            return Err(ServerError::from_clickhouse(truncate(response.text.trim(), 2000)).into());
         }
         let mut result = parse(&response.text, response.header("x-clickhouse-summary"))?;
         result.elapsed = started.elapsed();
@@ -434,7 +434,7 @@ impl Database for ClickHouse {
             &format!("KILL QUERY WHERE query_id = {} ASYNC", Dialect::ClickHouse.quote_str(&id)),
         )?;
         if !response.ok() {
-            bail!("{}", truncate(response.text.trim(), 500));
+            return Err(ServerError::from_clickhouse(truncate(response.text.trim(), 500)).into());
         }
         Ok(())
     }

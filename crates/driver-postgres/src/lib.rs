@@ -662,6 +662,22 @@ impl Database for Postgres {
     }
 }
 
+/// What the server said, where `err` is a refusal from it: without the
+/// driver's `db error: ERROR:` before it.
+pub fn server_error(err: &(dyn std::error::Error + 'static)) -> Option<tm_core::ServerError> {
+    let said = match err.downcast_ref::<postgres::Error>() {
+        Some(err) => err.as_db_error()?,
+        None => err.downcast_ref::<postgres::error::DbError>()?,
+    };
+    Some(tm_core::ServerError {
+        message: said.message().to_string(),
+        code: None,
+        state: Some(said.code().code().to_string()),
+        detail: said.detail().map(str::to_string),
+        hint: said.hint().map(str::to_string),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

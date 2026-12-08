@@ -330,9 +330,37 @@ impl Database for Sqlite {
     }
 }
 
+/// What SQLite said, where `err` is its refusal: without the driver's
+/// "Error code 1: SQL logic error" after it.
+pub fn server_error(err: &(dyn std::error::Error + 'static)) -> Option<tm_core::ServerError> {
+    let rusqlite::Error::SqliteFailure(code, Some(message)) = err.downcast_ref::<rusqlite::Error>()? else {
+        return None;
+    };
+    Some(tm_core::ServerError {
+        message: message.clone(),
+        // Every mistake in a statement is 1 (SQLITE_ERROR); the others say
+        // more, as 2067 (SQLITE_CONSTRAINT_UNIQUE).
+        code: (code.extended_code != 1).then(|| code.extended_code.to_string()),
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlites_refusals_read_as_it_said_them() {
+        let conn = Connection::open_in_memory().unwrap();
+        let err = anyhow::Error::new(conn.prepare("SELECT * FROM nope").unwrap_err());
+        let said = err.chain().find_map(server_error).expect("SQLite's error");
+        assert_eq!((said.message.as_str(), said.code), ("no such table: nope", None));
+
+        conn.execute_batch("CREATE TABLE t (k TEXT UNIQUE); INSERT INTO t VALUES ('a')").unwrap();
+        let err = anyhow::Error::new(conn.execute("INSERT INTO t VALUES ('a')", []).unwrap_err());
+        let said = err.chain().find_map(server_error).expect("SQLite's error");
+        assert_eq!((said.message.as_str(), said.code.as_deref()), ("UNIQUE constraint failed: t.k", Some("2067")));
+    }
 
     fn db() -> Sqlite {
         let db = Sqlite::in_memory().unwrap();

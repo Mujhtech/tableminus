@@ -93,14 +93,58 @@ pub fn plural(n: usize) -> &'static str {
 /// cause whose message the error before it already includes (as many
 /// drivers' errors do), which would read twice.
 pub fn error_text(err: &anyhow::Error) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for cause in err.chain() {
-        let text = cause.to_string();
-        if !parts.last().is_some_and(|last| last.contains(&text)) {
-            parts.push(text);
+    ErrorReport::new(err).message
+}
+
+/// An error as shown: its text, and what the server said where one
+/// refused the request.
+#[derive(Clone, Debug, Default)]
+pub struct ErrorReport {
+    /// The error and its causes on one line, a server's part in its own
+    /// words: "connecting to MySQL: Access denied for user …", not
+    /// "MySqlError { ERROR 1045 (28000): Access denied … }".
+    pub message: String,
+    /// The server's error, for its codes, detail and hint.
+    pub server: Option<tm_core::ServerError>,
+}
+
+impl ErrorReport {
+    pub fn new(err: &anyhow::Error) -> Self {
+        let mut parts: Vec<String> = Vec::new();
+        let mut server = None;
+        for cause in err.chain() {
+            // It says all its causes would.
+            if let Some(said) = tm_connect::server_error(cause) {
+                parts.push(said.message.clone());
+                server = Some(said);
+                break;
+            }
+            let text = cause.to_string();
+            if !parts.last().is_some_and(|last| last.contains(&text)) {
+                parts.push(text);
+            }
+        }
+        Self { message: parts.join(": "), server }
+    }
+
+    /// The codes the server gave: "Error 1146 · SQLSTATE 42S02".
+    pub fn codes(&self) -> Option<String> {
+        self.server.as_ref()?.codes()
+    }
+
+    /// All of it, for copying or asking about: with the codes, detail and
+    /// hint.
+    pub fn full_text(&self) -> String {
+        match &self.server {
+            Some(server) => tm_core::ServerError { message: self.message.clone(), ..server.clone() }.full_text(),
+            None => self.message.clone(),
         }
     }
-    parts.join(": ")
+}
+
+/// An error for the console's list: all it says, on as few lines.
+pub fn console_error_text(err: &anyhow::Error) -> String {
+    ErrorReport::new(err).full_text()
 }
 
 thread_local! {
@@ -682,7 +726,7 @@ impl Render for AppView {
 
 #[cfg(test)]
 mod tests {
-    use super::error_text;
+    use super::{ErrorReport, error_text};
 
     #[test]
     fn error_text_drops_repeated_causes() {
@@ -691,5 +735,22 @@ mod tests {
         assert_eq!(error_text(&wrapped), "connecting: Connection refused (os error 61)");
         let plain = anyhow::anyhow!("no such table").context("loading orders");
         assert_eq!(error_text(&plain), "loading orders: no such table");
+    }
+
+    #[test]
+    fn a_servers_error_shows_its_words_and_codes_apart() {
+        let said = tm_core::ServerError {
+            message: "Table 'shop.user' doesn't exist".into(),
+            code: Some("1146".into()),
+            state: Some("42S02".into()),
+            ..Default::default()
+        };
+        let report = ErrorReport::new(&anyhow::Error::new(said).context("loading rows"));
+        assert_eq!(report.message, "loading rows: Table 'shop.user' doesn't exist");
+        assert_eq!(report.codes().as_deref(), Some("Error 1146 · SQLSTATE 42S02"));
+        assert_eq!(report.full_text(), "loading rows: Table 'shop.user' doesn't exist (Error 1146 · SQLSTATE 42S02)");
+        let plain = ErrorReport::new(&anyhow::anyhow!("no such table: user"));
+        assert_eq!((plain.message.as_str(), plain.codes()), ("no such table: user", None));
+        assert_eq!(plain.full_text(), "no such table: user");
     }
 }

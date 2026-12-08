@@ -169,11 +169,19 @@ pub fn redact_passwords(sql: &str) -> String {
 pub struct Logged {
     db: Arc<dyn Database>,
     console: Console,
+    describe: fn(&anyhow::Error) -> String,
 }
 
 impl Logged {
     pub fn new(db: Arc<dyn Database>, console: Console) -> Self {
-        Self { db, console }
+        Self { db, console, describe: |err| format!("{err:#}") }
+    }
+
+    /// Errors logged as `describe` puts them, not as their chain's `{:#}`
+    /// (which writes a driver's wrapping around what a server said).
+    pub fn describe_errors(mut self, describe: fn(&anyhow::Error) -> String) -> Self {
+        self.describe = describe;
+        self
     }
 
     fn log<T>(&self, text: impl FnOnce() -> String, run: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -186,7 +194,7 @@ impl Logged {
             at: SystemTime::now(),
             text: text(),
             elapsed: started.elapsed(),
-            error: result.as_ref().err().map(|e| format!("{e:#}")),
+            error: result.as_ref().err().map(self.describe),
         });
         result
     }

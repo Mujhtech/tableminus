@@ -474,7 +474,8 @@ impl Workspace {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         let mut subscriptions = vec![cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())];
         let console = Console::default();
-        let db: Arc<dyn Database> = Arc::new(Logged::new(link.clone(), console.clone()));
+        let db: Arc<dyn Database> =
+            Arc::new(Logged::new(link.clone(), console.clone()).describe_errors(super::console_error_text));
         // Redis commands and MongoDB calls aren't coloured as SQL.
         let sql = !matches!(config.driver.dialect(), tm_core::Dialect::Redis | tm_core::Dialect::Mongo);
         let console_panel = cx.new(|cx| ConsolePanel::new(console.clone(), sql, window, cx));

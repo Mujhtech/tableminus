@@ -35,6 +35,7 @@ use tm_export::Format;
 use tm_store::{CompleteKey, EditorSettings, Favorite, HistoryEntry};
 
 use super::{
+    ErrorReport,
     actions::*,
     completion::{SharedSchema, SqlCompletions},
     export::{self, ExportSource},
@@ -65,7 +66,7 @@ struct ResultView {
 
 /// A statement of a run, and its result and whether rows past the limit
 /// were left, or the error.
-type Outcome = (String, Result<(QueryResult, bool), String>);
+type Outcome = (String, Result<(QueryResult, bool), ErrorReport>);
 
 /// The statement that failed in the last run, shown where results go.
 #[derive(Clone)]
@@ -73,7 +74,7 @@ struct Failure {
     /// "Query failed", or "Statement 2 of 3 failed".
     title: SharedString,
     statement: String,
-    message: String,
+    error: ErrorReport,
 }
 
 pub struct QueryTab {
@@ -376,8 +377,8 @@ impl QueryTab {
 
     /// Fix with AI: the statement that failed, and the error.
     fn ask_fix(&mut self, cx: &mut Context<Self>) {
-        if let Some(Failure { statement: query, message: error, .. }) = self.failure.clone() {
-            cx.emit(QueryTabEvent::Ask(super::assistant::Ask::Fix { query, error }));
+        if let Some(Failure { statement: query, error, .. }) = self.failure.clone() {
+            cx.emit(QueryTabEvent::Ask(super::assistant::Ask::Fix { query, error: error.full_text() }));
         }
     }
 
@@ -539,7 +540,7 @@ impl QueryTab {
                     Some(limit) => db.execute_limited(&statement, limit),
                     None => db.execute(&statement).map(|result| (result, false)),
                 };
-                let result = result.map_err(|e| super::error_text(&e));
+                let result = result.map_err(|e| ErrorReport::new(&e));
                 let failed = result.is_err();
                 outcomes.push((statement, result));
                 // Stop at the first error, like TablePlus.
@@ -568,7 +569,8 @@ impl QueryTab {
                 // Say why it stopped, before what the server said.
                 if std::mem::take(&mut this.timed_out) {
                     if let Some((_, Err(err))) = outcomes.last_mut() {
-                        *err = format!("Stopped after {timeout} seconds, the query timeout in Preferences. {err}");
+                        err.message =
+                            format!("Stopped after {timeout} seconds, the query timeout in Preferences. {}", err.message);
                     }
                 }
                 this.show_outcomes(outcomes, elapsed, Some(run), window, cx);
@@ -612,12 +614,12 @@ impl QueryTab {
                     });
                 }
                 Ok((result, _)) => affected += result.affected.unwrap_or(0),
-                Err(message) => {
+                Err(error) => {
                     let title = match statements {
                         1 => "Query failed".to_string(),
                         n => format!("Statement {} of {n} failed", ix + 1),
                     };
-                    self.failure = Some(Failure { title: title.into(), statement: statement.trim().to_string(), message });
+                    self.failure = Some(Failure { title: title.into(), statement: statement.trim().to_string(), error });
                 }
             }
         }
@@ -666,7 +668,7 @@ impl QueryTab {
         let db = self.db.clone();
         let task = cx.background_spawn(async move {
             let started = Instant::now();
-            let result = db.explain(&sql).map_err(|e| super::error_text(&e));
+            let result = db.explain(&sql).map_err(|e| ErrorReport::new(&e));
             let plan = result.as_ref().ok().map(|result| (sql.clone(), plan_text(result)));
             let outcome = (format!("EXPLAIN {sql}"), result.map(|result| (result, false)));
             (vec![outcome], started.elapsed(), plan)
@@ -834,8 +836,11 @@ impl QueryTab {
                 .tooltip("Ask the assistant why it failed, and for a query that works")
                 .on_click(cx.listener(|this, _, _, cx| this.ask_fix(cx)))
         });
+        let error = &failure.error;
+        let codes = error.codes();
         if self.active_grid().is_some() {
-            let message: SharedString = failure.message.split_whitespace().collect::<Vec<_>>().join(" ").into();
+            let message: SharedString = error.message.split_whitespace().collect::<Vec<_>>().join(" ").into();
+            let full: SharedString = error.full_text().into();
             return h_flex()
                 .id("failure")
                 .flex_shrink_0()
@@ -848,12 +853,28 @@ impl QueryTab {
                 .text_xs()
                 .child(Icon::new(IconName::CircleX).xsmall().text_color(danger))
                 .child(div().flex_shrink_0().font_semibold().text_color(danger).child(failure.title.clone()))
-                .child(div().flex_1().min_w_0().truncate().child(message.clone()))
-                .tooltip(move |window, cx| Tooltip::new(message.clone()).build(window, cx))
+                .child(div().flex_1().min_w_0().truncate().child(message))
+                .when_some(codes, |d, codes| {
+                    d.child(div().flex_shrink_0().font_family(mono.clone()).text_color(muted).child(codes))
+                })
+                .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
                 .children(fix.map(|button| button.ghost().xsmall()))
                 .into_any_element();
         }
-        let message = failure.message.clone();
+        let copied = error.full_text();
+        let server = error.server.clone().unwrap_or_default();
+        // A message of several lines may point at its statement with a
+        // caret (DuckDB's), which lines up only in a fixed width.
+        let fixed = error.message.contains('\n');
+        // Detail and Hint, as Postgres gives them.
+        let note = |label: &'static str, text: String| {
+            h_flex()
+                .items_start()
+                .gap_2()
+                .text_sm()
+                .child(div().w(px(44.)).flex_shrink_0().text_color(muted).child(label))
+                .child(div().flex_1().min_w_0().child(text))
+        };
         v_flex()
             .id("failure")
             .size_full()
@@ -868,17 +889,21 @@ impl QueryTab {
                     .child(div().text_sm().font_semibold().child(failure.title.clone())),
             )
             .child(
-                div()
+                v_flex()
                     .px_3()
                     .py_2()
+                    .gap_1()
                     .rounded(px(6.))
                     .border_1()
                     .border_color(danger.opacity(0.3))
                     .bg(danger.opacity(0.06))
-                    .font_family(mono.clone())
-                    .text_sm()
-                    .child(failure.message.clone()),
+                    .child(div().text_sm().when(fixed, |d| d.font_family(mono.clone())).child(error.message.clone()))
+                    .when_some(codes, |d, codes| {
+                        d.child(div().text_xs().font_family(mono.clone()).text_color(muted).child(codes))
+                    }),
             )
+            .when_some(server.detail, |d, detail| d.child(note("Detail", detail)))
+            .when_some(server.hint, |d, hint| d.child(note("Hint", hint)))
             .child(
                 h_flex()
                     .gap_1p5()
@@ -905,7 +930,7 @@ impl QueryTab {
                             .icon(IconName::Copy)
                             .label("Copy Error")
                             .on_click(cx.listener(move |_, _, window, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(message.clone()));
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
                                 window.push_toast(Toast::success("Copied the error"), cx);
                             })),
                     ),

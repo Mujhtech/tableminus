@@ -178,6 +178,29 @@ fn open(config: &ConnectionConfig) -> Result<Arc<dyn Database>> {
     }
 }
 
+/// What the server said, where `err` (one link of an error's chain) is a
+/// driver's report of a server refusing a request.
+pub fn server_error(err: &(dyn std::error::Error + 'static)) -> Option<tm_core::ServerError> {
+    if let Some(said) = err.downcast_ref::<tm_core::ServerError>() {
+        return Some(said.clone().trimmed());
+    }
+    let readers: &[fn(&(dyn std::error::Error + 'static)) -> Option<tm_core::ServerError>] = &[
+        #[cfg(feature = "sqlite")]
+        tm_driver_sqlite::server_error,
+        #[cfg(feature = "duckdb")]
+        tm_driver_duckdb::server_error,
+        #[cfg(feature = "mysql")]
+        tm_driver_mysql::server_error,
+        #[cfg(feature = "postgres")]
+        tm_driver_postgres::server_error,
+        #[cfg(feature = "sqlserver")]
+        tm_driver_sqlserver::server_error,
+        #[cfg(feature = "redis")]
+        tm_driver_redis::server_error,
+    ];
+    readers.iter().find_map(|read| read(err)).map(tm_core::ServerError::trimmed)
+}
+
 fn remote_host(config: &ConnectionConfig) -> &str {
     if config.host.is_empty() {
         "127.0.0.1"

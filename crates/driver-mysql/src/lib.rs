@@ -476,9 +476,38 @@ impl Database for Mysql {
     }
 }
 
+/// What the server said, where `err` is a refusal from it: without the
+/// driver's `MySqlError { ERROR 1146 (42S02): … }` around it.
+pub fn server_error(err: &(dyn std::error::Error + 'static)) -> Option<tm_core::ServerError> {
+    let said = match err.downcast_ref::<mysql::Error>() {
+        Some(mysql::Error::MySqlError(said)) => said,
+        _ => err.downcast_ref::<mysql::MySqlError>()?,
+    };
+    Some(tm_core::ServerError {
+        message: said.message.clone(),
+        code: Some(said.code.to_string()),
+        state: Some(said.state.clone()),
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_servers_error_loses_the_drivers_wrapping() {
+        let said = mysql::MySqlError {
+            state: "42S02".into(),
+            message: "Table 'shop.user' doesn't exist".into(),
+            code: 1146,
+        };
+        let err = anyhow::Error::new(mysql::Error::MySqlError(said)).context("loading rows");
+        let said = err.chain().find_map(server_error).expect("a server's error");
+        assert_eq!(said.message, "Table 'shop.user' doesn't exist");
+        assert_eq!(said.codes().as_deref(), Some("Error 1146 · SQLSTATE 42S02"));
+        assert!(err.chain().next().and_then(server_error).is_none());
+    }
 
     /// Runs against a real server when `TM_TEST_MYSQL` holds a URL such as
     /// `mysql://root:secret@127.0.0.1:3306/test`.

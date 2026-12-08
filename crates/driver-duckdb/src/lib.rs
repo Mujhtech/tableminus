@@ -492,6 +492,15 @@ impl Database for DuckDb {
     }
 }
 
+/// What DuckDB said, where `err` is its refusal: without the driver's
+/// "Error code 1: …" after it.
+pub fn server_error(err: &(dyn std::error::Error + 'static)) -> Option<tm_core::ServerError> {
+    let duckdb::Error::DuckDBFailure(_, Some(message)) = err.downcast_ref::<duckdb::Error>()? else {
+        return None;
+    };
+    Some(tm_core::ServerError::new(message.clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

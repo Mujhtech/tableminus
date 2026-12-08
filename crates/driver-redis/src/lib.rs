@@ -314,7 +314,11 @@ impl Database for Redis {
             let done = |reason: String| {
                 anyhow::anyhow!("{statement}: {reason} ({ix} of {} commands had already run)", statements.len())
             };
-            let reply: Reply = redis::cmd(name).arg(rest).query(&mut *conn).map_err(|e| done(e.to_string()))?;
+            // As redis-cli puts it: `WRONGTYPE Operation against a key …`.
+            let reply: Reply = redis::cmd(name).arg(rest).query(&mut *conn).map_err(|e| match server_error(&e) {
+                Some(said) => done(format!("{} {said}", said.code.as_deref().unwrap_or_default())),
+                None => done(e.to_string()),
+            })?;
             match (name.to_ascii_uppercase().as_str(), &reply) {
                 ("SET", Reply::Nil) => return Err(done(format!("key {} already exists", rest[0]))),
                 ("RENAMENX", Reply::Int(0)) => return Err(done(format!("key {} already exists", rest[1]))),
@@ -456,9 +460,34 @@ impl Database for Redis {
     }
 }
 
+/// What the server said, where `err` is a refusal from it: `ERR unknown
+/// command 'FOO'` as its code and message, not the driver's
+/// `ResponseError: unknown command 'FOO'`.
+pub fn server_error(err: &(dyn std::error::Error + 'static)) -> Option<tm_core::ServerError> {
+    let err = err.downcast_ref::<redis::RedisError>()?;
+    if !matches!(err.kind(), redis::ErrorKind::Server(_) | redis::ErrorKind::Extension) {
+        return None;
+    }
+    let code = err.code()?;
+    Some(tm_core::ServerError {
+        message: err.detail().unwrap_or(code).to_string(),
+        code: Some(code.to_string()),
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_servers_error_reads_as_it_said_it() {
+        let said = redis::make_extension_error("WRONGTYPE".into(), Some("Operation against a key".into()));
+        let err = anyhow::Error::new(said);
+        let said = err.chain().find_map(server_error).expect("a server's error");
+        assert_eq!((said.message.as_str(), said.code.as_deref()), ("Operation against a key", Some("WRONGTYPE")));
+        assert!(server_error(&*anyhow::anyhow!("not one")).is_none());
+    }
 
     #[test]
     fn parses_command_lines() {
