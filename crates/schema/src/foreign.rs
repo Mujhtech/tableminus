@@ -102,7 +102,7 @@ pub fn drop_foreign_key(
     }
 }
 
-fn no_ddl() -> SchemaError {
+pub(crate) fn no_ddl() -> SchemaError {
     SchemaError("SQLite makes the table again, from its CREATE TABLE, which wasn't read".into())
 }
 
@@ -137,7 +137,7 @@ fn references(d: Dialect, fk: &ForeignKey) -> Result<String, SchemaError> {
 /// The rebuild: `create` (the edited `CREATE TABLE`) under a new name, the
 /// rows copied, the old table dropped and the new one renamed, its indexes
 /// and triggers made again (dropping a table drops them).
-fn sqlite_rebuild(
+pub(crate) fn sqlite_rebuild(
     table: &TableInfo,
     create: &str,
     indexes: &[String],
@@ -167,7 +167,7 @@ fn sqlite_rebuild(
 }
 
 /// `create` with `key` after its last column or constraint.
-fn with_key(create: &str, key: &str) -> Result<String, SchemaError> {
+pub(crate) fn with_key(create: &str, key: &str) -> Result<String, SchemaError> {
     let body = body(create)?;
     let last = body.items.last().ok_or_else(|| SchemaError("the CREATE TABLE has no columns".into()))?;
     let at = last.end;

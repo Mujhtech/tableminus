@@ -122,6 +122,7 @@ Status: `[x]` done · `[~]` partial · `[ ]` not started
 - [x] Column comments: shown and edited in the structure and New Table, on Postgres, MySQL, DuckDB, ClickHouse, SQL Server, Oracle, Snowflake and BigQuery (tested live on DuckDB)
 - [x] Create, drop and truncate tables (sidebar menu, New Table dialog); rename and duplicate them, rows and indexes included
 - [x] Add and drop foreign keys (SQLite by rebuilding the table)
+- [x] CHECK constraints: listed in a Checks section (PostgreSQL, MySQL 8.0.16+ / MariaDB, SQL Server, DuckDB, Oracle, and SQLite from its CREATE TABLE), added and dropped (SQLite by rebuilding the table); tested live on PostgreSQL 17, MySQL 8.4, MariaDB 11.4 and SQL Server 2022
 - [x] Process List (PostgreSQL, MySQL / MariaDB, SQL Server, ClickHouse): sessions refreshed every two seconds; cancel a query, kill a session
 - [x] Users and privileges (PostgreSQL, MySQL / MariaDB): create, rename and drop users, set passwords, grant privileges scope by scope
 - [x] Functions, procedures and sequences in the sidebar, opening their definition (checked on screen with DuckDB macros and sequences)

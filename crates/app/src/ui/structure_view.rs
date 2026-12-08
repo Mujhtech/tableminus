@@ -42,15 +42,17 @@ enum Section {
     Columns,
     Indexes,
     ForeignKeys,
+    Checks,
     Triggers,
     Info,
     Ddl,
 }
 
-const SECTIONS: [Section; 6] = [
+const SECTIONS: [Section; 7] = [
     Section::Columns,
     Section::Indexes,
     Section::ForeignKeys,
+    Section::Checks,
     Section::Triggers,
     Section::Info,
     Section::Ddl,
@@ -101,6 +103,7 @@ impl StructureView {
             Section::Columns => (Some(Subject { kind: "Column", grid: &columns_grid, types: vec![] }), ""),
             Section::Indexes => (Some(Subject { kind: "Index", grid: &self.grid, types: vec![] }), ""),
             Section::ForeignKeys => (Some(Subject { kind: "Foreign key", grid: &self.grid, types: vec![] }), ""),
+            Section::Checks => (Some(Subject { kind: "Check", grid: &self.grid, types: vec![] }), ""),
             Section::Triggers => (None, "Triggers show as SQL in the editor."),
             Section::Info => (None, "The table's size and counts are in the Info section."),
             Section::Ddl => (None, "The table's definition is in the editor."),
@@ -276,6 +279,14 @@ impl StructureView {
                     })
                     .collect(),
             ),
+            Section::Checks => (
+                &["name", "condition", "column"],
+                self.structure
+                    .checks
+                    .iter()
+                    .map(|check| vec![text(&check.name), text(&check.expression), check.column.clone().into()])
+                    .collect(),
+            ),
         };
         let result = QueryResult {
             columns: columns.iter().map(|c| c.to_string()).collect(),
@@ -312,6 +323,7 @@ impl StructureView {
             Section::Columns => self.columns.update(cx, |editor, cx| editor.add_column(window, cx)),
             Section::Indexes => self.new_index(window, cx),
             Section::ForeignKeys => self.new_foreign_key(window, cx),
+            Section::Checks => self.new_check(window, cx),
             _ => {}
         }
     }
@@ -324,6 +336,7 @@ impl StructureView {
             Section::Columns => self.columns.update(cx, |editor, cx| editor.delete_selected(cx)),
             Section::Indexes => self.drop_index(window, cx),
             Section::ForeignKeys => self.drop_foreign_key(window, cx),
+            Section::Checks => self.drop_check(window, cx),
             _ => {}
         }
     }
@@ -340,6 +353,7 @@ impl StructureView {
                 Section::Columns => "columns",
                 Section::Indexes => "indexes",
                 Section::ForeignKeys => "foreignkeys",
+                Section::Checks => "checks",
                 Section::Triggers => "triggers",
                 Section::Info => "info",
                 Section::Ddl => "ddl",
@@ -393,7 +407,9 @@ impl StructureView {
     ) {
         let weak = cx.entity().downgrade();
         let note = if rebuild {
-            Some("SQLite can't change a table's keys: it makes the table again, rows, indexes and triggers included.".into())
+            let note = "SQLite can't change a table's constraints: it makes the table again, rows, indexes and \
+                        triggers included.";
+            Some(note.into())
         } else {
             (!statements.is_empty() && !self.db.edits_are_atomic())
                 .then(|| "These run one at a time; if one fails, the ones before it stay applied.".into())
@@ -609,6 +625,114 @@ impl StructureView {
         }
     }
 
+    fn new_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialect = self.db.dialect();
+        if !tm_schema::alters_checks(dialect) {
+            let reason = match dialect {
+                Dialect::DuckDb => "DuckDB sets checks only as it creates a table",
+                _ => "This database can't add checks to a table",
+            };
+            window.push_toast(Toast::info(reason), cx);
+            return;
+        }
+        let table = self.table.clone();
+        let name = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Name").default_value(format!("{}_check", table.name))
+        });
+        let condition = cx.new(|cx| InputState::new(window, cx).placeholder("Condition, such as price > 0"));
+        let weak = cx.entity().downgrade();
+        // The name comes filled in: typing starts in the condition.
+        let focus = Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if focus.replace(false) {
+                condition.update(cx, |input, cx| input.focus(window, cx));
+            }
+            let review: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new({
+                let (name, condition, weak, table) = (name.clone(), condition.clone(), weak.clone(), table.clone());
+                move |window, cx| {
+                    let (name, condition) = (name.read(cx).value().to_string(), condition.read(cx).value().to_string());
+                    let added = weak.update(cx, |this, _| {
+                        let (ddl, columns, triggers) = this.rebuild_parts();
+                        let parts = tm_schema::Rebuild { ddl: "", columns: &columns, triggers: &triggers };
+                        let rebuild = ddl.as_deref().map(|ddl| tm_schema::Rebuild { ddl, ..parts });
+                        tm_schema::add_check(dialect, &table, &name, &condition, rebuild.as_ref())
+                    });
+                    match added {
+                        Ok(Ok(statements)) => {
+                            window.close_dialog(cx);
+                            weak.update(cx, |this, cx| {
+                                let sqlite = dialect == Dialect::Sqlite;
+                                this.confirm_and_run("Add check?", statements, false, sqlite, window, cx)
+                            })
+                            .ok();
+                        }
+                        Ok(Err(err)) => window.push_toast(Toast::error(err.to_string()), cx),
+                        Err(_) => {}
+                    }
+                }
+            });
+            dialog
+                .title("New check")
+                .w(px(420.))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(Input::new(&name))
+                        .child(Input::new(&condition))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Rows must make the condition true, or NULL, to be written."),
+                        ),
+                )
+                .on_ok({
+                    let review = review.clone();
+                    move |_, window, cx| {
+                        review(window, cx);
+                        false
+                    }
+                })
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("create-check-cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("create-check")
+                                .primary()
+                                .label("Review…")
+                                .on_click(move |_, window, cx| review(window, cx)),
+                        ),
+                )
+        });
+    }
+
+    fn drop_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.grid.read(cx);
+        let Some(row) = state.selected_row().or_else(|| state.selected_cell().map(|(r, _)| r)) else {
+            window.push_toast(Toast::info("Select a check first"), cx);
+            return;
+        };
+        let Some(check) = self.structure.checks.get(row).cloned() else {
+            return;
+        };
+        let dialect = self.db.dialect();
+        let (ddl, columns, triggers) = self.rebuild_parts();
+        let rebuild = ddl.as_deref().map(|ddl| tm_schema::Rebuild { ddl, columns: &columns, triggers: &triggers });
+        match tm_schema::drop_check(dialect, &self.table, &check, rebuild.as_ref()) {
+            Ok(statements) => {
+                let sqlite = dialect == Dialect::Sqlite;
+                self.confirm_and_run("Drop check?", statements, true, sqlite, window, cx)
+            }
+            Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
+        }
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let editable = self.editable();
         match self.section {
@@ -708,6 +832,29 @@ impl StructureView {
                             .tooltip_with_action("Drop the selected foreign key", &DeleteRows, Some("TableTab"))
                             .disabled(self.structure.foreign_keys.is_empty())
                             .on_click(cx.listener(|this, _, window, cx| this.drop_foreign_key(window, cx))),
+                    )
+                    .into_any_element(),
+            ),
+            Section::Checks if editable && tm_schema::alters_checks(self.db.dialect()) => Some(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("add-check")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .label("Check")
+                            .tooltip_with_action("Add a check", &InsertRow, Some("TableTab"))
+                            .on_click(cx.listener(|this, _, window, cx| this.new_check(window, cx))),
+                    )
+                    .child(
+                        Button::new("drop-check")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Minus)
+                            .tooltip_with_action("Drop the selected check", &DeleteRows, Some("TableTab"))
+                            .disabled(self.structure.checks.is_empty())
+                            .on_click(cx.listener(|this, _, window, cx| this.drop_check(window, cx))),
                     )
                     .into_any_element(),
             ),
@@ -928,6 +1075,7 @@ impl Render for StructureView {
             Section::Columns => format!("Columns ({})", s.columns.len()),
             Section::Indexes => format!("Indexes ({})", s.indexes.len()),
             Section::ForeignKeys => format!("Foreign Keys ({})", s.foreign_keys.len()),
+            Section::Checks => format!("Checks ({})", s.checks.len()),
             Section::Triggers => format!("Triggers ({})", s.triggers.len()),
             Section::Info => "Info".to_string(),
             Section::Ddl => "DDL".to_string(),

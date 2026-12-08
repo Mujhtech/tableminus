@@ -10,6 +10,7 @@ use std::fmt;
 
 use tm_core::{ColumnInfo, Dialect, TableInfo, TableKind};
 
+mod checks;
 mod databases;
 mod ddl;
 mod foreign;
@@ -17,6 +18,7 @@ mod processes;
 mod users;
 mod tables;
 mod types;
+pub use checks::{add_check, alters_checks, drop_check};
 pub use databases::{create_database, create_schema, creates_databases, creates_schemas, drop_database, drop_schema};
 pub use users::{
     Account, Privileges, Scope, create_account, drop_account, grant_changes, list_accounts, manages_users, new_account,
