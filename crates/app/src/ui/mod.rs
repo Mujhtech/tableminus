@@ -7,6 +7,7 @@ mod binary;
 mod changes;
 pub mod chrome;
 mod column_editor;
+mod compare;
 mod completion;
 mod connections;
 mod console;

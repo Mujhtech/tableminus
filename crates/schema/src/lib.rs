@@ -11,6 +11,7 @@ use std::fmt;
 use tm_core::{ColumnInfo, Dialect, TableInfo, TableKind};
 
 mod checks;
+mod compare;
 mod databases;
 mod ddl;
 mod enums;
@@ -22,6 +23,7 @@ mod triggers;
 mod types;
 mod views;
 pub use checks::{add_check, alters_checks, drop_check};
+pub use compare::{Difference, Side, Status, compare, compare_script};
 pub use databases::{create_database, create_schema, creates_databases, creates_schemas, drop_database, drop_schema};
 pub use users::{
     Account, Privileges, Scope, create_account, drop_account, grant_changes, list_accounts, manages_users, new_account,

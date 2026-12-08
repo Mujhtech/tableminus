@@ -34,6 +34,9 @@ actions!(
         RestoreDatabase,
         /// Copy a MySQL database into a PostgreSQL schema.
         MigrateToPostgres,
+        /// This database's tables and views against another's, and the
+        /// statements that make this one match.
+        CompareStructure,
         /// The server's sessions, to cancel a query or kill a process.
         ShowProcesses,
         /// The server's users and their privileges.

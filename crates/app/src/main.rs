@@ -159,6 +159,7 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Back Up Database…", BackupDatabase),
                 MenuItem::action("Restore from SQL File…", RestoreDatabase),
                 MenuItem::action("Migrate to PostgreSQL…", MigrateToPostgres),
+                MenuItem::action("Compare Structure…", CompareStructure),
                 MenuItem::separator(),
                 MenuItem::action("Save", SaveQuery),
                 MenuItem::action("Save As…", SaveQueryAs),

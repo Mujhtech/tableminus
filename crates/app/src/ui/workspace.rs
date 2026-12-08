@@ -1912,6 +1912,23 @@ impl Workspace {
         self.activate(ix, window, cx);
     }
 
+    /// Compare Structure: this database against another, and the statements
+    /// that make it match, which open in a query tab here.
+    fn compare_structure(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<super::compare::CompareView> {
+        let weak = cx.entity().downgrade();
+        let on_open = Rc::new(move |sql: String, window: &mut Window, cx: &mut App| {
+            weak.update(cx, |this, cx| {
+                this.open_query("Structure Changes".into(), &sql, window, cx);
+            })
+            .ok();
+        });
+        super::compare::open(self.db.clone(), self.config.clone(), on_open, window, cx)
+    }
+
     /// Open `table` (from a foreign key) showing only the rows matching
     /// `condition`.
     fn open_filtered(
@@ -3397,6 +3414,15 @@ impl Workspace {
                     tab.update(cx, |tab, cx| tab.choose_target_named(arg, cx));
                 }
             }
+            // `compare:NAME[/DATABASE]`: Compare Structure with the saved
+            // connection NAME, at DATABASE, compared right away.
+            "compare" => {
+                let view = self.compare_structure(window, cx);
+                if !arg.is_empty() {
+                    let (name, database) = arg.split_once('/').unwrap_or((arg, ""));
+                    view.update(cx, |view, cx| view.compare_with(name, database, window, cx));
+                }
+            }
             "migrate-check" | "migrate-run" | "migrate-view" | "migrate-expand" => {
                 if let Some(TabItem::Migrate(tab)) = self.tabs.get(self.active) {
                     tab.update(cx, |tab, cx| match verb {
@@ -3560,6 +3586,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleAssistant, window, cx| this.toggle_assistant(window, cx)))
             .on_action(cx.listener(|this, _: &ShowDiagram, window, cx| this.open_diagram(None, window, cx)))
             .on_action(cx.listener(|this, _: &MigrateToPostgres, window, cx| this.open_migrate(window, cx)))
+            .on_action(cx.listener(|this, _: &CompareStructure, window, cx| {
+                this.compare_structure(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ShowProcesses, window, cx| this.open_processes(window, cx)))
             .on_action(cx.listener(|this, _: &ShowUsers, window, cx| this.open_users(window, cx)))
             .on_action(cx.listener(|this, _: &ExportTables, window, cx| this.export_tables(None, window, cx)))

@@ -48,6 +48,8 @@
 //!   `migrate[:TARGET]` (Migrate to PostgreSQL, into the saved connection
 //!   TARGET), `migrate-check`, `migrate-run`,
 //!   `migrate-view:tables|objects|issues|log|sql`, `migrate-expand:TABLE`,
+//!   `compare:NAME[/DATABASE]` (Compare Structure with the saved connection
+//!   NAME, at DATABASE, compared right away),
 //!   `drop:TABLE`, `truncate:TABLE`, `import:CSV_PATH` (the open table's import
 //!   dialog), `export:EXTENSION,all|page,PATH` (its export dialog's Save),
 //!   `backup`, `backup-to:PATH`, `restore:PATH`, `newtable` (see
