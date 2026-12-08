@@ -134,6 +134,9 @@ pub struct Settings {
     pub csv: CsvSettings,
     /// Number rows down the left of tables and query results.
     pub row_numbers: bool,
+    /// More folders of connections, each listed on its own on the
+    /// connections screen (a team's, say, in a shared folder).
+    pub connection_folders: Vec<String>,
     /// Where history and favorites are kept; empty: with the settings.
     pub queries_folder: String,
     /// Where connections, open tabs, migrations and chats are kept; empty:
@@ -364,6 +367,7 @@ impl Default for Settings {
             csv: CsvSettings::default(),
             row_numbers: false,
             keymap: BTreeMap::new(),
+            connection_folders: Vec::new(),
             queries_folder: String::new(),
             data_folder: String::new(),
             estimate_rows_over: 1_000_000,
@@ -547,22 +551,37 @@ impl Store {
     }
 
     fn read_json<T: for<'de> Deserialize<'de> + Default>(&self, name: &str) -> T {
-        fs::read_to_string(self.path(name))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        read_json_at(&self.path(name))
     }
 
-    /// Write via a temporary file and rename, so a crash never leaves half a file.
     fn write_json<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
-        let path = self.path(name);
-        if let Some(folder) = path.parent() {
-            fs::create_dir_all(folder).with_context(|| format!("creating {}", folder.display()))?;
+        write_json_at(&self.path(name), value)
+    }
+
+    /// The folders of connections Preferences add (see
+    /// [`Settings::connection_folders`]).
+    pub fn sources(&self) -> Vec<PathBuf> {
+        self.settings().connection_folders.into_iter().map(PathBuf::from).collect()
+    }
+
+    /// The connections file of `source`, a folder of them, or this Mac's.
+    fn connections_file(&self, source: Option<&Path>) -> PathBuf {
+        match source {
+            Some(folder) => folder.join(CONNECTIONS),
+            None => self.path(CONNECTIONS),
         }
-        let temp = path.with_extension("tmp");
-        fs::write(&temp, serde_json::to_string_pretty(value)?)?;
-        fs::rename(&temp, &path)?;
-        Ok(())
+    }
+
+    /// Fill in `connection`'s passwords from the keychain. A password still
+    /// in the file predates the keychain; it stays, and the next save moves
+    /// it.
+    fn fill_secrets(&self, connection: &mut ConnectionConfig) {
+        if connection.password.is_empty() {
+            connection.password = self.secrets.get(&account(connection.id)).unwrap_or_default();
+        }
+        if let Some(ssh) = &mut connection.ssh {
+            ssh.password = self.secrets.get(&ssh_account(connection.id)).unwrap_or_default();
+        }
     }
 
     pub fn settings(&self) -> Settings {
@@ -599,36 +618,46 @@ impl Store {
         self.write_json(UI, state)
     }
 
-    /// Saved connections, without reading the keychain: passwords are
-    /// empty (unless one still sits in the file).
+    /// Saved connections, this Mac's and then each folder's (see
+    /// [`sources`](Self::sources)), without reading the keychain: passwords
+    /// are empty (unless one still sits in the file).
     pub fn connection_list(&self) -> Vec<ConnectionConfig> {
-        self.read_json(CONNECTIONS)
+        let mut list = self.connections_except(None);
+        list.splice(0..0, read_json_at::<Vec<ConnectionConfig>>(&self.path(CONNECTIONS)));
+        let mut seen = HashSet::new();
+        list.retain(|c| seen.insert(c.id));
+        list
     }
 
-    /// One saved connection with its passwords filled in.
+    /// The connections of every source but `source` (None: this Mac's,
+    /// leaving only the folders'), without passwords.
+    fn connections_except(&self, source: Option<&Path>) -> Vec<ConnectionConfig> {
+        let folders = self.sources();
+        let others = std::iter::once(None)
+            .chain(folders.iter().map(|folder| Some(folder.as_path())))
+            .filter(|other| *other != source);
+        others.flat_map(|other| read_json_at::<Vec<ConnectionConfig>>(&self.connections_file(other))).collect()
+    }
+
+    /// One saved connection with its passwords filled in, this Mac's or a
+    /// folder's.
     pub fn connection(&self, id: u64) -> Option<ConnectionConfig> {
         let mut connection = self.connection_list().into_iter().find(|c| c.id == id)?;
-        if connection.password.is_empty() {
-            connection.password = self.secrets.get(&account(connection.id)).unwrap_or_default();
-        }
-        if let Some(ssh) = &mut connection.ssh {
-            ssh.password = self.secrets.get(&ssh_account(connection.id)).unwrap_or_default();
-        }
+        self.fill_secrets(&mut connection);
         Some(connection)
     }
 
-    /// Saved connections with their passwords filled in.
+    /// This Mac's saved connections with their passwords filled in.
     pub fn connections(&self) -> Vec<ConnectionConfig> {
-        let mut connections: Vec<ConnectionConfig> = self.read_json(CONNECTIONS);
+        self.connections_in(None)
+    }
+
+    /// The connections of `source` (a folder of them, or None: this Mac's),
+    /// with this Mac's passwords for them.
+    pub fn connections_in(&self, source: Option<&Path>) -> Vec<ConnectionConfig> {
+        let mut connections: Vec<ConnectionConfig> = read_json_at(&self.connections_file(source));
         for connection in &mut connections {
-            // A password still in the file predates the keychain; keep it,
-            // and the next save moves it.
-            if connection.password.is_empty() {
-                connection.password = self.secrets.get(&account(connection.id)).unwrap_or_default();
-            }
-            if let Some(ssh) = &mut connection.ssh {
-                ssh.password = self.secrets.get(&ssh_account(connection.id)).unwrap_or_default();
-            }
+            self.fill_secrets(connection);
         }
         connections
     }
@@ -636,8 +665,14 @@ impl Store {
     /// Save connections. Passwords go to the keychain; if that fails, a
     /// password stays in the file so it isn't lost.
     pub fn save_connections(&self, connections: &[ConnectionConfig]) -> Result<()> {
-        let previous: HashSet<u64> = self
-            .read_json::<Vec<ConnectionConfig>>(CONNECTIONS)
+        self.save_connections_in(None, connections)
+    }
+
+    /// Keep `connections` as `source`'s (None: this Mac's), their passwords
+    /// in this Mac's keychain, never in the file.
+    pub fn save_connections_in(&self, source: Option<&Path>, connections: &[ConnectionConfig]) -> Result<()> {
+        let file = self.connections_file(source);
+        let previous: HashSet<u64> = read_json_at::<Vec<ConnectionConfig>>(&file)
             .iter()
             .map(|c| c.id)
             .collect();
@@ -663,12 +698,14 @@ impl Store {
             }
             on_disk.push(stored);
         }
-        let current: HashSet<u64> = connections.iter().map(|c| c.id).collect();
+        let mut current: HashSet<u64> = connections.iter().map(|c| c.id).collect();
+        // The same connection copied into another source still needs them.
+        current.extend(self.connections_except(source).iter().map(|c| c.id));
         for removed in previous.difference(&current) {
             self.secrets.delete(&account(*removed));
             self.secrets.delete(&ssh_account(*removed));
         }
-        self.write_json(CONNECTIONS, &on_disk)
+        write_json_at(&file, &on_disk)
     }
 
     /// Write connections to a file to move them to another Mac. Passwords
@@ -835,6 +872,21 @@ impl Store {
     }
 }
 
+fn read_json_at<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
+    fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+/// Write via a temporary file and rename, so a crash never leaves half a file.
+fn write_json_at<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder).with_context(|| format!("creating {}", folder.display()))?;
+    }
+    let temp = path.with_extension("tmp");
+    fs::write(&temp, serde_json::to_string_pretty(value)?)?;
+    fs::rename(&temp, path)?;
+    Ok(())
+}
+
 /// Copy the file or folder `from` to `to`, folders whole.
 fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
     if from.is_dir() {
@@ -946,6 +998,33 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::at(dir.path(), Box::new(MemorySecrets::default()));
         (dir, store)
+    }
+
+    #[test]
+    fn folders_of_connections_keep_their_own() {
+        let (_dir, store) = store();
+        let team = tempfile::tempdir().unwrap();
+        store.save_connections(&[ConnectionConfig { id: 1, name: "mine".into(), ..Default::default() }]).unwrap();
+        let shared = ConnectionConfig { id: 2, name: "team".into(), password: "s3cret".into(), ..Default::default() };
+        store.save_connections_in(Some(team.path()), &[shared.clone()]).unwrap();
+
+        let file = std::fs::read_to_string(team.path().join(CONNECTIONS)).unwrap();
+        assert!(file.contains("team") && !file.contains("s3cret"), "the password stays in the keychain");
+        assert_eq!(store.connections_in(Some(team.path())), vec![shared.clone()]);
+        assert_eq!(store.connections().len(), 1, "this Mac's are apart");
+
+        assert_eq!(store.connection(2), None, "a folder not added isn't looked in");
+        let mut settings = store.settings();
+        settings.connection_folders = vec![team.path().to_string_lossy().into()];
+        store.save_settings(&settings).unwrap();
+        assert_eq!(store.connection(2), Some(shared.clone()), "found with its password");
+        assert_eq!(store.connection_list().len(), 2, "agents see both");
+
+        // A copy of it in this Mac's list keeps the password when the
+        // folder's goes.
+        store.save_connections(&[shared.clone()]).unwrap();
+        store.save_connections_in(Some(team.path()), &[]).unwrap();
+        assert_eq!(store.connection(2).unwrap().password, "s3cret");
     }
 
     #[test]

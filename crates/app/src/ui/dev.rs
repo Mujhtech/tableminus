@@ -26,7 +26,8 @@
 //!   window need not be visible.
 //! - connections screen: `picker`, `form`, `fold:GROUP`, `connect:NAME`,
 //!   `file:PATH` (opens a database file), `export-connections:PATH`,
-//!   `import-connections:PATH` (see [`super::connections`]).
+//!   `import-connections:PATH`, `source:NAME` (a folder of connections, or
+//!   this Mac's) (see [`super::connections`]).
 //! - any time: `another` shows the connections screen to open one more
 //!   connection in the window, `session:N` switches to the Nth (from 0).
 //! - an open connection: `open:NAME` (a table or a routine),

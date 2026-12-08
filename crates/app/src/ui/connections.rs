@@ -241,6 +241,9 @@ pub struct ConnectionsView {
     /// The folder they were read from (Preferences → Connections), to read
     /// them again from another.
     data_folder: String,
+    /// The folder of connections the list shows (see `render_sources`);
+    /// None: this Mac's.
+    source: Option<std::path::PathBuf>,
     search: Entity<InputState>,
     url: Entity<InputState>,
     form: Option<Form>,
@@ -293,19 +296,27 @@ impl ConnectionsView {
                 }
             }),
             cx.observe_global::<AppState>(|this, cx| {
-                let folder = AppState::settings(cx).data_folder;
-                if folder != this.data_folder {
-                    this.data_folder = folder;
-                    this.connections = AppState::store(cx).connections();
-                    this.selected = None;
-                    cx.notify();
+                let settings = AppState::settings(cx);
+                // A folder no longer listed: back to this Mac's.
+                let gone = this.source.as_ref().is_some_and(|source| {
+                    !settings.connection_folders.iter().any(|folder| std::path::Path::new(folder) == source)
+                });
+                if settings.data_folder != this.data_folder || gone {
+                    this.data_folder = settings.data_folder;
+                    if gone {
+                        this.source = None;
+                    }
+                    this.reload(cx);
                 }
+                // The sources the sidebar lists.
+                cx.notify();
             }),
         ];
         Self {
             back: None,
             connections: AppState::store(cx).connections(),
             data_folder: AppState::settings(cx).data_folder,
+            source: None,
             search,
             url,
             form: None,
@@ -340,6 +351,14 @@ impl ConnectionsView {
     pub(super) fn run_dev_step(&mut self, step: &str, window: &mut Window, cx: &mut Context<Self>) {
         match step {
             "picker" => self.open_picker(window, cx),
+            // `source:NAME`: the folder of connections named NAME, or
+            // this Mac's for any other.
+            _ if step.starts_with("source:") => {
+                let name = &step["source:".len()..];
+                let folders = AppState::settings(cx).connection_folders;
+                let folder = folders.iter().map(std::path::PathBuf::from).find(|f| f.ends_with(name));
+                self.show_source(folder, cx);
+            }
             // `file:PATH`: open a database file, as from the command line.
             _ if step.starts_with("file:") => self.open_file(step["file:".len()..].to_string(), cx),
             _ if step.starts_with("fold:") => self.toggle_group(&step["fold:".len()..], cx),
@@ -642,7 +661,7 @@ impl ConnectionsView {
     }
 
     fn persist(&mut self, cx: &mut Context<Self>) {
-        if let Err(err) = AppState::store(cx).save_connections(&self.connections) {
+        if let Err(err) = AppState::store(cx).save_connections_in(self.source.as_deref(), &self.connections) {
             self.status = Some((false, format!("Could not save: {}", super::error_text(&err)).into()));
         }
     }
@@ -936,6 +955,7 @@ impl ConnectionsView {
                             .child(concat!("Version ", env!("CARGO_PKG_VERSION"))),
                     ),
             )
+            .children(self.render_sources(cx))
             .child(
                 v_flex()
                     .gap_0p5()
@@ -962,6 +982,63 @@ impl ConnectionsView {
                             .on_click(cx.listener(|this, _, _, cx| this.export_connections(cx))),
                     ),
             )
+    }
+
+    /// Read the list again from where it is kept.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        self.connections = AppState::store(cx).connections_in(self.source.as_deref());
+        self.selected = None;
+        self.form = None;
+        cx.notify();
+    }
+
+    /// List the connections of `source` (None: this Mac's).
+    fn show_source(&mut self, source: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
+        if self.source != source {
+            self.source = source;
+            self.reload(cx);
+        }
+    }
+
+    /// This Mac's connections and each folder of them Preferences add, to
+    /// pick which the list shows; nothing without such folders.
+    fn render_sources(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let folders = AppState::settings(cx).connection_folders;
+        if folders.is_empty() {
+            return None;
+        }
+        let muted = cx.theme().muted_foreground;
+        let item = |ix: usize, source: Option<std::path::PathBuf>, cx: &mut Context<Self>| {
+            let label = match &source {
+                Some(folder) => folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                None => "This Mac".to_string(),
+            };
+            let icon = if source.is_some() { IconName::FolderSync } else { IconName::Laptop };
+            h_flex()
+                .id(("source", ix))
+                .w_full()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .rounded(px(6.))
+                .text_sm()
+                .cursor_pointer()
+                .when(self.source == source, |d| d.bg(cx.theme().list_active))
+                .hover(|d| d.bg(cx.theme().list_hover))
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .child(Icon::new(icon).small().text_color(muted))
+                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
+                .on_click(cx.listener(move |this, _, _, cx| this.show_source(source.clone(), cx)))
+        };
+        let mut list = v_flex()
+            .gap_0p5()
+            .pb_4()
+            .child(div().px_3().pb_1().text_xs().font_semibold().text_color(muted).child("Sources"))
+            .child(item(0, None, cx));
+        for (ix, folder) in folders.into_iter().enumerate() {
+            list = list.child(item(ix + 1, Some(folder.into()), cx));
+        }
+        Some(list.into_any_element())
     }
 
     fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {

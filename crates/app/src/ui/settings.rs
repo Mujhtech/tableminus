@@ -948,6 +948,31 @@ impl SettingsView {
                 ),
             );
         }
+        let mut sources = vec![Row::new("This Mac").description("The connections kept in the data folder above")];
+        for (ix, folder) in settings.connection_folders.iter().enumerate() {
+            let path = PathBuf::from(folder);
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| folder.clone());
+            let folder = folder.clone();
+            sources.push(Row::new(name).description(tilde(&path)).control(
+                Button::new(("remove-source", ix)).outline().small().label("Remove").on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        let folder = folder.clone();
+                        this.change(|s| s.connection_folders.retain(|f| *f != folder), window, cx);
+                    },
+                )),
+            ));
+        }
+        sources.push(
+            Row::new("Add a folder")
+                .description("Its connections are listed apart; a folder without any starts empty")
+                .control(
+                    Button::new("add-source")
+                        .outline()
+                        .small()
+                        .label("Choose…")
+                        .on_click(cx.listener(|this, _, window, cx| this.add_source(window, cx))),
+                ),
+        );
         vec![
             section(Some("Data folders"), rows, cx),
             note(
@@ -955,7 +980,45 @@ impl SettingsView {
                  lacks and uses what it has; settings and passwords stay on this Mac.",
                 cx,
             ),
+            section(Some("Connection sources"), sources, cx),
+            note(
+                "Each folder shows under Sources on the connections screen: a team's shared connections, say. \
+                 Passwords stay in each Mac's keychain.",
+                cx,
+            ),
         ]
+    }
+
+    /// Ask for a folder of connections to list beside this Mac's.
+    fn add_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Add".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            let folder = folder.to_string_lossy().into_owned();
+            this.update_in(cx, |this, window, cx| {
+                this.change(
+                    |s| {
+                        if !s.connection_folders.contains(&folder) {
+                            s.connection_folders.push(folder)
+                        }
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn choose_folder(&mut self, kind: DataFolder, window: &mut Window, cx: &mut Context<Self>) {
