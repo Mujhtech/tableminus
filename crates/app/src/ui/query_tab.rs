@@ -140,6 +140,7 @@ impl QueryTab {
                 dialect,
                 statements: Default::default(),
             }));
+            editor.lsp_mut().set_completion_highlighter(Rc::new(super::completion::highlight));
             editor
         });
         let subscriptions = vec![

@@ -1,6 +1,6 @@
 //! Plugs `tm_sql::complete` into the editor's completion menu.
 
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
 use anyhow::Result;
 use gpui_kit::{
@@ -77,4 +77,11 @@ impl CompletionProvider for SqlCompletions {
                 .chars()
                 .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
     }
+}
+
+/// The part of a suggestion that matched what was typed, as `tm_sql` matched
+/// it: its start, a word in it, or wherever it holds it.
+pub fn highlight(query: &str, item: &CompletionItem) -> Vec<Range<usize>> {
+    let typed = item.filter_text.as_deref().unwrap_or(query);
+    tm_sql::fit(&item.label, typed).map(|(_, bytes)| bytes).filter(|bytes| !bytes.is_empty()).into_iter().collect()
 }

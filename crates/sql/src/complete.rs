@@ -6,7 +6,10 @@
 //! - elsewhere: columns of the tables the statement uses, then tables and
 //!   keywords.
 //!
-//! Inside a string or a comment nothing is offered.
+//! A name is offered when it starts with what was typed, then when a word in
+//! it does (`cust` finds `order_customer_id`), then when it holds it
+//! anywhere; keywords only by their start. Inside a string or a comment
+//! nothing is offered.
 
 use std::ops::Range;
 
@@ -61,6 +64,56 @@ const NOT_ALIAS: &[&str] = &[
 ];
 
 const MAX_ITEMS: usize = 100;
+
+/// How a name matches what was typed, best first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fit {
+    /// It starts with it: `cust` in `customers`.
+    Prefix,
+    /// A word in it does: `cust` in `order_customer_id` or `orderCustomerId`.
+    Word,
+    /// It holds it elsewhere: `stom` in `customers`. Two letters at least,
+    /// or nearly every name would.
+    Inside,
+}
+
+/// Whether `typed` matches `name`, ignoring case, and how well: the best fit
+/// and the bytes of `name` it covers.
+pub fn fit(name: &str, typed: &str) -> Option<(Fit, Range<usize>)> {
+    let typed: Vec<char> = typed.chars().collect();
+    if typed.is_empty() {
+        return Some((Fit::Prefix, 0..0));
+    }
+    let chars: Vec<(usize, char)> = name.char_indices().collect();
+    let mut best: Option<(Fit, Range<usize>)> = None;
+    for start in 0..chars.len().saturating_sub(typed.len() - 1) {
+        let same = typed.iter().zip(&chars[start..]).all(|(t, (_, c))| t.to_lowercase().eq(c.to_lowercase()));
+        if !same {
+            continue;
+        }
+        let fit = match start {
+            0 => Fit::Prefix,
+            _ if starts_word(&chars, start) => Fit::Word,
+            _ if typed.len() >= 2 => Fit::Inside,
+            _ => continue,
+        };
+        let end = chars.get(start + typed.len()).map_or(name.len(), |(i, _)| *i);
+        if best.as_ref().is_none_or(|(better, _)| fit < *better) {
+            best = Some((fit, chars[start].0..end));
+        }
+        if fit == Fit::Prefix {
+            break;
+        }
+    }
+    best
+}
+
+/// A word in a name starts at `at`: after `_`, a space or a dot, or at a
+/// capital after a small letter.
+fn starts_word(chars: &[(usize, char)], at: usize) -> bool {
+    let (before, here) = (chars[at - 1].1, chars[at].1);
+    (!before.is_alphanumeric() && here.is_alphanumeric()) || (before.is_lowercase() && here.is_uppercase())
+}
 
 /// Suggestions for a cursor at byte `offset`. `statements` holds what an
 /// earlier call learnt of the script; keep one per editor.
@@ -131,7 +184,10 @@ pub fn complete(
                 [.., Token::Ident(db, false), Token::Symbol('.')] if db == "db" => schema
                     .iter()
                     .filter(|t| t.table.name.to_lowercase().starts_with(&lower))
-                    .map(|t| table_suggestion(&t.table, false, dialect))
+                    .map(|t| Suggestion {
+                        detail: Some("collection".into()),
+                        ..table_suggestion(&t.table, false, dialect)
+                    })
                     .collect(),
                 [.., Token::Ident(db, false), Token::Symbol('.'), Token::Ident(_, _), Token::Symbol('.')]
                     if db == "db" =>
@@ -164,8 +220,8 @@ pub fn complete(
         [.., Token::Ident(name, _), Token::Symbol('.')] => Some(name.clone()),
         _ => None,
     };
-    let matches = |label: &str| label.to_lowercase().starts_with(&lower);
-    let mut items = Vec::new();
+    let fits = |name: &str| fit(name, prefix).map(|(fit, _)| fit);
+    let mut items: Vec<(Fit, Suggestion)> = Vec::new();
 
     if let Some(qualifier) = qualifier {
         let qualifier = qualifier.to_lowercase();
@@ -176,31 +232,33 @@ pub fn complete(
             .map(|(_, table)| *table)
             .or_else(|| schema.iter().find(|t| t.table.name.to_lowercase() == qualifier));
         if let Some(table) = table {
-            push_columns(&mut items, table, false, &matches, dialect);
+            push_columns(&mut items, table, false, &fits, dialect);
         } else {
             // A schema name: its tables.
             for t in schema
                 .iter()
                 .filter(|t| t.table.schema.as_deref().map(str::to_lowercase) == Some(qualifier.clone()))
             {
-                if matches(&t.table.name) {
-                    items.push(table_suggestion(&t.table, false, dialect));
+                if let Some(fit) = fits(&t.table.name) {
+                    items.push((fit, table_suggestion(&t.table, false, dialect)));
                 }
             }
         }
         return Completions {
             replace: word_start..offset,
-            items: truncate(items),
+            items: ranked(items),
         };
     }
 
     if wants_table(&before) {
-        for t in schema.iter().filter(|t| matches(&t.table.name)) {
-            items.push(table_suggestion(&t.table, true, dialect));
+        for t in schema {
+            if let Some(fit) = fits(&t.table.name) {
+                items.push((fit, table_suggestion(&t.table, true, dialect)));
+            }
         }
         return Completions {
             replace: word_start..offset,
-            items: truncate(items),
+            items: ranked(items),
         };
     }
 
@@ -212,32 +270,44 @@ pub fn complete(
     let mut seen = std::collections::HashSet::new();
     for (_, table) in &referenced {
         if seen.insert(&table.table) {
-            push_columns(&mut items, table, several, &matches, dialect);
+            push_columns(&mut items, table, several, &fits, dialect);
         }
     }
-    for t in schema.iter().filter(|t| matches(&t.table.name)) {
-        items.push(table_suggestion(&t.table, true, dialect));
+    for t in schema {
+        if let Some(fit) = fits(&t.table.name) {
+            items.push((fit, table_suggestion(&t.table, true, dialect)));
+        }
     }
     let lowercase = prefix.chars().any(|c| c.is_lowercase()) && !prefix.chars().any(|c| c.is_uppercase());
-    for keyword in KEYWORDS.iter().filter(|k| matches(k)) {
+    // Typing a whole keyword shouldn't keep offering it.
+    for keyword in KEYWORDS
+        .iter()
+        .filter(|k| k.to_lowercase().starts_with(&lower) && !k.eq_ignore_ascii_case(prefix))
+    {
         let text = if lowercase {
             keyword.to_lowercase()
         } else {
             keyword.to_string()
         };
-        items.push(Suggestion {
+        let keyword = Suggestion {
             label: text.clone(),
             insert: text,
             kind: SuggestionKind::Keyword,
             detail: None,
-        });
+        };
+        items.push((Fit::Prefix, keyword));
     }
-    // Typing a whole keyword shouldn't keep offering it.
-    items.retain(|item| !(item.kind == SuggestionKind::Keyword && item.label.eq_ignore_ascii_case(prefix)));
     Completions {
         replace: word_start..offset,
-        items: truncate(items),
+        items: ranked(items),
     }
+}
+
+/// Better fits first; within a fit, the order they were found in (the
+/// statement's columns, then tables, then keywords).
+fn ranked(mut items: Vec<(Fit, Suggestion)>) -> Vec<Suggestion> {
+    items.sort_by_key(|(fit, _)| *fit);
+    truncate(items.into_iter().map(|(_, item)| item).collect())
 }
 
 /// Upper-case command names matching `prefix`, in the case it was typed.
@@ -263,14 +333,17 @@ fn truncate(mut items: Vec<Suggestion>) -> Vec<Suggestion> {
 }
 
 fn push_columns(
-    items: &mut Vec<Suggestion>,
+    items: &mut Vec<(Fit, Suggestion)>,
     table: &SchemaTable,
     show_table: bool,
-    matches: &impl Fn(&str) -> bool,
+    fits: &impl Fn(&str) -> Option<Fit>,
     dialect: Dialect,
 ) {
-    for (name, data_type) in table.columns.iter().filter(|(name, _)| matches(name)) {
-        items.push(Suggestion {
+    for (name, data_type) in &table.columns {
+        let Some(fit) = fits(name) else {
+            continue;
+        };
+        let column = Suggestion {
             label: name.clone(),
             insert: ident(name, dialect),
             kind: SuggestionKind::Column,
@@ -279,7 +352,8 @@ fn push_columns(
             } else {
                 data_type.clone()
             }),
-        });
+        };
+        items.push((fit, column));
     }
 }
 
@@ -296,7 +370,11 @@ fn table_suggestion(table: &TableInfo, with_schema: bool, dialect: Dialect) -> S
             TableKind::Table => SuggestionKind::Table,
             TableKind::View => SuggestionKind::View,
         },
-        detail: None,
+        // The menu has no icons: say what it is.
+        detail: Some(match table.kind {
+            TableKind::Table => "table".into(),
+            TableKind::View => "view".into(),
+        }),
     }
 }
 
@@ -562,6 +640,33 @@ mod tests {
         // Only the current statement counts.
         let offered = labels("SELECT * FROM orders; SELECT t| FROM customers");
         assert!(!offered.contains(&"total".to_string()), "{offered:?}");
+    }
+
+    #[test]
+    fn names_match_by_their_start_then_a_word_in_them_then_anywhere() {
+        assert_eq!(fit("customers", "Cust"), Some((Fit::Prefix, 0..4)));
+        assert_eq!(fit("order_customer_id", "cust"), Some((Fit::Word, 6..10)));
+        assert_eq!(fit("orderCustomerId", "cust"), Some((Fit::Word, 5..9)));
+        assert_eq!(fit("Order Items", "it"), Some((Fit::Word, 6..8)));
+        assert_eq!(fit("customers", "stom"), Some((Fit::Inside, 2..6)));
+        // One letter matches only a start.
+        assert_eq!(fit("customers", "s"), None);
+        assert_eq!(fit("id", "idx"), None);
+
+        // The start first, then a word in it.
+        assert_eq!(labels("SELECT o.i| FROM orders o"), vec!["id", "customer_id"]);
+        assert_eq!(labels("SELECT o.at| FROM orders o"), vec!["created_at"]);
+        assert_eq!(labels("SELECT * FROM it|"), vec!["Order Items"]);
+        assert_eq!(labels("SELECT * FROM ers|"), vec!["customers", "orders"]);
+        // Keywords only by their start.
+        assert!(!labels("SELECT * FROM orders WHERE lec|").iter().any(|label| label == "SELECT"));
+    }
+
+    #[test]
+    fn tables_and_views_say_which_they_are() {
+        let sql = "SELECT * FROM cu";
+        let items = complete(&mut Statements::default(), sql, sql.len(), &schema(), Dialect::Postgres).items;
+        assert_eq!(items[0].detail.as_deref(), Some("table"));
     }
 
     #[test]
