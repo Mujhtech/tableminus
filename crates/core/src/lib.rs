@@ -114,6 +114,69 @@ pub fn group_columns(rows: impl IntoIterator<Item = (Option<String>, String, Str
     tables
 }
 
+/// Every row of `table` under `filter`, in `order`, `size` rows a page,
+/// for `each`, which stops the read by returning false. The first page
+/// comes even when empty, for its columns.
+///
+/// Where the table's primary key is one column and the order is by it (or
+/// none is asked), the rows come in its order and each page starts after
+/// the last key read, so the server goes straight there. `OFFSET` would
+/// pass every row before it again, page after page: for a whole table,
+/// work that grows with the square of its size. Other orders, keys of
+/// several columns, and a key read as NULL (SQLite allows one) page by
+/// `OFFSET`.
+pub fn read_pages(
+    db: &dyn Database,
+    table: &TableInfo,
+    filter: Option<&str>,
+    order: Option<(&str, bool)>,
+    size: usize,
+    each: &mut dyn FnMut(QueryResult) -> Result<bool>,
+) -> Result<()> {
+    let dialect = db.dialect();
+    // Redis, MongoDB and Cassandra page their own way, not in SQL.
+    let key = match dialect {
+        Dialect::Redis | Dialect::Mongo | Dialect::Cassandra => None,
+        _ => {
+            let columns = db.columns(table)?;
+            let mut keys = columns.iter().filter(|c| c.primary_key);
+            match (keys.next(), keys.next()) {
+                (Some(key), None) => Some(key.name.clone()),
+                _ => None,
+            }
+        }
+    };
+    let key = key.filter(|key| order.is_none_or(|(column, _)| column == key));
+    let ascending = order.is_none_or(|(_, ascending)| ascending);
+    let order = key.as_deref().map(|key| (key, ascending)).or(order);
+    let (mut read, mut after) = (0, None::<Value>);
+    loop {
+        let condition = match (&key, &after) {
+            (Some(key), Some(last)) => {
+                let past =
+                    format!("{} {} {}", dialect.quote_ident(key), if ascending { '>' } else { '<' }, dialect.literal(last));
+                Some(match filter {
+                    Some(filter) => format!("({filter}) AND {past}"),
+                    None => past,
+                })
+            }
+            _ => filter.map(str::to_string),
+        };
+        let offset = if after.is_some() { 0 } else { read };
+        let page = db.page(table, condition.as_deref(), order, size, offset)?;
+        let rows = page.rows.len();
+        read += rows;
+        after = key
+            .as_ref()
+            .and_then(|key| page.columns.iter().position(|c| c == key))
+            .and_then(|ix| page.rows.last()?.get(ix).cloned())
+            .filter(|value| !value.is_null());
+        if !each(page)? || rows < size {
+            return Ok(());
+        }
+    }
+}
+
 /// A comment as an engine reports it: none when blank.
 pub fn comment(text: Option<String>) -> Option<String> {
     text.filter(|c| !c.trim().is_empty())

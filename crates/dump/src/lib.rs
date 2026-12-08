@@ -246,12 +246,10 @@ fn dump_rows<W: Write>(db: &dyn Database, table: &TableInfo, w: &mut Writer<W>) 
     let identity = d == Dialect::SqlServer && columns.iter().any(|c| c.data_type.contains("IDENTITY"));
     let qualified = d.qualified(table);
     let mut written = 0u64;
-    let mut offset = 0;
     let mut header_done = false;
-    loop {
-        let page = db.page(table, None, order, PAGE, offset)?;
+    tm_core::read_pages(db, table, None, order, PAGE, &mut |page| {
         if page.rows.is_empty() {
-            break;
+            return Ok(false);
         }
         if !header_done {
             w.comment(&format!("Rows of {}", table.display_name()))?;
@@ -270,11 +268,8 @@ fn dump_rows<W: Write>(db: &dyn Database, table: &TableInfo, w: &mut Writer<W>) 
             w.statement(&format!("INSERT INTO {qualified} ({names}) VALUES {}", tuples.join(",\n  ")))?;
         }
         written += page.rows.len() as u64;
-        if page.rows.len() < PAGE {
-            break;
-        }
-        offset += PAGE;
-    }
+        Ok(true)
+    })?;
     if identity && header_done {
         w.statement(&format!("SET IDENTITY_INSERT {qualified} OFF"))?;
     }

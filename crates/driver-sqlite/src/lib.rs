@@ -454,6 +454,50 @@ mod tests {
         );
     }
 
+    /// Each page's rows' first values, reading `table` in pages of `size`.
+    fn pages(db: &Sqlite, table: &str, filter: Option<&str>, order: Option<(&str, bool)>, size: usize) -> Vec<Vec<Value>> {
+        let mut pages = Vec::new();
+        tm_core::read_pages(db, &TableInfo::new(table), filter, order, size, &mut |page| {
+            pages.push(page.rows.into_iter().map(|row| row[0].clone()).collect());
+            Ok(true)
+        })
+        .unwrap();
+        pages
+    }
+
+    #[test]
+    fn reads_a_whole_table_page_by_page() {
+        let db = Sqlite::in_memory().unwrap();
+        db.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER); \
+             INSERT INTO t WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 2500) \
+             SELECT i, i % 7 FROM s; \
+             CREATE TABLE u (k TEXT PRIMARY KEY); \
+             INSERT INTO u VALUES (NULL), ('c'), ('a'), (NULL), ('e'), ('b'), ('d')",
+        )
+        .unwrap();
+        let ids = |pages: &[Vec<Value>]| pages.concat().iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let numbers = |range: Vec<i64>| range.iter().map(i64::to_string).collect::<Vec<_>>();
+
+        // By the key, after the last one read.
+        let read = pages(&db, "t", None, None, 1000);
+        assert_eq!(read.iter().map(Vec::len).collect::<Vec<_>>(), [1000, 1000, 500]);
+        assert_eq!(ids(&read), numbers((1..=2500).collect()));
+        // Filtered, backwards.
+        let read = pages(&db, "t", Some("n = 3"), Some(("id", false)), 100);
+        assert_eq!(ids(&read), numbers((1..=2500).rev().filter(|i| i % 7 == 3).collect()));
+        // By another column: by OFFSET, every row once.
+        let mut read = ids(&pages(&db, "t", None, Some(("n", true)), 1000));
+        read.sort_by_key(|id| id.parse::<i64>().unwrap());
+        assert_eq!(read, numbers((1..=2500).collect()));
+        // NULL keys first, where no key can follow them: by OFFSET until one does.
+        let read = pages(&db, "u", None, None, 2);
+        assert_eq!(ids(&read), ["NULL", "NULL", "a", "b", "c", "d", "e"]);
+        // An empty table still reads one page, for its columns.
+        db.execute("DELETE FROM u").unwrap();
+        assert_eq!(pages(&db, "u", None, None, 2), [Vec::<Value>::new()]);
+    }
+
     #[test]
     fn sqlites_refusals_read_as_it_said_them() {
         let conn = Connection::open_in_memory().unwrap();

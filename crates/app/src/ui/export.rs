@@ -48,15 +48,13 @@ impl WholeTable {
     /// Every matching row. Blocking; call from a background task.
     fn fetch(&self) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
         let order = self.order.as_ref().map(|(c, asc)| (c.as_str(), *asc));
-        let mut rows = Vec::new();
-        loop {
-            let page = self.db.page(&self.table, self.filter.as_deref(), order, EXPORT_PAGE, rows.len())?;
-            let done = page.rows.len() < EXPORT_PAGE;
+        let (mut columns, mut rows) = (Vec::new(), Vec::new());
+        tm_core::read_pages(&*self.db, &self.table, self.filter.as_deref(), order, EXPORT_PAGE, &mut |page| {
+            columns = page.columns;
             rows.extend(page.rows);
-            if done {
-                return Ok((page.columns, rows));
-            }
-        }
+            Ok(true)
+        })?;
+        Ok((columns, rows))
     }
 }
 
