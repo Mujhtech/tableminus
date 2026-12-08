@@ -828,9 +828,14 @@ impl SettingsView {
         vec![
             section(
                 Some("Rows"),
-                vec![Row::new("Estimate the count above")
-                    .description("Rows, by PostgreSQL's or MySQL's statistics; 0 always counts")
-                    .control(Self::number(&self.estimate_over, 140.))],
+                vec![
+                    Row::new("Row numbers")
+                        .description("Down the left of tables and query results; clicking one selects its row")
+                        .control(Self::switch("row-numbers", settings.row_numbers, |s, on| s.row_numbers = on, cx)),
+                    Row::new("Estimate the count above")
+                        .description("Rows, by PostgreSQL's or MySQL's statistics; 0 always counts")
+                        .control(Self::number(&self.estimate_over, 140.)),
+                ],
                 cx,
             ),
             section(

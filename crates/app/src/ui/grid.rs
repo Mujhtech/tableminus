@@ -22,6 +22,8 @@ use gpui_kit::{
 };
 use tm_core::{Dialect, QueryResult, SortKey, Value};
 use tm_edit::{Cell, ChangeSet};
+
+use crate::state::AppState;
 use tm_schema::TypeKind;
 
 use super::actions::{
@@ -221,6 +223,33 @@ pub struct ResultGrid {
     /// The cell whose menu of values opened last: its button stays built,
     /// so the menu stays open as the pointer leaves the row for it.
     menu_cell: Rc<std::cell::Cell<Option<(usize, usize)>>>,
+    /// Rows are numbered in a column of their own, the table's first, in
+    /// place of the row header (see [`follow_row_numbers`]).
+    numbers: bool,
+    /// The number before the first row's: a table page's offset.
+    pub first_row: usize,
+}
+
+/// Number a grid's rows while Preferences → Table say so, and follow them
+/// as they change.
+pub fn follow_row_numbers(
+    mut state: TableState<ResultGrid>,
+    cx: &mut Context<TableState<ResultGrid>>,
+) -> TableState<ResultGrid> {
+    fn apply(state: &mut TableState<ResultGrid>, cx: &mut Context<TableState<ResultGrid>>) {
+        let on = AppState::settings(cx).row_numbers;
+        if state.delegate().numbers != on {
+            state.delegate_mut().numbers = on;
+            // The numbers select rows, as the narrow header otherwise does.
+            state.row_header = !on;
+            state.clear_selection(cx);
+            state.refresh(cx);
+            cx.notify();
+        }
+    }
+    apply(&mut state, cx);
+    cx.observe_global::<AppState>(apply).detach();
+    state
 }
 
 /// Called with `(row, col)` when the arrow on a foreign-key cell is clicked.
@@ -278,7 +307,59 @@ impl ResultGrid {
             new_row: None,
             hovered_row: None,
             menu_cell: Default::default(),
+            numbers: false,
+            first_row: 0,
         }
+    }
+
+    /// Where the data's columns start in the table: after the numbers.
+    fn lead(&self) -> usize {
+        self.numbers as usize
+    }
+
+    /// The table's column of row numbers.
+    fn is_numbers(&self, col: usize) -> bool {
+        self.numbers && col == 0
+    }
+
+    /// A row's number. Clicking it selects the row.
+    fn render_number(&self, row_ix: usize, cx: &mut Context<TableState<Self>>) -> AnyElement {
+        // Not the rows drawn past the last, to fill the space.
+        let row = row_ix < self.rows_count(cx);
+        div()
+            .id(("number", row_ix))
+            .size_full()
+            .px_2()
+            .flex()
+            .items_center()
+            .justify_end()
+            .bg(cx.theme().tokens.table_head)
+            .border_r_1()
+            .border_color(cx.theme().table_row_border)
+            .text_color(cx.theme().muted_foreground)
+            .when(row, |d| {
+                d.child((self.first_row + row_ix + 1).to_string())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |state, _, window, cx| {
+                        cx.stop_propagation();
+                        state.set_selected_row(row_ix, cx);
+                        state.focus_handle(cx).focus(window, cx);
+                    }))
+            })
+            .into_any_element()
+    }
+
+    /// The numbers' column, wide enough for the last one.
+    fn numbers_column(&self, cx: &App) -> Column {
+        let last = self.first_row + self.rows_count(cx).max(1);
+        let digits = last.to_string().len() as f32;
+        Column::new("#", "")
+            .width(px(16. + 8. * digits.max(2.)))
+            .fixed_left()
+            .resizable(false)
+            .movable(false)
+            .selectable(false)
+            .p_0()
     }
 
     pub fn with_new_row(mut self, new_row: NewRowHandler) -> Self {
@@ -294,13 +375,16 @@ impl ResultGrid {
 
     /// The column of the data the table's `col` shows (the table counts
     /// only shown columns).
+    /// The numbers' column (which a cell can still be selected in, by
+    /// keys) gives the first shown.
     pub fn data_col(&self, col: usize) -> usize {
+        let col = col.saturating_sub(self.lead());
         self.shown.get(col).copied().unwrap_or(col)
     }
 
     /// Where the data's column `col` is in the table, unless hidden.
     pub fn table_col(&self, col: usize) -> Option<usize> {
-        self.shown.iter().position(|&c| c == col)
+        self.shown.iter().position(|&c| c == col).map(|at| at + self.lead())
     }
 
     pub fn hidden_count(&self) -> usize {
@@ -661,7 +745,7 @@ impl ResultGrid {
         let (row, col) = (editing.row, editing.col);
         grid.commit_edit(cx);
         // The next shown column, in the table's order.
-        let at = grid.table_col(col).unwrap_or(0);
+        let at = grid.shown.iter().position(|&c| c == col).unwrap_or(0);
         let next = if forward { Some(at + 1) } else { at.checked_sub(1) };
         match next.and_then(|next| grid.shown.get(next).copied()) {
             Some(next) => {
@@ -816,7 +900,7 @@ fn shown_chars(value: &Value) -> usize {
 
 impl TableDelegate for ResultGrid {
     fn columns_count(&self, _: &App) -> usize {
-        self.shown.len()
+        self.shown.len() + self.lead()
     }
 
     /// A quiet line of text, as Zed's empty lists have.
@@ -850,7 +934,10 @@ impl TableDelegate for ResultGrid {
         }
     }
 
-    fn column(&self, col_ix: usize, _: &App) -> Column {
+    fn column(&self, col_ix: usize, cx: &App) -> Column {
+        if self.is_numbers(col_ix) {
+            return self.numbers_column(cx);
+        }
         let col_ix = self.data_col(col_ix);
         Column::new(SharedString::from(col_ix.to_string()), self.columns[col_ix].clone())
             .width(self.widths.get(col_ix).copied().unwrap_or(px(120.)))
@@ -865,6 +952,9 @@ impl TableDelegate for ResultGrid {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        if self.is_numbers(col_ix) {
+            return div().id("th-numbers").size_full().bg(cx.theme().tokens.table_head).into_any_element();
+        }
         let col_ix = self.data_col(col_ix);
         let arrow = match self.sort {
             Some((col, true)) if col == col_ix => Some(IconName::ChevronUp),
@@ -922,6 +1012,7 @@ impl TableDelegate for ResultGrid {
                     .item(PopupMenuItem::new("Copy Column Name").on_click(copy))
                 }
             })
+            .into_any_element()
     }
 
     fn render_tr(
@@ -977,6 +1068,9 @@ impl TableDelegate for ResultGrid {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        if self.is_numbers(col_ix) {
+            return self.render_number(row_ix, cx);
+        }
         let col_ix = self.data_col(col_ix);
         if let Some(editing) = &self.editing
             && editing.row == row_ix
@@ -1106,6 +1200,9 @@ impl TableDelegate for ResultGrid {
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
+        if self.is_numbers(col_ix) {
+            return Some(format!("Row {}", self.first_row + row_ix + 1).into());
+        }
         Some(self.cell_text(row_ix, self.data_col(col_ix)).0.into())
     }
 

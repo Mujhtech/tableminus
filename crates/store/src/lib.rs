@@ -132,6 +132,8 @@ pub struct Settings {
     pub editor: EditorSettings,
     /// How rows copied or exported as CSV are written.
     pub csv: CsvSettings,
+    /// Number rows down the left of tables and query results.
+    pub row_numbers: bool,
     /// Tables the engine's statistics put above this many rows show that
     /// estimate rather than being counted; 0 counts every table.
     pub estimate_rows_over: u64,
@@ -352,6 +354,7 @@ impl Default for Settings {
             keep_alive: true,
             editor: EditorSettings::default(),
             csv: CsvSettings::default(),
+            row_numbers: false,
             estimate_rows_over: 1_000_000,
             ai: AiSettings::default(),
             agents: AgentSettings::default(),

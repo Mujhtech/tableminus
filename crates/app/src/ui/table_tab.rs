@@ -140,7 +140,7 @@ impl TableTab {
             weak.update(cx, |tab, cx| tab.insert_row(window, cx)).ok();
         });
         let data = cx.new(|cx| {
-            TableState::new(
+            let state = TableState::new(
                 ResultGrid::new()
                     .with_server_sort(sort)
                     .with_follow(follow)
@@ -150,7 +150,8 @@ impl TableTab {
                 cx,
             )
             .col_movable(false)
-            .cell_selectable(true)
+            .cell_selectable(true);
+            super::grid::follow_row_numbers(state, cx)
         });
         let structure = cx.new(|cx| StructureView::new(db.clone(), table.clone(), window, cx));
         let dialect = db.dialect();
@@ -361,6 +362,8 @@ impl TableTab {
                             grid.column_types =
                                 this.columns.iter().map(|c| (c.name.clone(), c.data_type.clone())).collect();
                             grid.set_result(page, editable);
+                            // Numbered from the page's first row.
+                            grid.first_row = this.page * this.page_size;
                             grid.empty = if this.applied_filter.is_some() {
                                 "No rows match the filter"
                             } else {

@@ -597,9 +597,8 @@ impl QueryTab {
                     let grid = cx.new(|cx| {
                         let mut grid = ResultGrid::new();
                         grid.set_result(result, false);
-                        TableState::new(grid, window, cx)
-                            .col_movable(false)
-                            .cell_selectable(true)
+                        let state = TableState::new(grid, window, cx).col_movable(false).cell_selectable(true);
+                        super::grid::follow_row_numbers(state, cx)
                     });
                     results.push(ResultView {
                         title: format!("{} · {}", first_words(&statement), rows_text(rows, more)).into(),
