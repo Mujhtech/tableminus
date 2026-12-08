@@ -711,6 +711,7 @@ impl StructureView {
                 .child(div().text_xl().font_semibold().truncate().child(value))
                 .child(div().text_xs().text_color(muted).child(note.unwrap_or(" ")))
         };
+        let storage = stats.filter(|s| s.data_bytes.is_some() || s.index_bytes.is_some() || !s.more_sizes.is_empty());
         let mut details: Vec<(String, String)> = Vec::new();
         if let Some(comment) = stats.and_then(|s| s.comment.clone()) {
             details.push(("Comment".into(), comment));
@@ -740,6 +741,7 @@ impl StructureView {
                     ),
             )
             .child(h_flex().max_w(px(820.)).gap_3().children(tiles.map(tile)))
+            .when_some(storage, |this, stats| this.child(render_storage(stats, cx)))
             .when_some(self.stats.as_ref().and_then(|s| s.as_ref().err()), |this, err| {
                 this.child(
                     div().text_xs().text_color(theme.danger).child(format!("Couldn't read its size and row count: {err}")),
@@ -773,6 +775,68 @@ impl StructureView {
             })
             .into_any_element()
     }
+}
+
+/// Info's Storage: what of the size is rows and what indexes, as a bar and
+/// in figures, then the other sizes the engine keeps.
+fn render_storage(stats: &TableStats, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let (muted, border, fill) = (theme.muted_foreground, theme.border, theme.foreground.opacity(0.025));
+    let parts: Vec<(&str, u64, Hsla)> = [("Data", stats.data_bytes, theme.chart_1), ("Indexes", stats.index_bytes, theme.chart_2)]
+        .into_iter()
+        .filter_map(|(label, bytes, color)| Some((label, bytes?, color)))
+        .collect();
+    let sum: u64 = parts.iter().map(|part| part.1).sum();
+    let row = |ix: usize| h_flex().px_3().py_2().gap_3().text_sm().when(ix > 0, |d| d.border_t_1().border_color(border));
+    let dot = |color: Option<Hsla>| {
+        div().size(px(8.)).flex_shrink_0().rounded_full().when_some(color, |d, color| d.bg(color))
+    };
+    let mut rows = Vec::new();
+    for (label, bytes, color) in &parts {
+        let share = (sum > 0).then(|| format!("{:.0}%", *bytes as f64 * 100. / sum as f64));
+        rows.push(
+            row(rows.len())
+                .child(dot(Some(*color)))
+                .child(div().w(px(148.)).flex_shrink_0().text_color(muted).child(label.to_string()))
+                .child(div().w(px(90.)).child(human_bytes(*bytes)))
+                .child(div().text_color(muted).child(share.unwrap_or_default())),
+        );
+    }
+    for (label, bytes) in &stats.more_sizes {
+        rows.push(
+            row(rows.len())
+                .child(dot(None))
+                .child(div().w(px(148.)).flex_shrink_0().text_color(muted).child(label.clone()))
+                .child(div().child(human_bytes(*bytes))),
+        );
+    }
+    v_flex()
+        .max_w(px(820.))
+        .gap_1p5()
+        .child(div().px_1().text_xs().font_semibold().text_color(muted).child("Storage"))
+        .child(
+            v_flex()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(border)
+                .bg(fill)
+                .when(parts.len() > 1, |d| {
+                    d.child(
+                        div().px_3().pt_3().pb_1().child(
+                            h_flex()
+                                .h(px(8.))
+                                .w_full()
+                                .rounded_full()
+                                .overflow_hidden()
+                                .bg(theme.secondary)
+                                .children(parts.iter().filter(|part| part.1 > 0).map(|(_, bytes, color)| {
+                                    div().h_full().w(relative(*bytes as f32 / sum.max(1) as f32)).bg(*color)
+                                })),
+                        ),
+                    )
+                })
+                .children(rows),
+        )
 }
 
 /// `5000` → `5,000`.

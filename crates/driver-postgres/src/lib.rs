@@ -414,12 +414,59 @@ impl Database for Postgres {
             Some((_, size, comment)) => (self.count(table, None)?, false, size, comment),
             None => (self.count(table, None)?, false, None, None),
         };
+        // The total's parts, and what autovacuum knows, each on its own: an
+        // engine without them (CockroachDB) still shows the rest.
+        let (parts, upkeep) = {
+            let mut client = self.client.lock().unwrap();
+            let number = |row: &postgres::Row, ix: usize| row.try_get::<_, Option<i64>>(ix).ok().flatten();
+            let text = |row: &postgres::Row, ix: usize| row.try_get::<_, Option<String>>(ix).ok().flatten();
+            let parts = client
+                .query_one(
+                    &format!(
+                        "SELECT pg_table_size(c.oid)::int8, pg_indexes_size(c.oid)::int8, \
+                                COALESCE(pg_total_relation_size(NULLIF(c.reltoastrelid, 0::oid)), 0)::int8 \
+                         FROM pg_class c WHERE c.oid = {REGCLASS}"
+                    ),
+                    &[&schema, &table.name],
+                )
+                .ok()
+                .map(|row| (number(&row, 0), number(&row, 1), number(&row, 2)));
+            let upkeep = client
+                .query_one(
+                    &format!(
+                        "SELECT n_dead_tup::int8, \
+                                to_char(GREATEST(last_vacuum, last_autovacuum), 'YYYY-MM-DD HH24:MI'), \
+                                to_char(GREATEST(last_analyze, last_autoanalyze), 'YYYY-MM-DD HH24:MI') \
+                         FROM pg_stat_all_tables WHERE relid = {REGCLASS}"
+                    ),
+                    &[&schema, &table.name],
+                )
+                .ok()
+                .map(|row| (number(&row, 0), text(&row, 1), text(&row, 2)));
+            (parts, upkeep)
+        };
+        let (data, indexes, toast) = parts.unwrap_or_default();
+        let more_sizes = match toast {
+            Some(toast) if toast > 0 => vec![("TOAST, in the data".into(), toast as u64)],
+            _ => vec![],
+        };
+        let mut extra = Vec::new();
+        if let Some((dead, vacuumed, analyzed)) = upkeep {
+            if let Some(dead) = dead {
+                extra.push(("Dead rows (estimate)".into(), dead.to_string()));
+            }
+            extra.push(("Last vacuum".into(), vacuumed.unwrap_or_else(|| "Never".into())));
+            extra.push(("Last analyze".into(), analyzed.unwrap_or_else(|| "Never".into())));
+        }
         Ok(TableStats {
             rows: Some(rows),
             estimated,
             size_bytes: size,
+            data_bytes: data.map(|n| n as u64),
+            index_bytes: indexes.map(|n| n as u64),
+            more_sizes,
             comment,
-            extra: vec![],
+            extra,
         })
     }
 

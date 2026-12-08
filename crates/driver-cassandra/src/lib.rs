@@ -504,6 +504,7 @@ impl Database for Cassandra {
             size_bytes: (bytes > 0).then_some(bytes),
             comment: None,
             extra: vec![("Partitions (estimate)".into(), partitions.to_string())],
+            ..Default::default()
         })
     }
 

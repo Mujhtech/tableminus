@@ -130,6 +130,14 @@ pub struct TableStats {
     pub estimated: bool,
     /// Bytes on disk, indexes included.
     pub size_bytes: Option<u64>,
+    /// Of that, the rows (with what the engine keeps beside them, such as
+    /// PostgreSQL's TOAST).
+    pub data_bytes: Option<u64>,
+    /// Of that, the indexes.
+    pub index_bytes: Option<u64>,
+    /// More sizes the engine keeps, by name: TOAST, free space, an average
+    /// row.
+    pub more_sizes: Vec<(String, u64)>,
     pub comment: Option<String>,
     /// Anything else worth showing (engine, collation, partitioning, …).
     pub extra: Vec<(String, String)>,

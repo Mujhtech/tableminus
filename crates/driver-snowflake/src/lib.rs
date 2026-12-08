@@ -476,6 +476,7 @@ impl Database for Snowflake {
             size_bytes: get("bytes").and_then(|n| n.parse().ok()),
             comment: get("comment"),
             extra,
+            ..Default::default()
         })
     }
 

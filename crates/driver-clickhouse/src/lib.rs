@@ -385,6 +385,7 @@ impl Database for ClickHouse {
             size_bytes: row[1].parse().ok(),
             comment: Some(row[3].clone()).filter(|c| !c.is_empty()),
             extra: vec![("Engine".into(), row[2].clone())],
+            ..Default::default()
         })
     }
 

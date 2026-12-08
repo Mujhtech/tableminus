@@ -288,18 +288,31 @@ impl Database for Mysql {
     }
 
     fn stats(&self, table: &TableInfo) -> Result<TableStats> {
-        let row: Option<(Option<u64>, Option<u64>, Option<String>, Option<String>, Option<String>)> = {
+        type Text = Option<String>;
+        type Row = (Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>, Text, Text, Text, Text, Text, Text);
+        let row: Option<Row> = {
             let mut conn = self.conn.lock().unwrap();
             conn.exec_first(
-                "SELECT TABLE_ROWS, DATA_LENGTH + INDEX_LENGTH, CAST(TABLE_COMMENT AS CHAR), \
-                        CAST(ENGINE AS CHAR), CAST(TABLE_COLLATION AS CHAR) \
+                "SELECT TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH, DATA_FREE, AVG_ROW_LENGTH, AUTO_INCREMENT, \
+                        CAST(TABLE_COMMENT AS CHAR), CAST(ENGINE AS CHAR), CAST(TABLE_COLLATION AS CHAR), \
+                        CAST(ROW_FORMAT AS CHAR), CAST(CREATE_TIME AS CHAR), CAST(UPDATE_TIME AS CHAR) \
                  FROM information_schema.TABLES WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ?",
                 (table.schema.clone(), table.name.clone()),
             )?
         };
-        let Some((rows, size, comment, engine, collation)) = row else {
+        let Some((rows, data, indexes, free, average, next_id, comment, engine, collation, format, created, updated)) =
+            row
+        else {
             anyhow::bail!("table {} not found", table.display_name());
         };
+        let size = data.zip(indexes).map(|(data, indexes)| data + indexes);
+        let mut more_sizes = Vec::new();
+        if let Some(free) = free.filter(|&n| n > 0) {
+            more_sizes.push(("Free (allocated, unused)".into(), free));
+        }
+        if let Some(average) = average.filter(|&n| n > 0) {
+            more_sizes.push(("Average row".into(), average));
+        }
         let (rows, estimated) = match rows {
             Some(n) if n >= 10_000 => (n, true),
             _ => (self.count(table, None)?, false),
@@ -308,13 +321,28 @@ impl Database for Mysql {
         if let Some(engine) = engine {
             extra.push(("Engine".into(), engine));
         }
+        if let Some(format) = format {
+            extra.push(("Row format".into(), format));
+        }
         if let Some(collation) = collation {
             extra.push(("Collation".into(), collation));
+        }
+        if let Some(next_id) = next_id {
+            extra.push(("Next auto-increment".into(), next_id.to_string()));
+        }
+        if let Some(created) = created {
+            extra.push(("Created".into(), created));
+        }
+        if let Some(updated) = updated {
+            extra.push(("Updated".into(), updated));
         }
         Ok(TableStats {
             rows: Some(rows),
             estimated,
             size_bytes: size,
+            data_bytes: data,
+            index_bytes: indexes,
+            more_sizes,
             comment: comment.filter(|c| !c.is_empty() && c != "VIEW"),
             extra,
         })

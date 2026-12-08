@@ -426,19 +426,30 @@ impl Database for SqlServer {
             .and_then(|rows| rows.into_iter().next())
             .map(|r| r[0].clone());
         // Needs VIEW DATABASE STATE; fall back to counting.
+        // Data as sp_spaceused counts it: the heap's or clustered index's
+        // pages, and every index's large values; the rest is indexes.
         let sizes = self.strings(
-            "SELECT SUM(CASE WHEN index_id IN (0, 1) THEN row_count ELSE 0 END), SUM(used_page_count) * 8192 \
+            "SELECT SUM(CASE WHEN index_id IN (0, 1) THEN row_count ELSE 0 END), SUM(used_page_count) * 8192, \
+                    SUM(CASE WHEN index_id IN (0, 1) \
+                        THEN in_row_data_page_count + lob_used_page_count + row_overflow_used_page_count \
+                        ELSE lob_used_page_count + row_overflow_used_page_count END) * 8192 \
              FROM sys.dm_db_partition_stats WHERE object_id = OBJECT_ID(@P1)",
             &[&name],
         );
         match sizes.ok().and_then(|rows| rows.into_iter().next()).filter(|r| !r[0].is_empty()) {
-            Some(row) => Ok(TableStats {
-                rows: row[0].parse().ok(),
-                estimated: false,
-                size_bytes: row[1].parse().ok(),
-                comment,
-                extra: vec![],
-            }),
+            Some(row) => {
+                let used: Option<u64> = row[1].parse().ok();
+                let data: Option<u64> = row[2].parse().ok();
+                Ok(TableStats {
+                    rows: row[0].parse().ok(),
+                    estimated: false,
+                    size_bytes: used,
+                    data_bytes: data,
+                    index_bytes: used.zip(data).map(|(used, data)| used.saturating_sub(data)),
+                    comment,
+                    ..Default::default()
+                })
+            }
             None => Ok(TableStats {
                 rows: Some(self.count(table, None)?),
                 comment,

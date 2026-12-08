@@ -903,10 +903,11 @@ impl Database for Mongo {
             }),
             estimated: false,
             size_bytes: number("totalSize").or_else(|| number("storageSize")),
+            data_bytes: number("storageSize"),
+            index_bytes: number("totalIndexSize"),
+            more_sizes: number("avgObjSize").map(|n| vec![("Average document".into(), n)]).unwrap_or_default(),
             comment: None,
-            extra: number("avgObjSize")
-                .map(|n| vec![("Average document".into(), format!("{n} bytes"))])
-                .unwrap_or_default(),
+            extra: vec![],
         })
     }
 

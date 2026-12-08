@@ -554,6 +554,7 @@ impl Database for BigQuery {
             size_bytes: number("numBytes"),
             comment: resource["description"].as_str().map(String::from),
             extra,
+            ..Default::default()
         })
     }
 

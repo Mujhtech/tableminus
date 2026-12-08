@@ -344,6 +344,7 @@ impl Database for Oracle {
             size_bytes: size,
             comment,
             extra: vec![],
+            ..Default::default()
         })
     }
 

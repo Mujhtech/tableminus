@@ -263,18 +263,26 @@ impl Database for Sqlite {
     fn stats(&self, table: &TableInfo) -> Result<TableStats> {
         let rows = self.count(table, None)?;
         let conn = self.conn.lock().unwrap();
-        let size: Option<i64> = conn
+        // The table's pages and its indexes', where SQLite was built with
+        // the dbstat table.
+        let sizes: Option<(Option<i64>, Option<i64>)> = conn
             .query_row(
-                "SELECT SUM(pgsize) FROM dbstat WHERE name = ?1 \
+                "SELECT SUM(CASE WHEN name = ?1 THEN pgsize END), SUM(CASE WHEN name = ?1 THEN 0 ELSE pgsize END) \
+                 FROM dbstat WHERE name = ?1 \
                  OR name IN (SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1)",
                 [&table.name],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .ok()
-            .flatten();
+            .ok();
+        let (data, indexes) = match sizes {
+            Some((data, indexes)) => (data.map(|n| n as u64), indexes.map(|n| n as u64)),
+            None => (None, None),
+        };
         Ok(TableStats {
             rows: Some(rows),
-            size_bytes: size.map(|s| s as u64),
+            size_bytes: data.map(|data| data + indexes.unwrap_or(0)),
+            data_bytes: data,
+            index_bytes: data.map(|_| indexes.unwrap_or(0)),
             ..Default::default()
         })
     }
