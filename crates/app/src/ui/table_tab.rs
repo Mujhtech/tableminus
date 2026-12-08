@@ -76,6 +76,10 @@ pub struct TableTab {
     order: Option<(String, bool)>,
     page: usize,
     total: Option<u64>,
+    /// `total` is the engine's estimate (Preferences → Table), not a count.
+    estimated: bool,
+    /// Counting the rows after all, as asked.
+    counting: bool,
     shown: usize,
     elapsed: Option<Duration>,
     error: Option<SharedString>,
@@ -193,6 +197,8 @@ impl TableTab {
             order: None,
             page: 0,
             total: None,
+            estimated: false,
+            counting: false,
             shown: 0,
             elapsed: None,
             error: None,
@@ -304,6 +310,7 @@ impl TableTab {
         let page_size = self.page_size;
         let offset = self.page * page_size;
         let with_columns = with_columns || self.columns.is_empty();
+        let estimate_over = AppState::settings(cx).estimate_rows_over;
         self.load_seq += 1;
         let seq = self.load_seq;
         let task = cx.background_spawn(async move {
@@ -314,7 +321,16 @@ impl TableTab {
             };
             let order = order.as_ref().map(|(c, asc)| (c.as_str(), *asc));
             let page = db.page(&table, filter.as_deref(), order, page_size, offset)?;
-            let total = db.count(&table, filter.as_deref()).ok();
+            // A big table shows the engine's estimate; counting it reads
+            // every row.
+            let estimate = match (&filter, estimate_over) {
+                (None, over) if over > 0 => db.estimated_rows(&table).ok().flatten().filter(|n| *n > over),
+                _ => None,
+            };
+            let total = match estimate {
+                Some(rows) => Some((rows, true)),
+                None => db.count(&table, filter.as_deref()).ok().map(|rows| (rows, false)),
+            };
             anyhow::Ok((structure, page, total))
         });
         cx.spawn(async move |this, cx| {
@@ -334,7 +350,9 @@ impl TableTab {
                             this.structure
                                 .update(cx, |view, cx| view.set_structure(structure, cx));
                         }
-                        this.total = total;
+                        this.counting = false;
+                        this.total = total.map(|(rows, _)| rows);
+                        this.estimated = total.is_some_and(|(_, estimated)| estimated);
                         this.shown = page.rows.len();
                         this.elapsed = Some(page.elapsed);
                         let editable = this.editable();
@@ -735,7 +753,7 @@ impl TableTab {
                 table: self.table.clone(),
                 filter: self.applied_filter.clone(),
                 order: self.order.clone(),
-                total: self.total,
+                total: self.total.filter(|_| !self.estimated),
             }),
         }
     }
@@ -830,11 +848,40 @@ impl TableTab {
             })
     }
 
+    /// Count every row of a table whose total is an estimate.
+    fn count_rows(&mut self, cx: &mut Context<Self>) {
+        let (db, table, filter) = (self.db.clone(), self.table.clone(), self.applied_filter.clone());
+        let seq = self.load_seq;
+        self.counting = true;
+        cx.notify();
+        let task = cx.background_spawn(async move { db.count(&table, filter.as_deref()) });
+        cx.spawn(async move |this, cx| {
+            let counted = task.await;
+            this.update(cx, |this, cx| {
+                // Reloaded meanwhile: that load says how many.
+                if this.load_seq != seq {
+                    return;
+                }
+                this.counting = false;
+                match counted {
+                    Ok(rows) => {
+                        this.total = Some(rows);
+                        this.estimated = false;
+                    }
+                    Err(err) => this.error = Some(format!("Counting failed: {}", super::error_text(&err)).into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let page_size = self.page_size;
         let first = self.page * page_size;
         // "Rows 1–300 of 5000"; "5 rows" when they all fit; never "of 0".
-        let all = first == 0 && self.total.is_some_and(|t| t as usize == self.shown);
+        let all = first == 0 && !self.estimated && self.total.is_some_and(|t| t as usize == self.shown);
         let range = match self.shown {
             0 => "No rows".to_string(),
             1 if all => "1 row".to_string(),
@@ -844,10 +891,16 @@ impl TableTab {
         let total = self
             .total
             .filter(|&t| t > 0 && !all)
-            .map(|t| format!(" of {t}"))
+            .map(|t| match (self.estimated, self.counting) {
+                (true, true) => format!(" of about {t}, counting…"),
+                (true, false) => format!(" of about {t}"),
+                _ => format!(" of {t}"),
+            })
             .unwrap_or_default();
+        // An estimate can be off by a page or more.
         let page_count = self
             .total
+            .filter(|_| !self.estimated)
             .map(|total| (total as usize).div_ceil(page_size).max(1));
         let has_prev = self.page > 0;
         let has_next = page_count
@@ -951,8 +1004,17 @@ impl TableTab {
                 None if self.mode == Mode::Structure => d,
                 None => d.child(
                     div()
+                        .id("rows")
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
+                        .when(self.estimated && !self.counting, |d| {
+                            d.cursor_pointer()
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Estimated from the table's statistics: click to count every row")
+                                        .build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| this.count_rows(cx)))
+                        })
                         .child(format!(
                             "{range}{total}{}",
                             self.elapsed

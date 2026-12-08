@@ -255,6 +255,9 @@ impl Database for Logged {
     fn cancel(&self) -> Result<()> {
         self.db.cancel()
     }
+    fn estimated_rows(&self, table: &TableInfo) -> Result<Option<u64>> {
+        self.log(|| format!("-- estimate the rows of {}", table.display_name()), || self.db.estimated_rows(table))
+    }
     fn count(&self, table: &TableInfo, filter: Option<&str>) -> Result<u64> {
         self.log(
             || match filter {

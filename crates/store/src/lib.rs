@@ -132,6 +132,9 @@ pub struct Settings {
     pub editor: EditorSettings,
     /// How rows copied or exported as CSV are written.
     pub csv: CsvSettings,
+    /// Tables the engine's statistics put above this many rows show that
+    /// estimate rather than being counted; 0 counts every table.
+    pub estimate_rows_over: u64,
     /// The assistant's provider and model; its key is in the keychain.
     pub ai: AiSettings,
     /// The local MCP server that lets agents use the connections.
@@ -349,6 +352,7 @@ impl Default for Settings {
             keep_alive: true,
             editor: EditorSettings::default(),
             csv: CsvSettings::default(),
+            estimate_rows_over: 1_000_000,
             ai: AiSettings::default(),
             agents: AgentSettings::default(),
         }

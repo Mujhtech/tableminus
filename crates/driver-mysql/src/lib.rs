@@ -277,6 +277,16 @@ impl Database for Mysql {
     }
 
     /// InnoDB's row count is an estimate; small tables are counted exactly.
+    fn estimated_rows(&self, table: &TableInfo) -> Result<Option<u64>> {
+        let mut conn = self.conn.lock().unwrap();
+        let rows: Option<Option<u64>> = conn.exec_first(
+            "SELECT TABLE_ROWS FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ?",
+            (table.schema.clone(), table.name.clone()),
+        )?;
+        Ok(rows.flatten())
+    }
+
     fn stats(&self, table: &TableInfo) -> Result<TableStats> {
         let row: Option<(Option<u64>, Option<u64>, Option<String>, Option<String>, Option<String>)> = {
             let mut conn = self.conn.lock().unwrap();

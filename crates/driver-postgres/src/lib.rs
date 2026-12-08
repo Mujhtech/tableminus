@@ -375,6 +375,17 @@ impl Database for Postgres {
 
     /// The planner's estimate for big tables; an exact count below 10,000
     /// rows, or when the table was never analyzed.
+    fn estimated_rows(&self, table: &TableInfo) -> Result<Option<u64>> {
+        let schema = table.schema.as_deref().unwrap_or("public");
+        let mut client = self.client.lock().unwrap();
+        let row = client.query_one(&format!("SELECT c.reltuples::float8 FROM pg_class c WHERE c.oid = {REGCLASS}"), &[
+            &schema,
+            &table.name,
+        ])?;
+        // -1 (or NULL, on CockroachDB): never analyzed.
+        Ok(row.try_get::<_, Option<f64>>(0)?.filter(|n| *n >= 0.0).map(|n| n as u64))
+    }
+
     fn stats(&self, table: &TableInfo) -> Result<TableStats> {
         let schema = table.schema.as_deref().unwrap_or("public");
         let estimate = {

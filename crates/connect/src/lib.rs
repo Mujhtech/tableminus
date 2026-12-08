@@ -261,6 +261,9 @@ impl Database for Held {
     fn cancel(&self) -> Result<()> {
         self.db.cancel()
     }
+    fn estimated_rows(&self, table: &TableInfo) -> Result<Option<u64>> {
+        self.db.estimated_rows(table)
+    }
     fn count(&self, table: &TableInfo, filter: Option<&str>) -> Result<u64> {
         self.db.count(table, filter)
     }

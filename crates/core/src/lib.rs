@@ -328,6 +328,13 @@ pub trait Database: Send + Sync {
         anyhow::bail!("cancelling queries is not supported by this driver")
     }
 
+    /// The row count the engine keeps in its statistics, quick where
+    /// [`count`](Self::count) reads the whole table; None where it keeps
+    /// none.
+    fn estimated_rows(&self, _table: &TableInfo) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
     fn count(&self, table: &TableInfo, filter: Option<&str>) -> Result<u64> {
         let dialect = self.dialect();
         let mut sql = format!("SELECT COUNT(*) FROM {}", dialect.qualified(table));
