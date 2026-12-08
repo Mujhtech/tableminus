@@ -1496,6 +1496,7 @@ impl Workspace {
         editable: bool,
         writable: bool,
         diagram: bool,
+        views: bool,
         menu: gpui_kit::component::menu::PopupMenu,
     ) -> gpui_kit::component::menu::PopupMenu {
         let item = |label: &'static str, action: fn(&mut Self, TableInfo, &mut Window, &mut Context<Self>)| {
@@ -1542,17 +1543,55 @@ impl Workspace {
                 }))
                 .separator()
                 .item(item("New Table…", |this, _, window, cx| this.new_table(window, cx)))
+                .when(views, |menu| menu.item(item("New View…", |this, table, window, cx| this.new_view(table, window, cx))))
                 .when(table.kind == TableKind::Table, |menu| {
                     menu.item(item("Rename…", |this, table, window, cx| this.rename_table(table, window, cx)))
                         .item(item("Duplicate…", |this, table, window, cx| this.duplicate_table(table, window, cx)))
                 })
                 .item(item("Truncate…", |this, table, window, cx| this.destroy(table, false, window, cx)));
         }
+        if views && table.kind == TableKind::View {
+            menu = menu
+                .separator()
+                .item(item("Edit View…", |this, table, window, cx| this.edit_view(table, window, cx)))
+                .item(item("New View…", |this, table, window, cx| this.new_view(table, window, cx)));
+        }
         menu.when(writable, |menu| {
             menu.item(item(if table.kind == TableKind::View { "Drop View…" } else { "Drop Table…" }, |this, table, window, cx| {
                 this.destroy(table, true, window, cx)
             }))
         })
+    }
+
+    /// A view reading `table`, to write in a query tab.
+    fn new_view(&mut self, table: TableInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let sql = tm_schema::new_view(self.db.dialect(), &table);
+        self.open_query("New View".into(), &sql, window, cx);
+    }
+
+    /// A view's definition in a query tab, as a statement that replaces it.
+    fn edit_view(&mut self, view: TableInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let db = self.db.clone();
+        let task = cx.background_spawn({
+            let view = view.clone();
+            async move { db.ddl(&view) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let ddl = task.await;
+            this.update_in(cx, |this, window, cx| match ddl {
+                Ok(Some(ddl)) => {
+                    let sql = tm_schema::edit_view(this.db.dialect(), &view, &ddl);
+                    this.open_query(view.display_name(), &sql, window, cx);
+                }
+                Ok(None) => {
+                    let message = format!("The server doesn't show the definition of {}", view.display_name());
+                    window.push_toast(Toast::error(message), cx)
+                }
+                Err(err) => window.push_toast(Toast::error(super::error_text(&err)), cx),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Fetch every table's columns in the background, for autocomplete.
@@ -1730,6 +1769,9 @@ impl Workspace {
                 this.open_filtered(table.clone(), condition.clone(), window, cx)
             }
             TableTabEvent::Ask { table, condition } => this.ask_about_table(table.clone(), condition.clone(), window, cx),
+            TableTabEvent::OpenSql { title, sql } => {
+                this.open_query(title.clone(), sql, window, cx);
+            }
         }));
         self.tabs.push(TabItem::Table(tab));
         self.tabs.len() - 1
@@ -2797,6 +2839,7 @@ impl Workspace {
         // Read only (safe mode): nothing to drop either.
         let writable = self.db.can_edit();
         let diagram = table.kind == TableKind::Table && self.config.driver.has_foreign_keys();
+        let views = writable && tm_schema::makes_views(self.db.dialect());
         h_flex()
             .id(("table", ix))
             .w_full()
@@ -2839,7 +2882,7 @@ impl Workspace {
                 }
             }))
             .context_menu(move |menu, _, _| {
-                Self::table_menu(weak.clone(), menu_table.clone(), editable, writable, diagram, menu)
+                Self::table_menu(weak.clone(), menu_table.clone(), editable, writable, diagram, views, menu)
             })
             .into_any_element()
     }

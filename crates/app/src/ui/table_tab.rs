@@ -48,6 +48,8 @@ pub enum TableTabEvent {
     OpenFiltered { table: TableInfo, condition: String },
     /// Ask the assistant about the table, shown where `condition`.
     Ask { table: TableInfo, condition: Option<String> },
+    /// Open `sql` in a new query tab titled `title`, to edit, then run.
+    OpenSql { title: String, sql: String },
 }
 
 impl EventEmitter<TableTabEvent> for TableTab {}
@@ -188,6 +190,9 @@ impl TableTab {
             cx.observe(&data, |_, _, cx| cx.notify()),
             cx.subscribe(&structure, |this, _, event: &StructureEvent, cx| match event {
                 StructureEvent::Changed => this.load(true, cx),
+                StructureEvent::OpenSql { title, sql } => {
+                    cx.emit(TableTabEvent::OpenSql { title: title.clone(), sql: sql.clone() })
+                }
             }),
         ];
         let mut this = Self {

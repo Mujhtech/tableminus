@@ -12,6 +12,7 @@ use gpui_kit::{
         checkbox::Checkbox,
         h_flex,
         input::{Editor, EditorState, Input, InputState},
+        menu::{DropdownMenu as _, PopupMenuItem},
         tab::{Tab, TabBar},
         table::{TableState},
         v_flex,
@@ -33,6 +34,8 @@ use super::{
 pub enum StructureEvent {
     /// The table's structure changed; reload it.
     Changed,
+    /// Open `sql` in a query tab titled `title`, to edit, then run.
+    OpenSql { title: String, sql: String },
 }
 
 impl EventEmitter<StructureEvent> for StructureView {}
@@ -733,6 +736,57 @@ impl StructureView {
         }
     }
 
+    /// A trigger on the table to start from, in a query tab.
+    fn new_trigger(&mut self, cx: &mut Context<Self>) {
+        if let Some(sql) = tm_schema::new_trigger(self.db.dialect(), &self.table) {
+            cx.emit(StructureEvent::OpenSql { title: format!("New Trigger on {}", self.table.name), sql });
+        }
+    }
+
+    /// Trigger `ix`'s definition in a query tab, as statements that replace it.
+    fn edit_trigger(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(trigger) = self.structure.triggers.get(ix) else {
+            return;
+        };
+        match tm_schema::edit_trigger(self.db.dialect(), &self.table, trigger) {
+            Some(sql) => cx.emit(StructureEvent::OpenSql { title: trigger.name.clone(), sql }),
+            None => {
+                let message = format!("The server doesn't show the definition of {}", trigger.name);
+                window.push_toast(Toast::info(message), cx)
+            }
+        }
+    }
+
+    fn drop_trigger(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(trigger) = self.structure.triggers.get(ix) else {
+            return;
+        };
+        match tm_schema::drop_trigger(self.db.dialect(), &self.table, &trigger.name) {
+            Ok(statements) => self.confirm_and_run("Drop trigger?", statements, true, false, window, cx),
+            Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
+        }
+    }
+
+    /// `button` as a menu of the table's triggers, each doing `action` to
+    /// its own.
+    fn trigger_menu(
+        &self,
+        button: Button,
+        action: fn(&mut Self, usize, &mut Window, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let names: Vec<String> = self.structure.triggers.iter().map(|t| t.name.clone()).collect();
+        let view = cx.entity().downgrade();
+        button.ghost().xsmall().dropdown_caret(true).dropdown_menu(move |menu, _, _| {
+            names.iter().enumerate().fold(menu, |menu, (ix, name)| {
+                let view = view.clone();
+                menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, window, cx| {
+                    view.update(cx, |this, cx| action(this, ix, window, cx)).ok();
+                }))
+            })
+        })
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let editable = self.editable();
         match self.section {
@@ -856,6 +910,26 @@ impl StructureView {
                             .disabled(self.structure.checks.is_empty())
                             .on_click(cx.listener(|this, _, window, cx| this.drop_check(window, cx))),
                     )
+                    .into_any_element(),
+            ),
+            Section::Triggers if editable && tm_schema::makes_triggers(self.db.dialect()) => Some(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("add-trigger")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .label("Trigger")
+                            .tooltip("Write a trigger in a query tab")
+                            .on_click(cx.listener(|this, _, _, cx| this.new_trigger(cx))),
+                    )
+                    .when(!self.structure.triggers.is_empty(), |row| {
+                        let edit = Button::new("edit-trigger").label("Edit").tooltip("Edit a trigger in a query tab");
+                        let drop = Button::new("drop-trigger").label("Drop").tooltip("Drop a trigger");
+                        row.child(self.trigger_menu(edit, Self::edit_trigger, cx))
+                            .child(self.trigger_menu(drop, Self::drop_trigger, cx))
+                    })
                     .into_any_element(),
             ),
             Section::Info => Some(

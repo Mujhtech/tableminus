@@ -17,7 +17,9 @@ mod foreign;
 mod processes;
 mod users;
 mod tables;
+mod triggers;
 mod types;
+mod views;
 pub use checks::{add_check, alters_checks, drop_check};
 pub use databases::{create_database, create_schema, creates_databases, creates_schemas, drop_database, drop_schema};
 pub use users::{
@@ -27,7 +29,9 @@ pub use users::{
 pub use processes::{cancels_queries, ends_sessions, kill_process, process_list};
 pub use foreign::{Rebuild, add_foreign_key, alters_foreign_keys, drop_foreign_key, foreign_key_actions, has_on_update};
 pub use tables::{duplicate_table, rename_table};
+pub use triggers::{drop_trigger, edit_trigger, makes_triggers, new_trigger};
 pub use types::{TypeKind, column_types, default_suggestions, is_binary, type_kind};
+pub use views::{edit_view, makes_views, new_view};
 
 /// A column as the editor holds it. `default` is an SQL expression, written
 /// as the engine wants it (`'draft'`, `now()`, `0`).
