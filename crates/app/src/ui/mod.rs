@@ -449,6 +449,11 @@ impl AppView {
             window.push_toast(note, cx);
             return;
         }
+        // `width:N`: the window N points wide, as if its edge were dragged.
+        if let Some(width) = step.strip_prefix("width:").and_then(|n| n.parse::<f32>().ok()) {
+            window.resize(size(px(width), window.viewport_size().height));
+            return;
+        }
         // `another`: the connections screen, to open one more;
         // `session:N`: the Nth open connection, from 0.
         if step == "another" {

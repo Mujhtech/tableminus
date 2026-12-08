@@ -37,7 +37,8 @@
 //!   query tab), `sort:COLUMN_INDEX`, `select:ROW`,
 //!   `edit:ROW,COLUMN,TEXT`, `paste:TEXT` (⌘V of TEXT, `\t` and `\n` for
 //!   tabs and newlines, without the clipboard), `panel`, `console`, `find` (⌘P),
-//!   `use:NAME` (switch to the server's database NAME),
+//!   `use:NAME` (switch to the server's database NAME), `width:N` (the window
+//!   N points wide),
 //!   `fold:schema:NAME`, `follow:ROW,COLUMN` (a foreign key's arrow),
 //!   `assistant` (its panel), `ask:TEXT` (a message to it),
 //!   `ask-table[:TABLE]` (it asked about TABLE, or the table tab shown),

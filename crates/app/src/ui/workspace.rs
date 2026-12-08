@@ -1,7 +1,11 @@
 //! An open connection: toolbar, sidebar (tables, history, favourites) and
 //! tabs.
 
-use std::{rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui_kit::{
     component::tooltip::Tooltip,
@@ -140,6 +144,66 @@ fn pending_summary(tables: &[(String, usize)], one_by_one: bool, cx: &App) -> im
 
 /// The room kept at each end of the address for its status.
 const ADDRESS_SLOT: f32 = 34.;
+
+/// The address's width where there's room, and its narrowest: the badge,
+/// tag and a few letters of the name.
+const ADDRESS_WIDE: f32 = 360.;
+const ADDRESS_NARROWEST: f32 = 220.;
+
+/// The toolbar's gaps either side of the address (`gap_1`).
+const ADDRESS_GAPS: f32 = 8.;
+
+/// The toolbar's button groups as last laid out. The address gives way to
+/// them, down to its narrowest; past that the database and SQL buttons
+/// drop their names, and take them back once there's room.
+#[derive(Default)]
+struct ToolbarFit {
+    /// The left buttons' width as drawn, and with their names (and the
+    /// database name they were measured with).
+    left: Cell<f32>,
+    left_full: Cell<f32>,
+    measured_with: RefCell<String>,
+    right: Cell<f32>,
+    /// Whether the last frame drew the buttons without their names.
+    compact: Cell<bool>,
+}
+
+impl ToolbarFit {
+    /// Whether the buttons with their names leave the address less than
+    /// its narrowest of `room`.
+    fn too_narrow(&self, room: f32) -> bool {
+        let full = self.left_full.get();
+        full > 0. && full + self.right.get() + ADDRESS_NARROWEST + ADDRESS_GAPS > room
+    }
+
+    /// The address's least width: what the buttons leave, from its
+    /// narrowest to the width it has where there's room.
+    fn address_min(&self, room: f32) -> f32 {
+        match self.left.get() {
+            0. => ADDRESS_WIDE,
+            left => (room - left - self.right.get() - ADDRESS_GAPS).clamp(ADDRESS_NARROWEST, ADDRESS_WIDE),
+        }
+    }
+
+    /// A group's buttons laid out: its width from its first to its last.
+    /// A change draws the toolbar again, to fit them.
+    fn laid_out(&self, left: bool, children: &[Bounds<Pixels>], window: &mut Window) {
+        let (Some(first), Some(last)) = (children.first(), children.last()) else {
+            return;
+        };
+        let width = f32::from(last.right() - first.left());
+        let cell = if left { &self.left } else { &self.right };
+        let mut changed = (cell.get() - width).abs() > 0.5;
+        cell.set(width);
+        if left && !self.compact.get() {
+            changed |= (self.left_full.get() - width).abs() > 0.5;
+            self.left_full.set(width);
+        }
+        if changed {
+            window.refresh();
+        }
+    }
+}
 
 /// The address as the trigger of its menu, outlined while that is open.
 #[derive(IntoElement)]
@@ -381,6 +445,8 @@ pub struct Workspace {
     /// The address's menu is open: it counts the seconds a request runs.
     menu_open: bool,
     menu_seconds: u64,
+    /// What the toolbar's button groups took last frame.
+    toolbar_fit: Rc<ToolbarFit>,
     /// Failed requests seen: the connection is checked after one.
     failed_seen: usize,
     /// The toolbar's Commit is running every open table's changes.
@@ -472,6 +538,7 @@ impl Workspace {
             checking: false,
             reconnecting: false,
             menu_open: false,
+            toolbar_fit: Default::default(),
             menu_seconds: 0,
             failed_seen: 0,
             committing: false,
@@ -1012,7 +1079,9 @@ impl Workspace {
     /// Where this window is connected, as TablePlus shows it: engine, name,
     /// then the database (a file's name is enough). A click opens what can
     /// be done about the connection: stop, connect again, edit, close.
-    fn render_address(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The address, at least `min_width` wide: its name and database give
+    /// way when the toolbar is short of room.
+    fn render_address(&self, min_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let driver = self.config.driver;
         let tag = self.config.tag;
         let tag_color = tag_color(tag, cx);
@@ -1042,7 +1111,7 @@ impl Workspace {
         let pill = h_flex()
             .id("address")
             .relative()
-            .min_w(px(360.))
+            .min_w(px(min_width))
             .max_w(px(640.))
             .h(px(32.))
             .px(px(ADDRESS_SLOT))
@@ -1056,13 +1125,32 @@ impl Workspace {
             .when_some(tag_color, |d, color| d.border_color(color.opacity(0.55)).bg(color.opacity(0.08)))
             .cursor_pointer()
             .text_sm()
-            .child(super::connections::driver_badge(driver, 20., cx))
-            .child(div().font_medium().whitespace_nowrap().child(self.config.name.clone()))
+            .child(div().flex_shrink_0().child(super::connections::driver_badge(driver, 20., cx)))
+            // Short of room, the database gives way first, then the name.
+            .child(
+                div()
+                    .min_w(px(24.))
+                    .font_medium()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(self.config.name.clone()),
+            )
             .when(!place.is_empty() && place != self.config.name, |d| {
-                d.child(div().text_color(muted).child("·"))
-                    .child(div().text_color(muted).overflow_hidden().whitespace_nowrap().text_ellipsis().child(place))
+                d.child(div().flex_shrink_0().text_color(muted).child("·")).child(
+                    div()
+                        .min_w(px(24.))
+                        .flex_shrink(4.)
+                        .text_color(muted)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(place),
+                )
             })
-            .when_some(tag_color, |d, color| d.child(super::connections::tag_chip(tag.label(), color)))
+            .when_some(tag_color, |d, color| {
+                d.child(div().flex_shrink_0().child(super::connections::tag_chip(tag.label(), color)))
+            })
             .when_some(status, |d, status| {
                 d.child(div().absolute().right(px(9.)).top_0().bottom_0().flex().items_center().child(status))
             })
@@ -1124,6 +1212,9 @@ impl Workspace {
         Popover::new("address-menu")
             .anchor(Anchor::TopCenter)
             .trigger(AddressTrigger { pill, open: false })
+            // The toolbar lays out the popover's box: it may narrow to the
+            // address's least width, not only to all of its text.
+            .trigger_style(StyleRefinement::default().min_w(px(min_width)))
             .on_open_change(move |open, _, cx| {
                 on_open.update(cx, |this, cx| this.menu_toggled(*open, cx)).ok();
             })
@@ -2290,11 +2381,31 @@ impl Workspace {
     fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pending = self.pending_changes(cx);
         let driver = self.config.driver;
+        let left_pad = if window.is_fullscreen() { px(12.) } else { super::chrome::TRAFFIC_LIGHTS };
+        // The room between the paddings (`pr_3`).
+        let room = f32::from(window.viewport_size().width - left_pad) - 12.;
+        let database = match self.config.current_database() {
+            "" => "Database".to_string(),
+            name => database_label(name),
+        };
+        let fit = self.toolbar_fit.clone();
+        // Another database name is another width.
+        if *fit.measured_with.borrow() != database {
+            fit.left_full.set(0.);
+            *fit.measured_with.borrow_mut() = database.clone();
+        }
+        let compact = fit.too_narrow(room);
+        fit.compact.set(compact);
+        let address_min = fit.address_min(room);
+        let laid_out = |left: bool| {
+            let fit = fit.clone();
+            move |children: Vec<Bounds<Pixels>>, window: &mut Window, _: &mut App| fit.laid_out(left, &children, window)
+        };
         let bar = h_flex()
             .id("toolbar")
             .h(px(super::chrome::BAR_HEIGHT))
             .flex_shrink_0()
-            .pl(if window.is_fullscreen() { px(12.) } else { super::chrome::TRAFFIC_LIGHTS })
+            .pl(left_pad)
             .pr_3()
             .gap_1()
             .border_b_1()
@@ -2302,13 +2413,13 @@ impl Workspace {
             .bg(cx.theme().title_bar);
         self.drag
             .area(bar)
-            // Left, centre and right: the address stays centred whatever
-            // the two sides hold.
+            // Left, centre and right: the address stays centred while the
+            // two sides leave it room, and gives way to their buttons.
             .child(
                 h_flex()
                     .flex_1()
-                    .min_w_0()
                     .gap_1()
+                    .on_children_prepainted(laid_out(true))
                     .child(
                         Button::new("disconnect")
                             .ghost()
@@ -2327,7 +2438,7 @@ impl Workspace {
                         Button::new("new-query")
                             .ghost()
                             .icon(IconName::SquareTerminal)
-                            .label("SQL")
+                            .when(!compact, |button| button.label("SQL"))
                             .tooltip_with_action("New query", &NewQuery, Some("Workspace"))
                             .on_click(cx.listener(|this, _, window, cx| this.new_query("", window, cx))),
                     )
@@ -2363,23 +2474,21 @@ impl Workspace {
                             Button::new("database")
                                 .ghost()
                                 .icon(IconName::Database)
-                                .label(match self.config.current_database() {
-                                    "" => "Database".to_string(),
-                                    name => database_label(name),
-                                })
+                                // The address names it too.
+                                .when(!compact, |button| button.label(database))
                                 .loading(self.switching)
                                 .tooltip_with_action("Switch database", &SwitchDatabase, Some("Workspace"))
                                 .on_click(cx.listener(|this, _, window, cx| this.database_picker(window, cx))),
                         )
                     })
             )
-            .child(self.render_address(cx))
+            .child(self.render_address(address_min, cx))
             .child(
                 h_flex()
                     .flex_1()
-                    .min_w_0()
                     .gap_1()
                     .justify_end()
+                    .on_children_prepainted(laid_out(false))
                     // Pending changes take the place of backup and restore
                     // (both in the File menu too), so the bar keeps its room.
                     .when(pending > 0, |bar| bar.child(self.render_pending(pending, cx)))
