@@ -238,6 +238,9 @@ fn engine_aliases(driver: Driver) -> &'static str {
 
 pub struct ConnectionsView {
     connections: Vec<ConnectionConfig>,
+    /// The folder they were read from (Preferences → Connections), to read
+    /// them again from another.
+    data_folder: String,
     search: Entity<InputState>,
     url: Entity<InputState>,
     form: Option<Form>,
@@ -289,10 +292,20 @@ impl ConnectionsView {
                     this.open_url(window, cx);
                 }
             }),
+            cx.observe_global::<AppState>(|this, cx| {
+                let folder = AppState::settings(cx).data_folder;
+                if folder != this.data_folder {
+                    this.data_folder = folder;
+                    this.connections = AppState::store(cx).connections();
+                    this.selected = None;
+                    cx.notify();
+                }
+            }),
         ];
         Self {
             back: None,
             connections: AppState::store(cx).connections(),
+            data_folder: AppState::settings(cx).data_folder,
             search,
             url,
             form: None,

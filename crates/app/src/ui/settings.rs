@@ -4,7 +4,11 @@
 //! provider, key, address and model) and Agents (the local MCP server).
 //! Changes apply at once and are saved; API keys go to the keychain.
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use gpui_kit::{
     assets::IconName,
@@ -25,7 +29,9 @@ use gpui_kit::{
 use super::toast::{Toast, ToastExt as _};
 use tm_ai::{Client, Provider};
 use tm_core::{ParamStyle, SafeMode};
-use tm_store::{AgentChanges, Appearance, CompleteKey, CsvDelimiter, CsvQuoting, DecimalMark, LineBreak, Settings};
+use tm_store::{
+    AgentChanges, Appearance, CompleteKey, CsvDelimiter, CsvQuoting, DataFolder, DecimalMark, LineBreak, Moved, Settings,
+};
 
 use super::actions::{self, SHORTCUTS, Shortcut};
 use crate::{
@@ -55,6 +61,7 @@ fn swatches(p: &Palette, cx: &App) -> impl IntoElement {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     General,
+    Connections,
     Editor,
     Table,
     Keymap,
@@ -67,6 +74,7 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Page::General => "General",
+            Page::Connections => "Connections",
             Page::Editor => "Editor",
             Page::Table => "Table",
             Page::Keymap => "Keymap",
@@ -109,7 +117,7 @@ pub struct SettingsView {
 }
 
 /// The window's width, whichever pane shows.
-pub const WIDTH: f32 = 620.;
+pub const WIDTH: f32 = 680.;
 /// Its height as it opens, on General (each page then fits its own).
 pub const START_HEIGHT: f32 = 561.;
 
@@ -413,6 +421,7 @@ impl Render for SettingsView {
         let settings = AppState::settings(cx);
         let sections = match self.page {
             Page::General => self.general(&settings, cx),
+            Page::Connections => self.connections(&settings, cx),
             Page::Editor => self.editor(&settings, cx),
             Page::Table => self.table(&settings, cx),
             Page::Keymap => self.keymap(&settings, cx),
@@ -467,6 +476,28 @@ fn note(text: &'static str, cx: &App) -> AnyElement {
 
 /// Space under the last group.
 const PAD_BOTTOM: f32 = 20.;
+/// `path` with the home folder as `~`.
+fn tilde(path: &Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match home.and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// What moving `kind`'s data to `folder` did, in a line.
+fn moved_note(kind: DataFolder, moved: &Moved, folder: &Path) -> String {
+    let what = match kind {
+        DataFolder::Queries => "History and favorites",
+        DataFolder::Data => "Connections and the rest",
+    };
+    let name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| tilde(folder));
+    match moved.kept {
+        0 => format!("{what} are kept in {name} now"),
+        _ => format!("{what} are kept in {name} now, as it had them already"),
+    }
+}
+
 /// The tallest the window grows to fit a page; longer ones scroll.
 const MAX_HEIGHT: f32 = 760.;
 
@@ -598,6 +629,7 @@ impl SettingsView {
                         .gap_1()
                         .pb_2()
                         .child(pane(Page::General, IconName::Settings, cx))
+                        .child(pane(Page::Connections, IconName::Database, cx))
                         .child(pane(Page::Editor, IconName::SquareCode, cx))
                         .child(pane(Page::Table, IconName::Table, cx))
                         .child(pane(Page::Keymap, IconName::Keyboard, cx))
@@ -876,6 +908,107 @@ impl SettingsView {
                 cx,
             ),
         ]
+    }
+
+    /// Where data is kept.
+    fn connections(&self, settings: &Settings, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let store = AppState::store(cx);
+        let folder_row = |kind: DataFolder, label: &'static str, holds: &str, cx: &mut Context<Self>| {
+            let at = tilde(&store.folder(kind, settings));
+            Row::new(label).description(format!("{holds} · {at}")).control(
+                Button::new(match kind {
+                    DataFolder::Queries => "choose-queries-folder",
+                    DataFolder::Data => "choose-data-folder",
+                })
+                .outline()
+                .small()
+                .label("Choose…")
+                .on_click(cx.listener(move |this, _, window, cx| this.choose_folder(kind, window, cx))),
+            )
+        };
+        let custom = !settings.queries_folder.is_empty() || !settings.data_folder.is_empty();
+        let mut rows = vec![
+            folder_row(DataFolder::Queries, "Queries and history", "History and favorites", cx),
+            folder_row(DataFolder::Data, "Everything else", "Connections, open tabs, migrations and chats", cx),
+        ];
+        if custom {
+            rows.push(
+                Row::new("Back with the settings").description(tilde(store.dir())).control(
+                    Button::new("restore-folders").outline().small().label("Restore Defaults").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            let settings = AppState::settings(cx);
+                            if !settings.queries_folder.is_empty() {
+                                this.move_data(DataFolder::Queries, None, window, cx);
+                            }
+                            if !settings.data_folder.is_empty() {
+                                this.move_data(DataFolder::Data, None, window, cx);
+                            }
+                        },
+                    )),
+                ),
+            );
+        }
+        vec![
+            section(Some("Data folders"), rows, cx),
+            note(
+                "A folder in Dropbox or iCloud Drive shares them between Macs. Moving copies over what the folder \
+                 lacks and uses what it has; settings and passwords stay on this Mac.",
+                cx,
+            ),
+        ]
+    }
+
+    fn choose_folder(&mut self, kind: DataFolder, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Use".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| this.move_data(kind, Some(folder), window, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Keep `kind`'s data in `to` (None: with the settings) from now on,
+    /// after copying over what it lacks.
+    fn move_data(&mut self, kind: DataFolder, to: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let store = AppState::store(cx);
+        let target = to.clone().unwrap_or_else(|| store.dir().to_path_buf());
+        let copy = cx.background_spawn({
+            let target = target.clone();
+            async move { store.copy_data(kind, &target) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let copied = copy.await;
+            this.update_in(cx, |this, window, cx| match copied {
+                Ok(moved) => {
+                    let named = to.map(|folder| folder.to_string_lossy().into_owned()).unwrap_or_default();
+                    this.change(
+                        |s| match kind {
+                            DataFolder::Queries => s.queries_folder = named,
+                            DataFolder::Data => s.data_folder = named,
+                        },
+                        window,
+                        cx,
+                    );
+                    window.push_toast(Toast::success(moved_note(kind, &moved, &target)), cx);
+                }
+                Err(err) => window.push_toast(
+                    Toast::error(format!("Couldn't use that folder: {}", super::error_text(&err))),
+                    cx,
+                ),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The shortcuts that can be changed, by group.

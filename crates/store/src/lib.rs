@@ -134,6 +134,11 @@ pub struct Settings {
     pub csv: CsvSettings,
     /// Number rows down the left of tables and query results.
     pub row_numbers: bool,
+    /// Where history and favorites are kept; empty: with the settings.
+    pub queries_folder: String,
+    /// Where connections, open tabs, migrations and chats are kept; empty:
+    /// with the settings.
+    pub data_folder: String,
     /// Shortcuts changed in Preferences → Keymap: keys (such as
     /// `cmd-shift-k`) by action name, empty for none.
     pub keymap: BTreeMap<String, String>,
@@ -359,6 +364,8 @@ impl Default for Settings {
             csv: CsvSettings::default(),
             row_numbers: false,
             keymap: BTreeMap::new(),
+            queries_folder: String::new(),
+            data_folder: String::new(),
             estimate_rows_over: 1_000_000,
             ai: AiSettings::default(),
             agents: AgentSettings::default(),
@@ -417,8 +424,46 @@ pub struct Favorite {
 }
 
 pub struct Store {
+    /// Where the settings are, and the rest unless they say otherwise.
     dir: PathBuf,
     secrets: Box<dyn Secrets>,
+    /// Where the settings put the rest.
+    folders: std::sync::RwLock<Folders>,
+}
+
+/// The folders data is kept in, as the settings name them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Folders {
+    queries: PathBuf,
+    data: PathBuf,
+}
+
+/// The data a folder of Preferences → Connections holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataFolder {
+    /// History and favorites.
+    Queries,
+    /// Connections, open tabs, migrations and chats.
+    Data,
+}
+
+impl DataFolder {
+    /// What it holds, by file or folder name.
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            DataFolder::Queries => &[HISTORY, FAVORITES],
+            DataFolder::Data => &[CONNECTIONS, UI, MIGRATIONS, CHATS],
+        }
+    }
+}
+
+/// What moving a kind of data to another folder did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Moved {
+    /// Files and folders copied there.
+    pub copied: usize,
+    /// Ones it had already, kept and used from now on.
+    pub kept: usize,
 }
 
 impl Store {
@@ -432,18 +477,73 @@ impl Store {
     }
 
     pub fn at(dir: impl Into<PathBuf>, secrets: Box<dyn Secrets>) -> Self {
-        Self {
-            dir: dir.into(),
+        let dir = dir.into();
+        let folders = Folders { queries: dir.clone(), data: dir.clone() };
+        let this = Self {
+            dir,
             secrets,
-        }
+            folders: std::sync::RwLock::new(folders),
+        };
+        this.locate(&this.settings());
+        this
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
+    /// The folder `settings` keep `kind` in.
+    pub fn folder(&self, kind: DataFolder, settings: &Settings) -> PathBuf {
+        let named = match kind {
+            DataFolder::Queries => &settings.queries_folder,
+            DataFolder::Data => &settings.data_folder,
+        };
+        match named.trim() {
+            "" => self.dir.clone(),
+            named => PathBuf::from(named),
+        }
+    }
+
+    /// Read and write data where `settings` say.
+    fn locate(&self, settings: &Settings) {
+        let folders = Folders {
+            queries: self.folder(DataFolder::Queries, settings),
+            data: self.folder(DataFolder::Data, settings),
+        };
+        *self.folders.write().unwrap() = folders;
+    }
+
     fn path(&self, name: &str) -> PathBuf {
-        self.dir.join(name)
+        let folders = self.folders.read().unwrap();
+        // `migrations/…` and `chats/…` are in the folder of their kind.
+        let top = name.split('/').next().unwrap_or(name);
+        let folder = match top {
+            SETTINGS => &self.dir,
+            _ if DataFolder::Queries.names().contains(&top) => &folders.queries,
+            _ => &folders.data,
+        };
+        folder.join(name)
+    }
+
+    /// Copy `kind`'s data to `to`, before the settings name it: what `to`
+    /// lacks is copied from where it is now; what it has already (another
+    /// Mac's, say) is kept, and used. Nothing is removed. Blocking.
+    pub fn copy_data(&self, kind: DataFolder, to: &Path) -> Result<Moved> {
+        fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+        let mut moved = Moved::default();
+        for name in kind.names() {
+            let (from, there) = (self.path(name), to.join(name));
+            if from == there || !from.exists() {
+                continue;
+            }
+            if there.exists() {
+                moved.kept += 1;
+                continue;
+            }
+            copy_all(&from, &there).with_context(|| format!("copying {}", from.display()))?;
+            moved.copied += 1;
+        }
+        Ok(moved)
     }
 
     fn read_json<T: for<'de> Deserialize<'de> + Default>(&self, name: &str) -> T {
@@ -455,9 +555,10 @@ impl Store {
 
     /// Write via a temporary file and rename, so a crash never leaves half a file.
     fn write_json<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
-        fs::create_dir_all(&self.dir)
-            .with_context(|| format!("creating {}", self.dir.display()))?;
         let path = self.path(name);
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder).with_context(|| format!("creating {}", folder.display()))?;
+        }
         let temp = path.with_extension("tmp");
         fs::write(&temp, serde_json::to_string_pretty(value)?)?;
         fs::rename(&temp, &path)?;
@@ -469,7 +570,9 @@ impl Store {
     }
 
     pub fn save_settings(&self, settings: &Settings) -> Result<()> {
-        self.write_json(SETTINGS, &settings.clone().clamped())
+        self.write_json(SETTINGS, &settings.clone().clamped())?;
+        self.locate(settings);
+        Ok(())
     }
 
     /// The API key kept for `provider`, if any.
@@ -601,8 +704,10 @@ impl Store {
     }
 
     pub fn record_history(&self, entry: &HistoryEntry) -> Result<()> {
-        fs::create_dir_all(&self.dir)?;
         let path = self.path(HISTORY);
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder)?;
+        }
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
         writeln!(file, "{}", serde_json::to_string(entry)?)?;
         drop(file);
@@ -730,6 +835,20 @@ impl Store {
     }
 }
 
+/// Copy the file or folder `from` to `to`, folders whole.
+fn copy_all(from: &Path, to: &Path) -> std::io::Result<()> {
+    if from.is_dir() {
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_all(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        fs::copy(from, to).map(|_| ())
+    }
+}
+
 /// `key` as a file name: anything but letters, digits, `-` and `_`
 /// percent-encoded, so different keys never share a file.
 fn migration_file(key: &str) -> String {
@@ -827,6 +946,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::at(dir.path(), Box::new(MemorySecrets::default()));
         (dir, store)
+    }
+
+    #[test]
+    fn data_goes_to_the_folders_the_settings_name() {
+        let (dir, store) = store();
+        let elsewhere = tempfile::tempdir().unwrap();
+        store.save_favorite(Favorite { id: 1, name: "one".into(), sql: "SELECT 1".into(), connection_id: None }).unwrap();
+        store.save_migration("m", &serde_json::json!({ "step": 1 })).unwrap();
+        // Another Mac's connections are there already.
+        std::fs::write(elsewhere.path().join(CONNECTIONS), "[]").unwrap();
+        store.save_connections(&[ConnectionConfig { id: 7, name: "here".into(), ..Default::default() }]).unwrap();
+
+        let moved = store.copy_data(DataFolder::Data, elsewhere.path()).unwrap();
+        assert_eq!(moved, Moved { copied: 1, kept: 1 }, "migrations copied, connections kept");
+        let mut settings = store.settings();
+        settings.data_folder = elsewhere.path().to_string_lossy().into();
+        store.save_settings(&settings).unwrap();
+        assert!(store.connection_list().is_empty(), "the folder's own connections");
+        assert!(store.migration("m").is_some());
+        assert_eq!(store.favorites(0).len(), 1, "favorites stay with the queries");
+
+        // Opened again, the store reads where the settings say.
+        let again = Store::at(dir.path(), Box::new(MemorySecrets::default()));
+        assert!(again.connection_list().is_empty());
+        let turn = ChatTurn { role: Role::User, text: "hi".into(), shown: None, note: None };
+        store.save_chat("k", &Chat { id: 1, updated: 1, turns: vec![turn] }).unwrap();
+        assert!(elsewhere.path().join(CHATS).exists());
+        assert!(!dir.path().join(CHATS).exists());
     }
 
     #[test]
