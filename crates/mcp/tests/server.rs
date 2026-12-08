@@ -49,6 +49,11 @@ impl Host for TestHost {
         config.name = request.name.clone().unwrap_or_else(|| "scratch".into());
         config.options.insert(disposable::CONTAINER.into(), "tableminus-scratch-1".into());
         config.options.insert(disposable::EXPIRES.into(), "1796832177".into());
+        // One on another machine has a password.
+        if config.name == "far" {
+            (config.host, config.password) = ("homebox".into(), "pw".into());
+            config.options.insert(disposable::HOST.into(), "homebox".into());
+        }
         self.made.lock().unwrap().push(config.clone());
         Ok(config)
     }
@@ -294,6 +299,7 @@ fn agents_make_and_remove_disposable_databases() {
     let made: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(made["connection"], "scratch");
     assert_eq!(made["url"], "postgres://postgres@127.0.0.1:55432/app");
+    assert_eq!((&made["password"], made.get("docker_host")), (&json!(""), None));
     assert_eq!(made["expires_at"], "2026-12-09T16:02:57Z");
     let request = host.requests.lock().unwrap()[0].clone();
     assert_eq!((request.engine, request.name.as_deref()), (Driver::Postgres, Some("scratch")));
@@ -316,6 +322,14 @@ fn agents_make_and_remove_disposable_databases() {
     let (text, error) = call(port, &session, "drop_database", json!({ "connection": "scratch" }));
     assert!(!error, "{text}");
     assert_eq!(*host.dropped.lock().unwrap(), [8]);
+
+    // One on another machine: the agent that asked is told its password.
+    let (text, error) = call(port, &session, "create_database", json!({ "engine": "postgres", "name": "far" }));
+    assert!(!error, "{text}");
+    let made: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!((&made["host"], &made["password"]), (&json!("homebox"), &json!("pw")));
+    assert_eq!(made["docker_host"], "homebox");
+    assert_eq!(made["url"], "postgres://postgres:pw@homebox:55432/app");
 }
 
 #[test]

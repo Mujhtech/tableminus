@@ -93,8 +93,9 @@ pub(crate) fn list() -> Value {
         {
             "name": "create_database",
             "title": "Create a disposable database",
-            "description": "Start a database of its own on this Mac (PostgreSQL, MySQL or Redis, in Docker) to try a \
-                migration, load test data or run tests against without touching a real one. It starts empty, or \
+            "description": "Start a database of its own (PostgreSQL, MySQL or Redis, in Docker on this Mac or on \
+                the machine the user chose) to try a migration, load test data or run tests against without \
+                touching a real one. It starts empty, or \
                 with the tables of a saved connection of the same engine: their columns, keys, indexes and views, \
                 no rows. The user allows it in TableMinus first. It is saved as a connection tagged Testing, whose \
                 changes run_query makes without asking, and it is removed with its data when its time is up. \
@@ -294,11 +295,15 @@ fn create_database(
         "host": config.host,
         "port": config.port,
         "user": config.user,
-        "password": "",
+        "password": config.password,
         "url": disposable::url(&config),
         "note": "Name this connection in run_query to use it: its changes run without asking. Programs reach it at \
-            url, without a password. It is removed with its data at expires_at; drop_database removes it sooner.",
+            url, which carries its password if it has one. It is removed with its data at expires_at; \
+            drop_database removes it sooner.",
     });
+    if let Some(machine) = disposable::host_of(&config) {
+        payload["docker_host"] = json!(machine);
+    }
     if !config.database.is_empty() {
         payload["database"] = json!(config.database);
     }
