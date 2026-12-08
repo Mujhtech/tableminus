@@ -93,6 +93,8 @@ pub struct SettingsView {
     query_timeout: Entity<InputState>,
     estimate_over: Entity<InputState>,
     agents_port: Entity<InputState>,
+    /// Tailscale logins let in besides the user's own machines.
+    agents_logins: Entity<InputState>,
     /// The agents on this Mac, on the Agents pane.
     agent_setup: Entity<super::agent_setup::AgentSetup>,
     ai_key: Entity<InputState>,
@@ -140,6 +142,9 @@ impl SettingsView {
         let query_timeout = number(settings.query_timeout.to_string(), window, cx);
         let estimate_over = number(settings.estimate_rows_over.to_string(), window, cx);
         let agents_port = cx.new(|cx| InputState::new(window, cx).default_value(settings.agents.port.to_string()));
+        let logins = settings.agents.tailnet_logins.join(", ");
+        let agents_logins =
+            cx.new(|cx| InputState::new(window, cx).placeholder("alex@example.com").default_value(logins));
         let commit = |field: fn(&mut Settings, &str)| {
             move |this: &mut Self, input: Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>| {
                 if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
@@ -228,6 +233,13 @@ impl SettingsView {
                 let f = commit(|s, v| s.agents.port = v.parse().unwrap_or(s.agents.port));
                 move |this, input, event, window, cx| f(this, input.clone(), event, window, cx)
             }),
+            cx.subscribe_in(&agents_logins, window, {
+                let f = commit(|s, v| {
+                    let logins = v.split(',').map(str::trim).filter(|l| !l.is_empty());
+                    s.agents.tailnet_logins = logins.map(String::from).collect();
+                });
+                move |this, input, event, window, cx| f(this, input.clone(), event, window, cx)
+            }),
             // Whether the server started.
             cx.observe(&crate::agents::activity(cx), |_, _, cx| cx.notify()),
         ];
@@ -239,6 +251,7 @@ impl SettingsView {
             query_timeout,
             estimate_over,
             agents_port,
+            agents_logins,
             agent_setup: cx.new(super::agent_setup::AgentSetup::new),
             ai_key,
             ai_url,
@@ -412,6 +425,8 @@ impl SettingsView {
         self.query_timeout.update(cx, |input, cx| input.set_value(saved.query_timeout.to_string(), window, cx));
         self.estimate_over.update(cx, |input, cx| input.set_value(saved.estimate_rows_over.to_string(), window, cx));
         self.agents_port.update(cx, |input, cx| input.set_value(saved.agents.port.to_string(), window, cx));
+        let logins = saved.agents.tailnet_logins.join(", ");
+        self.agents_logins.update(cx, |input, cx| input.set_value(logins, window, cx));
         cx.notify();
     }
 }
@@ -1270,10 +1285,10 @@ impl SettingsView {
     /// The local MCP server: on or off, its port, and what agents may change.
     fn agents(&self, settings: &Settings, cx: &mut Context<Self>) -> Vec<AnyElement> {
         const CHANGES: [AgentChanges; 3] = [AgentChanges::Never, AgentChanges::Ask, AgentChanges::Allow];
-        let (url, error) = {
+        let (url, error, far, far_error) = {
             let activity = crate::agents::activity(cx);
             let activity = activity.read(cx);
-            (activity.url.clone(), activity.error.clone())
+            (activity.url.clone(), activity.error.clone(), activity.tailnet_url.clone(), activity.tailnet_error.clone())
         };
         let server = Row::new("Let agents use your connections").control(
             Switch::new("agents-enabled")
@@ -1291,6 +1306,40 @@ impl SettingsView {
             (None, Some(error)) => server.status(format!("Not running: {error}"), cx.theme().danger),
             (None, None) => server.description("Claude Code, Cursor and other agents on this Mac connect over MCP. Passwords stay here."),
         };
+        let tailnet = Row::new("Let agents on your tailnet in").control(
+            Switch::new("agents-tailnet")
+                .checked(settings.agents.tailnet)
+                .disabled(!settings.agents.enabled)
+                .on_click(cx.listener(|this, on: &bool, window, cx| this.change(|s| s.agents.tailnet = *on, window, cx))),
+        );
+        let mono = cx.theme().mono_font_family.clone();
+        let tailnet = match (settings.agents.enabled && settings.agents.tailnet, far, far_error) {
+            (true, Some(far), _) => tailnet.detail(
+                h_flex()
+                    .gap_1p5()
+                    .child(div().size(px(6.)).rounded_full().bg(cx.theme().success))
+                    .child("Listening on")
+                    .child(div().font_family(mono).child(far)),
+            ),
+            (true, None, Some(why)) => tailnet.detail(
+                h_flex()
+                    .gap_2()
+                    .child(div().text_color(cx.theme().warning).child(format!("Not on the tailnet: {why}")))
+                    .child(
+                        Button::new("agents-tailnet-retry")
+                            .xsmall()
+                            .link()
+                            .label("Try Again")
+                            .on_click(|_, _, cx| crate::agents::retry(cx)),
+                    ),
+            ),
+            _ => tailnet.description(
+                "Agents on your other machines connect through Tailscale, on the same port. Their changes always ask.",
+            ),
+        };
+        let logins = Row::new("Also let in")
+            .description("Tailscale logins besides yours, separated by commas: your own machines always may")
+            .control(div().w(px(220.)).child(Input::new(&self.agents_logins).small()));
         let changes_ix = CHANGES.iter().position(|c| *c == settings.agents.changes).unwrap_or(1);
         let changes = TabBar::new("agents-changes")
             .segmented()
@@ -1303,6 +1352,9 @@ impl SettingsView {
         let changes_hint = match settings.agents.changes {
             AgentChanges::Never => "Agents only read: statements that change data are refused",
             AgentChanges::Ask => "You allow or decline each one in Agent Activity",
+            AgentChanges::Allow if settings.agents.tailnet => {
+                "They run without asking, except on connections tagged Production and from other machines"
+            }
             AgentChanges::Allow => "They run without asking, except on connections tagged Production",
         };
         vec![
@@ -1311,12 +1363,16 @@ impl SettingsView {
                 vec![
                     server,
                     Row::new("Port")
-                        .description("On 127.0.0.1, so only this Mac can connect")
+                        .description(match settings.agents.tailnet {
+                            false => "On 127.0.0.1, so only this Mac can connect",
+                            true => "On 127.0.0.1, and on this Mac's tailnet address for the machines let in below",
+                        })
                         .control(div().w(px(96.)).child(Input::new(&self.agents_port).small())),
                 ],
                 cx,
             ),
             self.agent_setup.clone().into_any_element(),
+            section(Some("Other machines"), vec![tailnet, logins], cx),
             section(
                 Some("Permissions"),
                 vec![Row::new("Changes to data").description(changes_hint).control(changes)],

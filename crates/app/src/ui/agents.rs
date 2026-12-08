@@ -182,6 +182,19 @@ impl AgentsView {
                         .tooltip("Copy the address")
                         .on_click(cx.listener(move |this, _, window, cx| this.copy(url.clone(), "the address", window, cx))),
                 )
+                .when_some(activity.tailnet_url.clone(), |this, far| {
+                    this.child(
+                        Button::new("agents-copy-tailnet")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Network)
+                            .label("Tailnet")
+                            .tooltip(format!("Agents on your other machines connect at {far}. Click to copy it."))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.copy(far.clone(), "the tailnet address", window, cx)
+                            })),
+                    )
+                })
                 .child(
                     Button::new("agents-help")
                         .ghost()
@@ -405,7 +418,8 @@ impl AgentsView {
             .children(asking.into_iter().map(|entry| self.render_ask(entry, cx)))
             .map(|this| {
                 if self.help || empty {
-                    this.child(render_help(activity.url.as_deref(), settings.port, &self.setup, cx))
+                    let far = activity.tailnet_url.as_deref();
+                    this.child(render_help(activity.url.as_deref(), far, settings.port, &self.setup, cx))
                 } else {
                     this.child(
                         v_flex()
@@ -797,17 +811,22 @@ fn render_preview(outcome: &Outcome, cx: &App) -> AnyElement {
 /// other by hand.
 fn render_help(
     url: Option<&str>,
+    far: Option<&str>,
     port: u16,
     setup: &Entity<super::agent_setup::AgentSetup>,
     cx: &Context<AgentsView>,
 ) -> AnyElement {
     let theme = cx.theme();
     let url = url.map(str::to_string).unwrap_or_else(|| format!("http://127.0.0.1:{port}/mcp"));
-    let snippets = [(
+    let mut snippets = vec![(
         "Other agents",
         "In their MCP settings:",
         format!("{{ \"mcpServers\": {{ \"tableminus\": {{ \"type\": \"http\", \"url\": \"{url}\" }} }} }}"),
     )];
+    if let Some(far) = far {
+        let hint = "Over Tailscale; for Claude Code, run this there:";
+        snippets.push(("On your other machines", hint, format!("claude mcp add --transport http tableminus {far}")));
+    }
     v_flex()
         .id("agents-help-page")
         .flex_1()

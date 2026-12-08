@@ -13,7 +13,7 @@ use anyhow::{Result, bail};
 use gpui_kit::{App, AppContext as _, Entity, Global};
 use tm_core::{ConnectionConfig, Database};
 use tm_mcp::{Agent, Call, DatabaseRequest, Event, Outcome};
-use tm_store::{AgentChanges, Store};
+use tm_store::{AgentChanges, AgentSettings, Store};
 
 use crate::state::AppState;
 
@@ -28,6 +28,8 @@ pub struct Agents {
     pub activity: Entity<Activity>,
     host: Arc<AppHost>,
     server: Option<tm_mcp::Server>,
+    /// The preferences it was started with (what agents may change aside).
+    listening: Option<AgentSettings>,
     /// Tokens of the sessions open in windows, for [`closed`].
     next_token: u64,
 }
@@ -41,6 +43,11 @@ pub struct Activity {
     pub url: Option<String>,
     /// Why it isn't running, when it should be.
     pub error: Option<String>,
+    /// Where agents on the user's other machines connect, while it listens
+    /// on the tailnet.
+    pub tailnet_url: Option<String>,
+    /// Why it doesn't, when it should.
+    pub tailnet_error: Option<String>,
     /// Newest first.
     pub agents: Vec<AgentEntry>,
     /// Oldest first.
@@ -316,7 +323,8 @@ impl tm_mcp::Host for AppHost {
         }
         match *self.changes.lock().unwrap() {
             AgentChanges::Never => return Err(READ_ONLY.into()),
-            AgentChanges::Allow if ask == tm_core::Ask::Nothing => return Ok(()),
+            // An agent on another machine asks even so.
+            AgentChanges::Allow if ask == tm_core::Ask::Nothing && call.elsewhere.is_none() => return Ok(()),
             _ => {}
         }
         // A disposable database is there to be changed.
@@ -419,7 +427,7 @@ pub fn init(cx: &mut App) {
         agents: Mutex::default(),
     });
     let activity = cx.new(|_| Activity::default());
-    cx.set_global(Agents { activity, host, server: None, next_token: 1 });
+    cx.set_global(Agents { activity, host, server: None, listening: None, next_token: 1 });
     cx.spawn(async move |cx| {
         while let Ok(message) = inbox.recv().await {
             cx.update(|cx| receive(message, cx));
@@ -451,27 +459,111 @@ pub fn apply_settings(cx: &mut App) {
     let settings = AppState::settings(cx).agents;
     let agents = cx.global_mut::<Agents>();
     *agents.host.changes.lock().unwrap() = settings.changes;
-    let port = agents.server.as_ref().map(|server| server.port());
-    if settings.enabled && port == Some(settings.port) {
+    let wanted = AgentSettings { changes: AgentChanges::default(), ..settings };
+    if agents.server.is_some() && agents.listening.as_ref() == Some(&wanted) {
         return;
     }
     // Stopped before starting again: a new port, or off.
     agents.server = None;
+    agents.listening = None;
     agents.host.own.lock().unwrap().clear();
-    let mut error = None;
-    if settings.enabled {
-        match tm_mcp::Server::start(settings.port, agents.host.clone()) {
-            Ok(server) => agents.server = Some(server),
-            Err(err) => error = Some(format!("{err:#}")),
+    if !wanted.enabled {
+        show(None, None, None, None, cx);
+    } else if !wanted.tailnet {
+        start(wanted, None, cx);
+    } else {
+        // Tailscale is asked off the main thread; it starts once it answers.
+        let found = cx.background_spawn({
+            let wanted = wanted.clone();
+            async move { tailnet(&wanted) }
+        });
+        cx.spawn(async move |cx| {
+            let found = found.await;
+            cx.update(|cx| {
+                // Changed again meanwhile: that change starts it.
+                let now = AgentSettings { changes: AgentChanges::default(), ..AppState::settings(cx).agents };
+                if now == wanted {
+                    start(wanted, Some(found), cx);
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+/// Start the server again, to try the tailnet again (Tailscale connected
+/// since, say).
+pub fn retry(cx: &mut App) {
+    cx.global_mut::<Agents>().listening = None;
+    apply_settings(cx);
+}
+
+/// Start the server as `wanted` says, on the tailnet too when `tailnet`
+/// was found. Without it, this Mac's agents still connect.
+fn start(wanted: AgentSettings, tailnet: Option<Result<tm_mcp::Tailnet, String>>, cx: &mut App) {
+    let agents = cx.global_mut::<Agents>();
+    if agents.server.is_some() && agents.listening.as_ref() == Some(&wanted) {
+        return;
+    }
+    agents.server = None;
+    let (port, host) = (wanted.port, agents.host.clone());
+    let (mut error, mut tailnet_error) = (None, None);
+    let started = match tailnet {
+        Some(Ok(tailnet)) => tm_mcp::Server::start_on(port, host.clone(), Some(tailnet)).or_else(|err| {
+            let fallback = tm_mcp::Server::start(port, host);
+            if fallback.is_ok() {
+                tailnet_error = Some(format!("{err:#}"));
+            }
+            fallback
+        }),
+        Some(Err(err)) => {
+            tailnet_error = Some(err);
+            tm_mcp::Server::start(port, host)
         }
+        None => tm_mcp::Server::start(port, host),
+    };
+    match started {
+        // Kept as asked only when all of it listens: the next change tries
+        // the tailnet again.
+        Ok(server) => {
+            let listening = AgentSettings { tailnet: wanted.tailnet && tailnet_error.is_none(), ..wanted };
+            (agents.server, agents.listening) = (Some(server), Some(listening));
+        }
+        Err(err) => error = Some(format!("{err:#}")),
     }
     let url = agents.server.as_ref().map(|server| server.url());
-    let activity = agents.activity.clone();
+    let far = agents.server.as_ref().and_then(|server| server.tailnet_url());
+    show(url, error, far, tailnet_error, cx);
+}
+
+fn show(url: Option<String>, error: Option<String>, far: Option<String>, far_error: Option<String>, cx: &mut App) {
+    let activity = cx.global::<Agents>().activity.clone();
     activity.update(cx, |activity, cx| {
-        activity.url = url;
-        activity.error = error;
+        (activity.url, activity.error) = (url, error);
+        (activity.tailnet_url, activity.tailnet_error) = (far, far_error);
         cx.notify();
     });
+}
+
+/// The tailnet listener the preferences ask for: this Mac's address there,
+/// and who may connect: the user's own machines, and the logins listed.
+fn tailnet(settings: &AgentSettings) -> Result<tm_mcp::Tailnet, String> {
+    let tailscale = tm_mcp::tailnet::Tailscale::find().ok_or("Tailscale isn't installed")?;
+    let me = tailscale.me().map_err(|err| format!("{err:#}"))?;
+    let (own, others) = (me.login, settings.tailnet_logins.clone());
+    let who = move |address: std::net::IpAddr| {
+        let peer = tailscale.whois(address).map_err(|err| format!("{err:#}"))?;
+        let mine = peer.login.eq_ignore_ascii_case(&own);
+        if !mine && !others.iter().any(|login| login.trim().eq_ignore_ascii_case(&peer.login)) {
+            let (login, machine) = (&peer.login, &peer.machine);
+            return Err(format!("{login} on {machine} isn't let in: TableMinus's Agents settings list who is"));
+        }
+        Ok(match mine {
+            true => format!("on {}", peer.machine),
+            false => format!("on {} ({})", peer.machine, peer.login),
+        })
+    };
+    Ok(tm_mcp::Tailnet { address: me.address, names: me.names, who: Box::new(who) })
 }
 
 /// A window opened a connection: agents use it rather than open another.
@@ -528,6 +620,32 @@ mod tests {
             changes,
             elsewhere: None,
         }
+    }
+
+    #[test]
+    fn an_agent_elsewhere_asks_even_when_changes_are_allowed() {
+        use tm_mcp::Host as _;
+        let (messages, inbox) = async_channel::unbounded();
+        let host = AppHost {
+            store: Arc::new(Store::at("/nonexistent/tableminus", Box::new(tm_store::MemorySecrets::default()))),
+            messages,
+            open: Mutex::default(),
+            own: Mutex::default(),
+            changes: Mutex::new(AgentChanges::Allow),
+            allowed: Mutex::default(),
+            agents: Mutex::default(),
+        };
+        let shop = ConnectionConfig { name: "Shop".into(), ..ConnectionConfig::new(tm_core::Driver::Sqlite) };
+        assert_eq!(host.allow_change(&call(1, true), &shop), Ok(()));
+        // Answered as the user would in Agent Activity.
+        let user = std::thread::spawn(move || {
+            let Ok(Message::Ask { call, reply, .. }) = inbox.recv_blocking() else { panic!("not asked") };
+            reply.send(Reply::Decline).unwrap();
+            call
+        });
+        let far = Call { elsewhere: Some("on homebox".into()), ..call(2, true) };
+        assert_eq!(host.allow_change(&far, &shop), Err("The user declined to run this statement.".into()));
+        assert_eq!(user.join().unwrap(), 2);
     }
 
     #[test]

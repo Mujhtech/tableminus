@@ -321,7 +321,8 @@ pub enum DecimalMark {
     Comma,
 }
 
-/// What agents on this machine may do through the local MCP server.
+/// What agents may do through the MCP server, on this Mac and, when let
+/// in, on the user's tailnet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentSettings {
@@ -330,11 +331,17 @@ pub struct AgentSettings {
     /// The port it listens on, on 127.0.0.1.
     pub port: u16,
     pub changes: AgentChanges,
+    /// Listen on this Mac's Tailscale address too, on the same port, for
+    /// agents on the user's other machines.
+    pub tailnet: bool,
+    /// Tailscale logins let in from the tailnet besides the user's own
+    /// machines.
+    pub tailnet_logins: Vec<String>,
 }
 
 impl Default for AgentSettings {
     fn default() -> Self {
-        Self { enabled: false, port: 7420, changes: AgentChanges::Ask }
+        Self { enabled: false, port: 7420, changes: AgentChanges::Ask, tailnet: false, tailnet_logins: Vec::new() }
     }
 }
 
