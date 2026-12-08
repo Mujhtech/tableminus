@@ -122,6 +122,9 @@ pub struct Settings {
     pub record_history: bool,
     /// Open the connections left open at quitting again at launch.
     pub reopen_at_startup: bool,
+    /// Ping servers every 30 seconds, for connections that set no keep
+    /// alive of their own.
+    pub keep_alive: bool,
     /// How the SQL editor helps while typing.
     pub editor: EditorSettings,
     /// The assistant's provider and model; its key is in the keychain.
@@ -234,6 +237,7 @@ impl Default for Settings {
             font_size: 13,
             record_history: true,
             reopen_at_startup: true,
+            keep_alive: true,
             editor: EditorSettings::default(),
             ai: AiSettings::default(),
             agents: AgentSettings::default(),

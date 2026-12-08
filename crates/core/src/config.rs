@@ -251,7 +251,8 @@ impl Driver {
             // MongoDB's driver keeps its own connections alive.
             if self != Driver::Mongo {
                 fields.push(
-                    spec(Field::Option("keepalive"), "Keep alive", "Seconds between pings (empty: none)").advanced(),
+                    spec(Field::Option("keepalive"), "Keep alive", "Seconds between pings; empty: as Preferences say")
+                        .advanced(),
                 );
             }
         }

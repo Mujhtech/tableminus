@@ -583,6 +583,18 @@ impl SettingsView {
                 cx,
             ),
             section(
+                Some("Connections"),
+                vec![
+                    Row::new("Keep connections alive")
+                        .description(format!(
+                            "Ping servers every {} seconds so idle connections stay open, unless a connection sets its own",
+                            crate::state::KEEP_ALIVE_SECONDS
+                        ))
+                        .control(switch("keep-alive", settings.keep_alive, |s, on| s.keep_alive = on, cx)),
+                ],
+                cx,
+            ),
+            section(
                 Some("Data"),
                 vec![
                     Row::new("Rows per page")

@@ -5,6 +5,7 @@
 use std::{
     sync::{
         Arc,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     time::Duration,
@@ -16,6 +17,16 @@ use tm_core::{
     SafeMode, TableInfo, TableStats, TableStructure, TriggerInfo, Value,
 };
 use tm_ssh::Tunnel;
+
+/// Seconds between pings for connections that set none of their own; 0
+/// sends none.
+static DEFAULT_KEEP_ALIVE: AtomicU64 = AtomicU64::new(0);
+
+/// Ping connections opened from now on every `seconds` (0: never), unless
+/// they set their own.
+pub fn set_default_keep_alive(seconds: u64) {
+    DEFAULT_KEEP_ALIVE.store(seconds, Ordering::Relaxed);
+}
 
 pub fn connect(config: &ConnectionConfig) -> Result<Arc<dyn Database>> {
     // Files, HTTPS APIs and sockets have no host of their own to tunnel to.
@@ -36,12 +47,13 @@ pub fn connect(config: &ConnectionConfig) -> Result<Arc<dyn Database>> {
     for statement in statements(config.option("startup")) {
         db.execute(&statement).with_context(|| format!("running the startup statement {statement}"))?;
     }
-    let keep_alive = match (config.option("keepalive").trim(), ping(db.dialect())) {
-        ("", _) | (_, None) => None,
-        (seconds, Some(sql)) => {
-            let seconds: u64 = seconds.parse().context("keep alive takes a number of seconds")?;
-            (seconds > 0).then(|| KeepAlive::start(&db, sql, Duration::from_secs(seconds)))
-        }
+    let seconds = match config.option("keepalive").trim() {
+        "" => DEFAULT_KEEP_ALIVE.load(Ordering::Relaxed),
+        seconds => seconds.parse().context("keep alive takes a number of seconds")?,
+    };
+    let keep_alive = match ping(db.dialect()) {
+        Some(sql) if seconds > 0 => Some(KeepAlive::start(&db, sql, Duration::from_secs(seconds))),
+        _ => None,
     };
     // Read only: nothing offers to edit (and the app refuses statements
     // that write).

@@ -22,6 +22,7 @@ impl AppState {
     pub fn init(cx: &mut App) {
         let store = Arc::new(Store::open_default());
         let settings = store.settings();
+        apply_connections(&settings);
         cx.set_global(AppState { store, settings });
     }
 
@@ -37,12 +38,21 @@ impl AppState {
     pub fn set_settings(settings: Settings, cx: &mut App) -> anyhow::Result<()> {
         let settings = settings.clamped();
         let saved = Self::store(cx).save_settings(&settings);
+        apply_connections(&settings);
         cx.global_mut::<AppState>().settings = settings;
         crate::agents::apply_settings(cx);
         apply_appearance(None, cx);
         cx.refresh_windows();
         saved
     }
+}
+
+/// Seconds between keep-alive pings when Preferences ask for them.
+pub const KEEP_ALIVE_SECONDS: u64 = 30;
+
+/// What Preferences say about connections opened from now on.
+fn apply_connections(settings: &Settings) {
+    tm_connect::set_default_keep_alive(if settings.keep_alive { KEEP_ALIVE_SECONDS } else { 0 });
 }
 
 /// The interface's base text size. The component library is drawn for 16;
