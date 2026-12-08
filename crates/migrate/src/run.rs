@@ -455,6 +455,13 @@ fn copy_table(run: &Run, table: &TablePlan, checkpoint: &mut Checkpoint, save: &
         format!("{:.1}s", elapsed.as_secs_f64())
     };
     run.say(format!("Copied {name}: {} row{} in {took}.", group(copied_now), if copied_now == 1 { "" } else { "s" }));
+    // Statistics now rather than when autovacuum comes round, so the
+    // foreign keys checked later, and the first queries, plan with them.
+    // It reads a sample, so a big table takes seconds at most.
+    run.step(&format!("Analyzing {name}"));
+    if let Err(err) = run.target.execute(&format!("ANALYZE {target}")) {
+        run.fail(format!("{name} wasn't analyzed: {err:#}"));
+    }
     Ok(Outcome::Finished)
 }
 

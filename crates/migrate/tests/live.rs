@@ -211,6 +211,10 @@ fn migrates_and_resumes() {
     assert_eq!(one(pg, "SELECT encode(raw, 'hex') FROM shop.orders WHERE id = 10"), Value::from("00ff10"));
     assert_eq!(one(pg, "SELECT data->>'n' FROM shop.orders WHERE id = 11"), Value::from("2"));
     assert_eq!(one(pg, "SELECT flags FROM shop.orders WHERE id = 11"), Value::from("gift,rush"));
+    // Each table was analyzed as it was copied: PostgreSQL knows its size
+    // and its columns without waiting for autovacuum.
+    assert_eq!(one(pg, "SELECT reltuples::int FROM pg_class WHERE oid = 'shop.log'::regclass"), Value::Int(1234));
+    assert_eq!(one(pg, "SELECT count(*) FROM pg_stats WHERE schemaname = 'shop' AND tablename = 'orders'"), Value::Int(11));
     // Keys, indexes, comments and the identity.
     assert_eq!(one(pg, "SELECT count(*) FROM pg_constraint WHERE connamespace = 'shop'::regnamespace AND contype = 'f'"), Value::Int(2));
     assert_eq!(one(pg, "SELECT count(*) FROM pg_indexes WHERE schemaname = 'shop' AND indexname = 'users_email'"), Value::Int(1));
