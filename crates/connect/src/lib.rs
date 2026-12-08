@@ -18,6 +18,9 @@ use tm_core::{
 };
 use tm_ssh::Tunnel;
 
+mod sessions;
+use sessions::Sessions;
+
 /// Seconds between pings for connections that set none of their own; 0
 /// sends none.
 static DEFAULT_KEEP_ALIVE: AtomicU64 = AtomicU64::new(0);
@@ -28,7 +31,38 @@ pub fn set_default_keep_alive(seconds: u64) {
     DEFAULT_KEEP_ALIVE.store(seconds, Ordering::Relaxed);
 }
 
+/// Connect as `config` says. Where the driver holds a single session, a
+/// second one opens for the app's own reads when a long statement holds
+/// the first (see [`Sessions`]).
 pub fn connect(config: &ConnectionConfig) -> Result<Arc<dyn Database>> {
+    let db = session(config)?;
+    if !holds_one_session(config.driver) {
+        return Ok(db);
+    }
+    let config = config.clone();
+    Ok(Arc::new(Sessions::new(db, move || session(&config))))
+}
+
+/// Drivers whose connection is one session, which a statement holds until
+/// it's done. Files, HTTPS APIs, MongoDB's pool and Cassandra's sessions
+/// take requests side by side.
+fn holds_one_session(driver: Driver) -> bool {
+    matches!(
+        driver,
+        Driver::Postgres
+            | Driver::Cockroach
+            | Driver::Mysql
+            | Driver::ClickHouse
+            | Driver::Redis
+            | Driver::Valkey
+            | Driver::SqlServer
+            | Driver::Oracle
+    )
+}
+
+/// One session: the tunnel, the driver's connection, its startup
+/// statements and keep-alive.
+fn session(config: &ConnectionConfig) -> Result<Arc<dyn Database>> {
     // Files, HTTPS APIs and sockets have no host of their own to tunnel to.
     let tunnels = !config.driver.is_file_based() && !config.driver.is_cloud_api() && config.option("socket").is_empty();
     if config.ssh.is_some() && config.driver == Driver::Mongo && !config.option("uri").is_empty() {
