@@ -23,14 +23,15 @@ use gpui_kit::{
         resizable_panel,
         spinner::Spinner,
         tab::{Tab, TabBar},
-        table::{TableState},
+        table::{TableEvent, TableState},
         v_flex, v_resizable,
     },
     prelude::FluentBuilder as _,
     *,
 };
 use super::toast::{Toast, ToastExt as _};
-use tm_core::{Ask, ConnectionConfig, Database, Dialect, QueryResult};
+use tm_core::{Ask, ConnectionConfig, Database, Dialect, QueryResult, TableInfo, TableKind};
+use tm_edit::{ChangeSet, Target};
 use tm_export::Format;
 use tm_store::{CompleteKey, EditorSettings, Favorite, HistoryEntry};
 
@@ -64,6 +65,28 @@ struct ResultView {
     grid: Entity<TableState<ResultGrid>>,
     /// The grid drawn on its own, so typing in the editor doesn't draw it.
     view: Entity<super::grid::GridView>,
+    /// The statement whose rows these are.
+    statement: String,
+    /// Where edits to its rows go, when they come straight from one table.
+    edit: Option<EditTarget>,
+    /// How many rows have pending edits, as last seen.
+    changes: usize,
+    _subscriptions: [Subscription; 2],
+}
+
+/// The table a result's rows are written back to, as a table tab's are.
+#[derive(Clone)]
+struct EditTarget {
+    table: TableInfo,
+    primary_key: Vec<String>,
+    /// The type of each of the result's columns, in its order.
+    types: Vec<String>,
+}
+
+/// What a statement that returned no rows did.
+struct Message {
+    statement: String,
+    affected: Option<u64>,
 }
 
 /// A statement of a run, and its result and whether rows past the limit
@@ -119,6 +142,10 @@ pub struct QueryTab {
     /// cancelled.
     timed_out: bool,
     _timeout: Task<()>,
+    /// What each statement of the last run did, when none returned rows.
+    messages: Vec<Message>,
+    /// The row limit of the last run, to load a result again after a commit.
+    limit: Option<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -195,6 +222,8 @@ impl QueryTab {
             runs: 0,
             timed_out: false,
             _timeout: Task::ready(()),
+            messages: Vec::new(),
+            limit: None,
             _subscriptions: subscriptions,
         }
     }
@@ -525,6 +554,7 @@ impl QueryTab {
     }
 
     fn execute(&mut self, sql: String, limit: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        self.limit = limit;
         self.running = true;
         self.status = Some((true, "Running…".into()));
         self.runs += 1;
@@ -631,6 +661,7 @@ impl QueryTab {
         let mut affected = 0;
         self.failure = None;
         let mut results = Vec::new();
+        let mut messages = Vec::new();
         for (ix, (statement, outcome)) in outcomes.into_iter().enumerate() {
             match outcome {
                 Ok((result, more)) if result.has_rows() => {
@@ -643,15 +674,42 @@ impl QueryTab {
                         super::grid::pick_rows(state, cx)
                     });
                     let view = super::grid::GridView::new(grid.clone(), window, cx);
+                    // The commit bar follows the grid's edits.
+                    let changes = cx.observe(&grid, |this, grid, cx| {
+                        let n = grid.read(cx).delegate().changes.as_ref().map_or(0, |c| c.len());
+                        if let Some(result) = this.results.iter_mut().find(|r| r.grid == grid) {
+                            if result.changes != n {
+                                result.changes = n;
+                                cx.notify();
+                            }
+                        }
+                    });
+                    // A double-click edits a cell, once the rows can be.
+                    let edits = cx.subscribe_in(&grid, window, |_, grid, event: &TableEvent, window, cx| {
+                        if let TableEvent::DoubleClickedCell(row, col) = event {
+                            let (row, col) = (*row, *col);
+                            grid.update(cx, |state, cx| {
+                                let col = state.delegate().data_col(col);
+                                state.delegate_mut().begin_edit(row, col, window, cx)
+                            });
+                        }
+                    });
                     results.push(ResultView {
                         title: format!("{} · {}", first_words(&statement), rows_text(rows, more)).into(),
                         rows,
                         more,
                         grid,
                         view,
+                        statement: statement.clone(),
+                        edit: None,
+                        changes: 0,
+                        _subscriptions: [changes, edits],
                     });
                 }
-                Ok((result, _)) => affected += result.affected.unwrap_or(0),
+                Ok((result, _)) => {
+                    affected += result.affected.unwrap_or(0);
+                    messages.push(Message { statement: statement.trim().to_string(), affected: result.affected });
+                }
                 Err(error) => {
                     let title = match statements {
                         1 => "Query failed".to_string(),
@@ -683,14 +741,240 @@ impl QueryTab {
                 (true, parts.join(" · ").into())
             }
         });
-        // Keep the previous results visible when the new run returned none,
-        // unless it failed: the error takes their place.
-        if !results.is_empty() || self.failure.is_some() {
+        // A run that returned no rows says what each statement did in
+        // their place (a plan, which has neither, leaves them be).
+        if !results.is_empty() || self.failure.is_some() || !messages.is_empty() {
             let dialect = self.db.dialect();
             let cut = results.iter().any(|result| result.more);
             self.cut = sql.filter(|sql| cut && tm_sql::is_read_only(sql, dialect));
+            self.messages = if results.is_empty() && self.failure.is_none() { messages } else { Vec::new() };
             self.results = results;
             self.active_result = 0;
+            if self.results.len() == 1 {
+                self.find_editable(0, cx);
+            }
+        }
+    }
+
+    /// Let the result at `ix` be edited, as a table is, when its rows come
+    /// straight from one table with a primary key, every column of which
+    /// it has.
+    fn find_editable(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(result) = self.results.get(ix) else {
+            return;
+        };
+        if !self.db.can_edit() {
+            return;
+        }
+        let Some(table) = tm_sql::source_table(&result.statement, self.db.dialect()).and_then(|s| self.table_named(&s))
+        else {
+            return;
+        };
+        let grid = result.grid.clone();
+        let db = self.db.clone();
+        let task = cx.background_spawn({
+            let table = table.clone();
+            async move { db.columns(&table) }
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(columns) = task.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                let Some(result) = this.results.iter_mut().find(|r| r.grid == grid) else {
+                    return;
+                };
+                let primary_key: Vec<String> = columns.iter().filter(|c| c.primary_key).map(|c| c.name.clone()).collect();
+                if primary_key.is_empty() {
+                    return;
+                }
+                result.edit = result.grid.update(cx, |state, cx| {
+                    let grid = state.delegate_mut();
+                    let once = |name: &String| grid.columns.iter().filter(|c| *c == name).count() == 1;
+                    let known = |name: &String| columns.iter().any(|c| &c.name == name);
+                    if !primary_key.iter().all(once) || !grid.columns.iter().all(known) {
+                        return None;
+                    }
+                    let types = grid
+                        .columns
+                        .iter()
+                        .map(|name| columns.iter().find(|c| &c.name == name).map(|c| c.data_type.clone()).unwrap_or_default())
+                        .collect();
+                    grid.column_types = columns.iter().map(|c| (c.name.clone(), c.data_type.clone())).collect();
+                    grid.changes = Some(ChangeSet::new(grid.rows.len(), grid.columns.len()));
+                    state.refresh(cx);
+                    cx.notify();
+                    Some(EditTarget { table, primary_key, types })
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The table `source` names among the connection's: a table, not a
+    /// view, and only one by that name.
+    fn table_named(&self, source: &tm_sql::SourceTable) -> Option<TableInfo> {
+        let same = |a: &str, b: &str| if source.quoted { a == b } else { a.eq_ignore_ascii_case(b) };
+        let schema = self.schema.borrow();
+        let found: Vec<&TableInfo> = schema
+            .iter()
+            .map(|t| &t.table)
+            .filter(|t| same(&t.name, &source.name))
+            .filter(|t| match (&source.schema, &t.schema) {
+                (Some(wanted), Some(schema)) => wanted.eq_ignore_ascii_case(schema),
+                (Some(_), None) => false,
+                (None, _) => true,
+            })
+            .collect();
+        match found.as_slice() {
+            [table] if table.kind == TableKind::Table => Some((*table).clone()),
+            [_] => None,
+            // Not listed yet: as the statement names it.
+            [] if schema.is_empty() => Some(TableInfo {
+                schema: source.schema.clone(),
+                name: source.name.clone(),
+                kind: TableKind::Table,
+            }),
+            _ => None,
+        }
+    }
+
+    /// How many rows of the result shown have pending edits.
+    fn result_changes(&self) -> usize {
+        self.results.get(self.active_result).map_or(0, |r| r.changes)
+    }
+
+    /// Commit the edits made to the result shown, in one transaction, as the
+    /// connection's safe mode allows; then load its rows again.
+    fn commit_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(result) = self.results.get(self.active_result) else {
+            return;
+        };
+        let Some(edit) = result.edit.clone() else {
+            return;
+        };
+        let grid = result.grid.clone();
+        grid.update(cx, |state, cx| {
+            state.delegate_mut().commit_edit(cx);
+            cx.notify();
+        });
+        let dialect = self.db.dialect();
+        let statements = {
+            let delegate = grid.read(cx).delegate();
+            let Some(changes) = delegate.changes.as_ref().filter(|c| !c.is_empty()) else {
+                return;
+            };
+            let target = Target {
+                dialect,
+                table: &edit.table,
+                columns: &delegate.columns,
+                primary_key: &edit.primary_key,
+                rows: &delegate.rows,
+                types: &edit.types,
+            };
+            match changes.statements(&target) {
+                Ok(statements) => statements,
+                Err(err) => {
+                    window.push_toast(Toast::error(err.to_string()), cx);
+                    return;
+                }
+            }
+        };
+        let guard = Guard::new(&self.config);
+        if guard.ask_for(&statements, dialect, true, cx) == Ask::Nothing {
+            return self.run_commit(grid, statements, window, cx);
+        }
+        let weak = cx.entity().downgrade();
+        let to_run = statements.clone();
+        guard.run(&statements, dialect, true, "Commit", window, cx, move |window, cx| {
+            let (grid, statements) = (grid.clone(), to_run.clone());
+            weak.update(cx, |tab, cx| tab.run_commit(grid, statements, window, cx)).ok();
+        });
+    }
+
+    fn run_commit(
+        &mut self,
+        grid: Entity<TableState<ResultGrid>>,
+        statements: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let db = self.db.clone();
+        let changed = grid.read(cx).delegate().changes.as_ref().map_or(0, |c| c.len());
+        let task = cx.background_spawn(async move { db.execute_in_transaction(&statements) });
+        cx.spawn_in(window, async move |this, cx| {
+            let committed = task.await;
+            this.update_in(cx, |this, window, cx| match committed {
+                Ok(_) => {
+                    window.push_toast(Toast::success(format!("Committed {}", count(changed, "change"))), cx);
+                    this.reload_result(grid, window, cx);
+                }
+                Err(err) => {
+                    let text = format!("Couldn't commit: {}", super::error_text(&err));
+                    window.push_toast(Toast::error(text), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Run a result's statement again, for its rows as they now are.
+    fn reload_result(&mut self, grid: Entity<TableState<ResultGrid>>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(result) = self.results.iter().find(|r| r.grid == grid) else {
+            return;
+        };
+        let (db, statement, limit) = (self.db.clone(), result.statement.clone(), self.limit);
+        let task = cx.background_spawn(async move {
+            match limit {
+                Some(limit) => db.execute_limited(&statement, limit),
+                None => db.execute(&statement).map(|result| (result, false)),
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = task.await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(result) = this.results.iter_mut().find(|r| r.grid == grid) else {
+                    return;
+                };
+                match loaded {
+                    Ok((rows, more)) => {
+                        result.rows = rows.rows.len();
+                        result.more = more;
+                        result.title =
+                            format!("{} · {}", first_words(&result.statement), rows_text(result.rows, more)).into();
+                        grid.update(cx, |state, cx| {
+                            state.delegate_mut().set_result(rows, true);
+                            state.refresh(cx);
+                            cx.notify();
+                        });
+                    }
+                    Err(err) => {
+                        let text = format!("Couldn't load the rows again: {}", super::error_text(&err));
+                        window.push_toast(Toast::error(text), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Drop the edits made to the result shown.
+    fn discard_result(&mut self, cx: &mut Context<Self>) {
+        if let Some(result) = self.results.get(self.active_result) {
+            result.grid.update(cx, |state, cx| {
+                let grid = state.delegate_mut();
+                grid.cancel_edit();
+                if let Some(changes) = &mut grid.changes {
+                    changes.clear();
+                }
+                state.refresh(cx);
+                cx.notify();
+            });
         }
     }
 
@@ -999,6 +1283,49 @@ impl QueryTab {
     }
 
     /// Before anything has run: how to run it.
+    /// What each statement of a run that returned no rows did, as
+    /// TablePlus lists it: "Query 1 OK", the statement, and the rows it
+    /// changed.
+    fn render_messages(&self, cx: &App) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, success, mono) = (theme.muted_foreground, theme.success, theme.mono_font_family.clone());
+        let lines = self.messages.iter().enumerate().map(|(ix, message)| {
+            let did = match message.affected {
+                Some(n) => format!("{} affected", count(n as usize, "row")),
+                None => "Done".to_string(),
+            };
+            let statement = message.statement.split_whitespace().collect::<Vec<_>>().join(" ");
+            h_flex()
+                .id(("message", ix))
+                .w_full()
+                .gap_2()
+                .py_1()
+                .child(Icon::new(IconName::CircleCheck).size(px(14.)).text_color(success))
+                .child(div().flex_shrink_0().text_sm().font_medium().child(format!("Query {} OK", ix + 1)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_xs()
+                        .font_family(mono.clone())
+                        .text_color(muted)
+                        .child(statement),
+                )
+                .child(div().flex_shrink_0().text_sm().child(did))
+        });
+        v_flex()
+            .id("messages")
+            .size_full()
+            .overflow_y_scroll()
+            .px_4()
+            .py_3()
+            .gap_1()
+            .children(lines)
+    }
+
     fn render_hint(&self, cx: &App) -> impl IntoElement {
         // Keys in a column of their own, so the words line up.
         let line = |keys: &'static str, text: &'static str| {
@@ -1025,7 +1352,10 @@ impl QueryTab {
         // The assistant's buttons show once a provider is set.
         let ai = AppState::settings(cx).ai.provider.is_some();
         let failure = self.failure.as_ref().map(|failure| self.render_failure(failure, ai, cx));
-        let hint = (self.failure.is_none() && self.results.is_empty() && !self.running).then(|| self.render_hint(cx));
+        let hint = (self.failure.is_none() && self.results.is_empty() && self.messages.is_empty() && !self.running)
+            .then(|| self.render_hint(cx));
+        let messages = (self.failure.is_none() && self.results.is_empty() && !self.messages.is_empty())
+            .then(|| self.render_messages(cx));
         let tabs = self
             .results
             .iter()
@@ -1051,6 +1381,7 @@ impl QueryTab {
                     .overflow_hidden()
                     .children(failure)
                     .children(hint)
+                    .children(messages)
                     .when_some(self.results.get(self.active_result), |d, result| {
                         d.child(div().flex_1().overflow_hidden().child(super::grid::cached(result.view.clone())))
                     }),
@@ -1156,6 +1487,30 @@ impl QueryTab {
                     // A long query is seen to be at work.
                     .when(self.running, |d| {
                         d.child(Spinner::new().xsmall().color(cx.theme().muted_foreground))
+                    })
+                    .when(self.result_changes() > 0 && !self.running, |d| {
+                        let n = self.result_changes();
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("{} edited", count(n, "row"))),
+                        )
+                        .child(
+                            Button::new("discard-result")
+                                .ghost()
+                                .xsmall()
+                                .label("Discard")
+                                .on_click(cx.listener(|this, _, _, cx| this.discard_result(cx))),
+                        )
+                        .child(
+                            Button::new("commit-result")
+                                .primary()
+                                .xsmall()
+                                .label("Commit")
+                                .tooltip("Write the edits to the table (⌘S)")
+                                .on_click(cx.listener(|this, _, window, cx| this.commit_result(window, cx))),
+                        )
                     })
                     .when_some(self.cut.clone().filter(|_| !self.running), |d, sql| {
                         d.child(
@@ -1282,7 +1637,14 @@ impl Render for QueryTab {
             .on_action(cx.listener(|this, _: &SaveFavorite, window, cx| {
                 this.save_favorite(window, cx)
             }))
-            .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save(window, cx)))
+            // ⌘S commits edits to the result, as in a table; else saves.
+            .on_action(cx.listener(|this, _: &SaveQuery, window, cx| {
+                if this.result_changes() > 0 {
+                    this.commit_result(window, cx);
+                } else {
+                    this.save(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &SaveQueryAs, window, cx| this.save_as(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleComment, window, cx| this.toggle_comment(window, cx)))
             .on_action(cx.listener(|this, _: &CancelQuery, _, cx| this.cancel(cx)))

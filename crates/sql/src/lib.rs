@@ -12,6 +12,7 @@ mod fixes;
 mod filter;
 mod keywords;
 mod params;
+mod source;
 mod typing;
 
 use std::ops::Range;
@@ -25,6 +26,7 @@ pub use filter::{Filter, Operator, where_clause};
 pub use fixes::{missing_table, rename_table, similar_names};
 pub use keywords::KEYWORDS;
 pub use params::{Param, bind, params};
+pub use source::{SourceTable, source_table};
 pub use typing::keyword_before;
 use tm_core::Dialect;
 
