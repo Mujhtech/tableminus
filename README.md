@@ -116,7 +116,7 @@ is sometimes skipped, so start with `wait`.
 ## What works
 
 - **Engines**: SQLite, PostgreSQL, MySQL/MariaDB, CockroachDB, Amazon
-  Redshift, Greenplum, SingleStore, DuckDB, ClickHouse, Cassandra/ScyllaDB,
+  Redshift, Greenplum, SingleStore, Vertica, DuckDB, ClickHouse, Cassandra/ScyllaDB,
   Redis, Valkey, MongoDB, Cloudflare D1, libSQL/Turso, Elasticsearch/OpenSearch,
   InfluxDB 3, Amazon DynamoDB, BigQuery, Snowflake, Amazon Athena, SQL Server,
   Oracle. Redis query tabs run commands (one
@@ -270,6 +270,6 @@ crates/
   driver-clickhouse/  driver-cassandra/  driver-redis/   driver-mongo/
   driver-d1/        driver-libsql/      driver-bigquery/  driver-snowflake/
   driver-elasticsearch/ driver-influxdb/ driver-dynamodb/ driver-athena/
-  driver-sqlserver/ driver-oracle/
+  driver-sqlserver/ driver-oracle/ driver-vertica/
   connect/          tunnel + pick the driver
 ```

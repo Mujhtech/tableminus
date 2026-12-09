@@ -1,0 +1,13 @@
+[package]
+name = "tm-driver-vertica"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+md-5 = "0.10.6"
+native-tls = "0.2.18"
+sha2 = "0.10.9"
+tm-core.workspace = true
+tm-sql.workspace = true

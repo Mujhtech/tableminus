@@ -40,6 +40,8 @@ pub enum Driver {
     DynamoDb,
     /// Amazon Athena, over its JSON API.
     Athena,
+    /// Vertica, over its client protocol.
+    Vertica,
 }
 
 /// Where a connection setting is kept in [`ConnectionConfig`].
@@ -135,7 +137,7 @@ const MYSQL_SSL: &[(&str, &str)] =
 const ENCRYPT: &[(&str, &str)] = &[("on", "On"), ("off", "Off"), ("required", "Required")];
 
 impl Driver {
-    pub const ALL: [Driver; 23] = [
+    pub const ALL: [Driver; 24] = [
         Driver::Sqlite,
         Driver::Postgres,
         Driver::Mysql,
@@ -143,6 +145,7 @@ impl Driver {
         Driver::Redshift,
         Driver::Greenplum,
         Driver::SingleStore,
+        Driver::Vertica,
         Driver::DuckDb,
         Driver::ClickHouse,
         Driver::Cassandra,
@@ -186,6 +189,7 @@ impl Driver {
             Driver::InfluxDb => "InfluxDB",
             Driver::DynamoDb => "DynamoDB",
             Driver::Athena => "Athena",
+            Driver::Vertica => "Vertica",
         }
     }
 
@@ -215,6 +219,7 @@ impl Driver {
             Driver::InfluxDb => "IX",
             Driver::DynamoDb => "DY",
             Driver::Athena => "AT",
+            Driver::Vertica => "VT",
         }
     }
 
@@ -224,6 +229,7 @@ impl Driver {
             Driver::Snowflake => 443,
             Driver::Postgres | Driver::Greenplum => 5432,
             Driver::Redshift => 5439,
+            Driver::Vertica => 5433,
             Driver::Mysql | Driver::SingleStore => 3306,
             Driver::Cockroach => 26257,
             Driver::ClickHouse => 8123,
@@ -243,6 +249,7 @@ impl Driver {
             Driver::Mysql | Driver::Cockroach | Driver::SingleStore => "root",
             Driver::Redshift => "awsuser",
             Driver::Greenplum => "gpadmin",
+            Driver::Vertica => "dbadmin",
             Driver::Elasticsearch => "elastic",
             Driver::ClickHouse => "default",
             Driver::SqlServer => "sa",
@@ -279,11 +286,17 @@ impl Driver {
 
     /// Whether the server lists its sessions as its dialect's engine does,
     /// for the Processes tab: Redshift's catalog doesn't, nor do the SQL
-    /// layers of Elasticsearch, InfluxDB, DynamoDB and Athena.
+    /// layers of Elasticsearch, InfluxDB, DynamoDB and Athena; Vertica
+    /// keeps its own (v_monitor.sessions).
     pub fn lists_processes(self) -> bool {
         !matches!(
             self,
-            Driver::Redshift | Driver::Elasticsearch | Driver::InfluxDb | Driver::DynamoDb | Driver::Athena
+            Driver::Redshift
+                | Driver::Elasticsearch
+                | Driver::InfluxDb
+                | Driver::DynamoDb
+                | Driver::Athena
+                | Driver::Vertica
         )
     }
 
@@ -311,6 +324,7 @@ impl Driver {
             | Driver::Cockroach
             | Driver::Redshift
             | Driver::Greenplum
+            | Driver::Vertica
             | Driver::Elasticsearch
             | Driver::InfluxDb
             // And PartiQL, and Athena's (Trino's).
@@ -372,6 +386,11 @@ impl Driver {
                 fields.push(spec(Option("sslmode"), "SSL mode", "").choice(PG_SSL));
                 fields.push(ca("Optional root certificate (.crt)"));
                 fields.push(socket("/tmp or /var/run/postgresql (instead of the host)"));
+                fields
+            }
+            Driver::Vertica => {
+                let mut fields = server("Database", "Empty: the one the node serves");
+                fields.push(spec(Option("sslmode"), "SSL mode", "").choice(PG_SSL));
                 fields
             }
             Driver::Redshift => {
@@ -700,6 +719,7 @@ impl ConnectionConfig {
             "cockroachdb" | "cockroach" | "crdb" => Driver::Cockroach,
             "redshift" | "jdbc:redshift" => Driver::Redshift,
             "greenplum" | "cloudberry" => Driver::Greenplum,
+            "vertica" => Driver::Vertica,
             "mysql" | "mariadb" => Driver::Mysql,
             "singlestore" | "memsql" => Driver::SingleStore,
             "libsql" => Driver::Libsql,

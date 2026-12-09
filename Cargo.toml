@@ -45,6 +45,7 @@ tm-driver-mysql = { path = "crates/driver-mysql" }
 tm-driver-postgres = { path = "crates/driver-postgres" }
 tm-driver-sqlite = { path = "crates/driver-sqlite" }
 tm-driver-sqlserver = { path = "crates/driver-sqlserver" }
+tm-driver-vertica = { path = "crates/driver-vertica" }
 tm-driver-oracle = { path = "crates/driver-oracle" }
 tm-edit = { path = "crates/edit" }
 tm-export = { path = "crates/export" }

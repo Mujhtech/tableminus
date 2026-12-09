@@ -9469,6 +9469,7 @@ dependencies = [
  "tm-driver-snowflake",
  "tm-driver-sqlite",
  "tm-driver-sqlserver",
+ "tm-driver-vertica",
  "tm-ssh",
 ]
 
@@ -9709,6 +9710,18 @@ dependencies = [
  "tm-sql",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "tm-driver-vertica"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "md-5 0.10.6",
+ "native-tls",
+ "sha2 0.10.9",
+ "tm-core",
+ "tm-sql",
 ]
 
 [[package]]

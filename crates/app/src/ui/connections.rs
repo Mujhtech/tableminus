@@ -65,6 +65,7 @@ pub fn driver_color(driver: Driver, _: &App) -> Hsla {
         Driver::InfluxDb => 0x5146c4,
         Driver::DynamoDb => 0x3b48cc,
         Driver::Athena => 0x7b3fe4,
+        Driver::Vertica => 0x1f5fa8,
     })
     .into()
 }
@@ -244,6 +245,7 @@ fn engine_aliases(driver: Driver) -> &'static str {
         Driver::InfluxDb => "influx time series metrics",
         Driver::DynamoDb => "aws amazon dynamo partiql nosql",
         Driver::Athena => "aws amazon presto trino glue s3 lake",
+        Driver::Vertica => "opentext microfocus columnar analytics",
         Driver::SqlServer => "mssql azure",
         Driver::Mongo => "atlas",
         Driver::BigQuery => "google gcp",

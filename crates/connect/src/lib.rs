@@ -59,6 +59,7 @@ fn holds_one_session(driver: Driver) -> bool {
             | Driver::Redis
             | Driver::Valkey
             | Driver::SqlServer
+            | Driver::Vertica
             | Driver::Oracle
     )
 }
@@ -217,6 +218,7 @@ fn open(config: &ConnectionConfig) -> Result<Arc<dyn Database>> {
         Driver::InfluxDb => driver!("influxdb", tm_driver_influxdb::InfluxDb::connect(config)),
         Driver::DynamoDb => driver!("dynamodb", tm_driver_dynamodb::DynamoDb::connect(config)),
         Driver::Athena => driver!("athena", tm_driver_athena::Athena::connect(config)),
+        Driver::Vertica => driver!("vertica", tm_driver_vertica::Vertica::connect(config)),
         Driver::BigQuery => driver!("bigquery", tm_driver_bigquery::BigQuery::connect(config)),
         Driver::Snowflake => driver!("snowflake", tm_driver_snowflake::Snowflake::connect(config)),
         Driver::SqlServer => driver!("sqlserver", tm_driver_sqlserver::SqlServer::connect(config)),
