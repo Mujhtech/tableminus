@@ -62,6 +62,7 @@ pub fn driver_color(driver: Driver, _: &App) -> Hsla {
         Driver::SingleStore => 0x8a1fd1,
         Driver::Libsql => 0x14857a,
         Driver::Elasticsearch => 0x00799d,
+        Driver::InfluxDb => 0x5146c4,
     })
     .into()
 }
@@ -238,6 +239,7 @@ fn engine_aliases(driver: Driver) -> &'static str {
         Driver::SingleStore => "memsql",
         Driver::Libsql => "turso sqld",
         Driver::Elasticsearch => "opensearch elastic kibana search",
+        Driver::InfluxDb => "influx time series metrics",
         Driver::SqlServer => "mssql azure",
         Driver::Mongo => "atlas",
         Driver::BigQuery => "google gcp",
@@ -1749,6 +1751,7 @@ impl ConnectionsView {
             Driver::Elasticsearch => Some(
                 "Query tabs run SQL, or requests as in Dev Tools: GET /orders/_search, its JSON body below.",
             ),
+            Driver::InfluxDb => Some("InfluxDB 3 Core or Enterprise, on port 8181; query tabs run SQL or InfluxQL."),
             _ => None,
         };
 

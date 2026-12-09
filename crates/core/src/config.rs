@@ -34,6 +34,8 @@ pub enum Driver {
     Libsql,
     /// Elasticsearch or OpenSearch, over its REST API.
     Elasticsearch,
+    /// InfluxDB 3, over its HTTP query API.
+    InfluxDb,
 }
 
 /// Where a connection setting is kept in [`ConnectionConfig`].
@@ -129,7 +131,7 @@ const MYSQL_SSL: &[(&str, &str)] =
 const ENCRYPT: &[(&str, &str)] = &[("on", "On"), ("off", "Off"), ("required", "Required")];
 
 impl Driver {
-    pub const ALL: [Driver; 20] = [
+    pub const ALL: [Driver; 21] = [
         Driver::Sqlite,
         Driver::Postgres,
         Driver::Mysql,
@@ -148,6 +150,7 @@ impl Driver {
         Driver::Valkey,
         Driver::Mongo,
         Driver::Elasticsearch,
+        Driver::InfluxDb,
         Driver::SqlServer,
         Driver::Oracle,
     ];
@@ -174,6 +177,7 @@ impl Driver {
             Driver::SingleStore => "SingleStore",
             Driver::Libsql => "libSQL",
             Driver::Elasticsearch => "Elasticsearch",
+            Driver::InfluxDb => "InfluxDB",
         }
     }
 
@@ -200,6 +204,7 @@ impl Driver {
             Driver::SingleStore => "S2",
             Driver::Libsql => "LS",
             Driver::Elasticsearch => "ES",
+            Driver::InfluxDb => "IX",
         }
     }
 
@@ -218,6 +223,7 @@ impl Driver {
             Driver::SqlServer => 1433,
             Driver::Oracle => 1521,
             Driver::Elasticsearch => 9200,
+            Driver::InfluxDb => 8181,
         }
     }
 
@@ -255,20 +261,21 @@ impl Driver {
                 | Driver::Redshift
                 | Driver::SingleStore
                 | Driver::Elasticsearch
+                | Driver::InfluxDb
         )
     }
 
     /// Whether the server lists its sessions as its dialect's engine does,
-    /// for the Processes tab: Redshift's catalog and Elasticsearch's SQL
-    /// don't.
+    /// for the Processes tab: Redshift's catalog doesn't, nor do the SQL
+    /// layers of Elasticsearch and InfluxDB.
     pub fn lists_processes(self) -> bool {
-        !matches!(self, Driver::Redshift | Driver::Elasticsearch)
+        !matches!(self, Driver::Redshift | Driver::Elasticsearch | Driver::InfluxDb)
     }
 
     /// Whether a backup in SQL (and a restore from one) works here: not
     /// where SQL only reads.
     pub fn backs_up_in_sql(self) -> bool {
-        !matches!(self, Driver::Elasticsearch)
+        !matches!(self, Driver::Elasticsearch | Driver::InfluxDb)
     }
 
     /// Engines reached over HTTPS APIs rather than a host and port (so no
@@ -281,9 +288,13 @@ impl Driver {
         match self {
             Driver::Sqlite | Driver::D1 | Driver::Libsql => Dialect::Sqlite,
             // Elasticsearch's SQL quotes as PostgreSQL does.
-            Driver::Postgres | Driver::Cockroach | Driver::Redshift | Driver::Greenplum | Driver::Elasticsearch => {
-                Dialect::Postgres
-            }
+            // And InfluxDB's (DataFusion's).
+            Driver::Postgres
+            | Driver::Cockroach
+            | Driver::Redshift
+            | Driver::Greenplum
+            | Driver::Elasticsearch
+            | Driver::InfluxDb => Dialect::Postgres,
             Driver::Mysql | Driver::SingleStore => Dialect::Mysql,
             Driver::DuckDb => Dialect::DuckDb,
             Driver::ClickHouse => Dialect::ClickHouse,
@@ -424,6 +435,13 @@ impl Driver {
                 spec(Flag("tls"), "Use HTTPS", ""),
                 ca("Optional CA certificate (.crt), such as http_ca.crt"),
                 spec(Flag("trust_cert"), "Trust server certificate", "").advanced(),
+            ],
+            Driver::InfluxDb => vec![
+                spec(Host, "Host", "127.0.0.1 or https://…"),
+                spec(Port, "Port", ""),
+                spec(Password, "Token", "apiv3_… (empty: none)"),
+                spec(Database, "Database", "The first one when empty"),
+                spec(Flag("tls"), "Use HTTPS", ""),
             ],
             Driver::Libsql => vec![
                 spec(Host, "URL", "libsql://db-org.turso.io or http://127.0.0.1:8080"),
@@ -642,6 +660,7 @@ impl ConnectionConfig {
             "singlestore" | "memsql" => Driver::SingleStore,
             "libsql" => Driver::Libsql,
             "elasticsearch" | "opensearch" | "es" => Driver::Elasticsearch,
+            "influxdb" | "influx" | "influxdb3" => Driver::InfluxDb,
             "sqlite" | "sqlite3" | "file" => Driver::Sqlite,
             "duckdb" => Driver::DuckDb,
             "clickhouse" | "clickhouses" => Driver::ClickHouse,

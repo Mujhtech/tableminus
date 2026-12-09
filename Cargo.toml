@@ -33,6 +33,7 @@ tm-driver-d1 = { path = "crates/driver-d1" }
 tm-driver-libsql = { path = "crates/driver-libsql" }
 tm-driver-duckdb = { path = "crates/driver-duckdb" }
 tm-driver-elasticsearch = { path = "crates/driver-elasticsearch" }
+tm-driver-influxdb = { path = "crates/driver-influxdb" }
 tm-driver-mongo = { path = "crates/driver-mongo" }
 tm-driver-redis = { path = "crates/driver-redis" }
 tm-driver-snowflake = { path = "crates/driver-snowflake" }

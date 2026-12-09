@@ -9443,6 +9443,7 @@ dependencies = [
  "tm-driver-d1",
  "tm-driver-duckdb",
  "tm-driver-elasticsearch",
+ "tm-driver-influxdb",
  "tm-driver-libsql",
  "tm-driver-mongo",
  "tm-driver-mysql",
@@ -9549,6 +9550,17 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "serde_json",
+ "tm-core",
+ "tm-http",
+ "tm-sql",
+]
+
+[[package]]
+name = "tm-driver-influxdb"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "serde_json",
  "tm-core",
  "tm-http",
