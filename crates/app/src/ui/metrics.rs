@@ -6,6 +6,7 @@
 use std::{
     cell::Cell,
     collections::HashMap,
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -26,11 +27,14 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use tm_core::{Ask, ConnectionConfig, Database, QueryResult, Value};
+use tm_core::{Ask, ConnectionConfig, Database, Dialect, QueryResult, TableInfo, TableKind, Value};
+use tm_export::Format;
 
 use super::{
+    backup, export,
     grid::ResultGrid,
-    guard::Guard,
+    guard::{self, Guard},
+    import,
     toast::{Toast, ToastExt as _},
 };
 use crate::{
@@ -59,6 +63,10 @@ struct Live {
     input: Option<Entity<InputState>>,
     /// A dropdown's pick, before it is submitted.
     picked: Option<String>,
+    /// An importer's tables to choose from, once read.
+    tables: Option<Result<Vec<TableInfo>, String>>,
+    /// An exporter's or importer's last word, where it couldn't go on.
+    note: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -76,7 +84,22 @@ struct Editing {
     query: Entity<TextareaState>,
     variable: Entity<InputState>,
     values: Entity<TextareaState>,
+    database: Entity<InputState>,
 }
+
+/// A connection object's connection, opened for what it is linked to.
+struct Remote {
+    /// The saved connection and database it was opened for.
+    key: (u64, String),
+    config: ConnectionConfig,
+    db: Option<Arc<dyn Database>>,
+    error: Option<String>,
+    /// Objects to run once it is open.
+    waiting: Vec<u64>,
+}
+
+/// Why a board won't run a statement.
+const WRITES: &str = "This statement writes: the connection's safe mode keeps boards to reading.";
 
 pub struct MetricsTab {
     db: Arc<dyn Database>,
@@ -87,6 +110,8 @@ pub struct MetricsTab {
     selected: Option<u64>,
     editing: Option<Editing>,
     live: HashMap<u64, Live>,
+    /// Connection objects' connections, by object.
+    remotes: HashMap<u64, Remote>,
     /// Timed refreshes run (the toolbar's Status).
     running: bool,
     locked: bool,
@@ -123,6 +148,7 @@ impl MetricsTab {
             selected: None,
             editing: None,
             live: HashMap::new(),
+            remotes: HashMap::new(),
             running: true,
             locked: false,
             show_grid: true,
@@ -155,6 +181,7 @@ impl MetricsTab {
         self.selected = None;
         self.editing = None;
         self.live.clear();
+        self.remotes.clear();
         let ids: Vec<u64> = self.board().objects.iter().map(|o| o.id).collect();
         for id in &ids {
             self.make_live(*id, window, cx);
@@ -213,33 +240,56 @@ impl MetricsTab {
         }
     }
 
-    /// Run object `id`'s query, with the values linked to it.
+    /// Run object `id`'s query, with the values linked to it; a
+    /// connection object opens its connection.
     fn refresh(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(object) = self.board().object(id) else { return };
+        if object.kind == Kind::Connection {
+            let key = (object.connection, object.database.trim().to_string());
+            if !self.remotes.get(&id).is_some_and(|r| r.key == key) {
+                self.open_remote(id, cx);
+            }
+            return;
+        }
         let wants_rows = object.kind.shows_rows() || (object.kind == Kind::Dropdown && !object.query.trim().is_empty());
         if !wants_rows {
             return;
         }
         let sql = metrics::bind(object.query.trim(), &self.board().values_for(id));
-        let Some(live) = self.live.get_mut(&id) else { return };
         if sql.is_empty() {
-            live.result = None;
+            if let Some(live) = self.live.get_mut(&id) {
+                live.result = None;
+            }
             cx.notify();
             return;
         }
+        let found = self.db_for(id, cx);
+        let Some(live) = self.live.get_mut(&id) else { return };
+        let (db, config) = match found {
+            Ok(Some(found)) => found,
+            // It runs once its connection is open.
+            Ok(None) => {
+                live.loading = true;
+                cx.notify();
+                return;
+            }
+            Err(err) => {
+                live.loading = false;
+                live.result = Some(Err(err));
+                cx.notify();
+                return;
+            }
+        };
         // Boards read. A write runs only where the safe mode wouldn't ask.
-        let dialect = self.db.dialect();
-        if !tm_sql::is_read_only(&sql, dialect)
-            && Guard::new(&self.config).ask_for(std::slice::from_ref(&sql), dialect, true, cx) != Ask::Nothing
-        {
-            live.result = Some(Err("This statement writes: the connection's safe mode keeps boards to reading.".into()));
+        let dialect = db.dialect();
+        if !reads_or_may_write(&sql, &config, dialect, cx) {
+            live.result = Some(Err(WRITES.into()));
             cx.notify();
             return;
         }
         live.loading = true;
         live.seq += 1;
         let seq = live.seq;
-        let db = self.db.clone();
         let task = cx.background_spawn(async move { db.execute_limited(&sql, ROW_LIMIT) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -262,6 +312,219 @@ impl MetricsTab {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Where object `id` runs: the board's connection, or the one a
+    /// connection object linked to it opens. `Ok(None)` while that one
+    /// opens: `id` runs again once it is open.
+    #[allow(clippy::type_complexity)]
+    fn db_for(&mut self, id: u64, cx: &mut Context<Self>) -> Result<Option<(Arc<dyn Database>, ConnectionConfig)>, String> {
+        let Some(source) = self.board().connection_of(id).cloned() else {
+            return Ok(Some((self.db.clone(), self.config.clone())));
+        };
+        let key = (source.connection, source.database.trim().to_string());
+        let Some(remote) = self.remotes.get_mut(&source.id).filter(|r| r.key == key) else {
+            self.open_remote(source.id, cx);
+            return self.db_for(id, cx);
+        };
+        if let Some(error) = &remote.error {
+            return Err(format!("{}: {error}", name_of(&source)));
+        }
+        match &remote.db {
+            Some(db) => Ok(Some((db.clone(), remote.config.clone()))),
+            None => {
+                if !remote.waiting.contains(&id) {
+                    remote.waiting.push(id);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Open connection object `id`'s connection, in the background; then
+    /// run what waits on it.
+    fn open_remote(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(object) = self.board().object(id).cloned() else { return };
+        let database = object.database.trim().to_string();
+        let key = (object.connection, database.clone());
+        let saved = (object.connection != 0).then(|| AppState::store(cx).connection(object.connection)).flatten();
+        let Some(base) = saved else {
+            let error = match object.connection {
+                0 => "Choose a saved connection in its settings.",
+                _ => "Its saved connection is gone: choose another in its settings.",
+            };
+            let config = self.config.clone();
+            self.remotes.insert(id, Remote { key, config, db: None, error: Some(error.into()), waiting: Vec::new() });
+            cx.notify();
+            return;
+        };
+        let config = if base.driver.is_file_based() || database.is_empty() { base } else { base.with_database(&database) };
+        let remote = Remote { key: key.clone(), config: config.clone(), db: None, error: None, waiting: Vec::new() };
+        self.remotes.insert(id, remote);
+        let task = cx.background_spawn(async move { tm_connect::connect(&config) });
+        cx.spawn(async move |this, cx| {
+            let opened = task.await;
+            this.update(cx, |this, cx| {
+                let Some(remote) = this.remotes.get_mut(&id).filter(|r| r.key == key) else { return };
+                match opened {
+                    Ok(db) => remote.db = Some(db),
+                    Err(err) => remote.error = Some(super::error_text(&err)),
+                }
+                for target in std::mem::take(&mut remote.waiting) {
+                    this.refresh(target, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Open connection object `id`'s connection again, and run what it is
+    /// linked to there.
+    fn reconnect(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.remotes.remove(&id);
+        self.open_remote(id, cx);
+        for target in self.board().using(id) {
+            self.refresh(target, cx);
+        }
+    }
+
+    fn note(&mut self, id: u64, note: Option<String>, cx: &mut Context<Self>) {
+        if let Some(live) = self.live.get_mut(&id) {
+            live.loading = false;
+            live.note = note;
+        }
+        cx.notify();
+    }
+
+    /// Exporter `id`: run its query, every row, then save them where asked
+    /// (or at `path`, in a scripted run, as its extension says).
+    fn export(&mut self, id: u64, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(object) = self.board().object(id).cloned() else { return };
+        let sql = metrics::bind(object.query.trim(), &self.board().values_for(id));
+        if sql.is_empty() {
+            return self.note(id, Some("Write its query in the panel on the right first.".into()), cx);
+        }
+        let (db, config) = match self.db_for(id, cx) {
+            Ok(Some(found)) => found,
+            Ok(None) => return self.note(id, Some("Its connection is still opening: try again in a moment.".into()), cx),
+            Err(err) => return self.note(id, Some(err), cx),
+        };
+        let dialect = db.dialect();
+        if !reads_or_may_write(&sql, &config, dialect, cx) {
+            return self.note(id, Some(WRITES.into()), cx);
+        }
+        let extension = path.as_ref().and_then(|p| p.extension()).map(|e| e.to_string_lossy().to_lowercase());
+        let format = format_of(extension.as_deref().unwrap_or(&object.format));
+        if let Some(live) = self.live.get_mut(&id) {
+            live.loading = true;
+            live.note = None;
+        }
+        cx.notify();
+        let name = name_of(&object);
+        let task = cx.background_spawn(async move { db.execute(&sql).map(|rows| (rows, sql)) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok((rows, sql)) => {
+                    this.note(id, None, cx);
+                    let table = tm_sql::source_table(&sql, dialect)
+                        .map(|t| TableInfo { schema: t.schema, ..TableInfo::new(t.name) });
+                    let source = export::ExportSource {
+                        columns: rows.columns,
+                        rows: rows.rows,
+                        table,
+                        dialect,
+                        name,
+                        whole: None,
+                    };
+                    match path {
+                        Some(path) => export::save_to(Rc::new(source), format, false, path, window, cx),
+                        None => export::save(Rc::new(source), format, false, window, cx),
+                    }
+                }
+                Err(err) => this.note(id, Some(super::error_text(&err)), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Importer `id`: a CSV or JSON file into its table, through the
+    /// import dialog, or an SQL file run after a review (`path` in a
+    /// scripted run; else one asked for); then what it links to runs again.
+    fn import(&mut self, id: u64, path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(object) = self.board().object(id).cloned() else { return };
+        if object.table.is_empty() {
+            return self.note(id, Some("Choose its table in the panel on the right first.".into()), cx);
+        }
+        let (db, config) = match self.db_for(id, cx) {
+            Ok(Some(found)) => found,
+            Ok(None) => return self.note(id, Some("Its connection is still opening: try again in a moment.".into()), cx),
+            Err(err) => return self.note(id, Some(err), cx),
+        };
+        self.note(id, None, cx);
+        let table = TableInfo {
+            schema: (!object.schema.is_empty()).then(|| object.schema.clone()),
+            ..TableInfo::new(object.table.clone())
+        };
+        let weak = cx.entity().downgrade();
+        // As a table tab's import: the safe mode asks first, or refuses.
+        let go = move |confirm: bool, window: &mut Window, cx: &mut App| {
+            let (weak, db, table) = (weak.clone(), db.clone(), table.clone());
+            let Some(path) = path.clone() else {
+                let paths = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Import".into()),
+                });
+                window
+                    .spawn(cx, async move |cx| {
+                        let Ok(Ok(Some(paths))) = paths.await else { return };
+                        let Some(path) = paths.into_iter().next() else { return };
+                        cx.update(|window, cx| import_file(weak, id, db, table, path, confirm, window, cx)).ok();
+                    })
+                    .detach();
+                return;
+            };
+            import_file(weak, id, db, table, path, confirm, window, cx);
+        };
+        let guard = Guard::new(&config);
+        match guard.ask(true, cx) {
+            Ask::Refuse => guard::refuse(window, cx),
+            Ask::Password => guard.unlock(None, "Continue", window, cx, move |window, cx| go(true, window, cx)),
+            ask => go(ask == Ask::Confirm, window, cx),
+        }
+    }
+
+    /// Importer `id`'s tables, for its settings.
+    fn load_tables(&mut self, id: u64, cx: &mut Context<Self>) {
+        let db = match self.db_for(id, cx) {
+            Ok(Some((db, _))) => db,
+            Ok(None) => return,
+            Err(err) => {
+                if let Some(live) = self.live.get_mut(&id) {
+                    live.tables = Some(Err(err));
+                }
+                return;
+            }
+        };
+        let task = cx.background_spawn(async move { db.tables() });
+        cx.spawn(async move |this, cx| {
+            let tables = task.await;
+            this.update(cx, |this, cx| {
+                if let Some(live) = this.live.get_mut(&id) {
+                    let tables = tables.map_err(|err| super::error_text(&err));
+                    live.tables = Some(tables.map(|t| t.into_iter().filter(|t| t.kind == TableKind::Table).collect()));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// An input or dropdown passes its value on, or a button is pressed:
@@ -332,8 +595,12 @@ impl MetricsTab {
             });
             let values =
                 cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 8).placeholder("One per line").default_value(object.values.join("\n")));
-            Editing { id: object.id, label, query, variable, values }
+            let database = line(&object.database, "The saved connection's own", window, cx);
+            Editing { id: object.id, label, query, variable, values, database }
         });
+        if let Some(id) = id.filter(|id| self.board().object(*id).is_some_and(|o| o.kind == Kind::Importer)) {
+            self.load_tables(id, cx);
+        }
         cx.notify();
     }
 
@@ -346,6 +613,15 @@ impl MetricsTab {
         let variable = editing.variable.read(cx).value().trim().trim_start_matches('$').to_string();
         let values: Vec<String> =
             editing.values.read(cx).value().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        let database = editing.database.read(cx).value().trim().to_string();
+        if let Some(object) = self.board_mut().object_mut(id)
+            && object.kind == Kind::Connection
+            && object.database != database
+        {
+            object.database = database;
+            self.save(cx);
+            self.reconnect(id, cx);
+        }
         if let Some(object) = self.board_mut().object_mut(id) {
             object.label = label;
             object.query = query;
@@ -368,8 +644,16 @@ impl MetricsTab {
     }
 
     fn delete(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let users = self.board().using(id);
+        let connection = self.board().object(id).is_some_and(|o| o.kind == Kind::Connection);
         self.board_mut().remove(id);
         self.live.remove(&id);
+        self.remotes.remove(&id);
+        if connection {
+            for target in users {
+                self.refresh(target, cx);
+            }
+        }
         self.select(None, window, cx);
         self.save(cx);
         cx.notify();
@@ -491,14 +775,39 @@ impl MetricsTab {
         }
     }
 
-    /// For scripted runs: add an object and set its query.
+    /// For scripted runs: add an object and set its query (an importer:
+    /// its table; a connection object: a saved connection's NAME[/DATABASE]).
     pub fn dev_add(&mut self, kind: &str, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = Kind::ALL.into_iter().find(|k| k.label().to_lowercase().contains(&kind.to_lowercase())) else { return };
         self.add(kind, window, cx);
         if let Some(id) = self.selected {
-            self.change(id, |o| o.query = sql.to_string(), cx);
+            let arg = sql.to_string();
+            let saved = AppState::store(cx).connection_list();
+            self.change(
+                id,
+                move |o| match kind {
+                    Kind::Importer => o.table = arg,
+                    Kind::Connection => {
+                        let (name, database) = arg.split_once('/').unwrap_or((&arg, ""));
+                        o.connection = saved.iter().find(|c| c.name == name).map_or(0, |c| c.id);
+                        o.database = database.to_string();
+                    }
+                    _ => o.query = arg,
+                },
+                cx,
+            );
             self.select(None, window, cx);
             self.refresh(id, cx);
+        }
+    }
+
+    /// For scripted runs: exporter `id` saves to `path`; importer `id`
+    /// loads the file at `path`.
+    pub fn dev_run(&mut self, id: u64, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        match self.board().object(id).map(|o| o.kind) {
+            Some(Kind::Exporter) => self.export(id, Some(path), window, cx),
+            Some(Kind::Importer) => self.import(id, Some(path), window, cx),
+            _ => {}
         }
     }
 
@@ -558,6 +867,67 @@ impl MetricsTab {
             cx.notify();
         }
     }
+}
+
+/// Whether a board may run `sql` on `config`'s connection: reads, and
+/// writes only where its safe mode wouldn't ask.
+fn reads_or_may_write(sql: &str, config: &ConnectionConfig, dialect: Dialect, cx: &App) -> bool {
+    tm_sql::is_read_only(sql, dialect) || Guard::new(config).ask_for(&[sql.to_string()], dialect, true, cx) == Ask::Nothing
+}
+
+/// An exporter's file type, from its extension.
+fn format_of(extension: &str) -> Format {
+    Format::ALL.into_iter().find(|f| f.extension() == extension).unwrap_or(Format::Csv)
+}
+
+/// An object as named: its label, else its kind.
+fn name_of(object: &Object) -> String {
+    if object.label.trim().is_empty() { object.kind.label().to_string() } else { object.label.clone() }
+}
+
+fn qualified(schema: &str, name: &str) -> String {
+    if schema.is_empty() { name.to_string() } else { format!("{schema}.{name}") }
+}
+
+/// The file at `path` into `table`: CSV or JSON through the import dialog,
+/// SQL run after a review. Importer `id` then sets off what it links to.
+#[allow(clippy::too_many_arguments)]
+fn import_file(
+    weak: WeakEntity<MetricsTab>,
+    id: u64,
+    db: Arc<dyn Database>,
+    table: TableInfo,
+    path: PathBuf,
+    confirm: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let on_done: import::Done = Rc::new({
+        let weak = weak.clone();
+        move |_, cx| {
+            weak.update(cx, |this, cx| this.submit(id, cx)).ok();
+        }
+    });
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("sql")) {
+        backup::restore_file(db, confirm, on_done, path, window, cx);
+        return;
+    }
+    let task = cx.background_spawn({
+        let (db, table) = (db.clone(), table.clone());
+        async move { db.columns(&table) }
+    });
+    window
+        .spawn(cx, async move |cx| {
+            let columns = task.await;
+            cx.update(|window, cx| match columns {
+                Ok(columns) => import::open_file(db, table, columns, path, confirm, on_done, window, cx),
+                Err(err) => {
+                    weak.update(cx, |this, cx| this.note(id, Some(super::error_text(&err)), cx)).ok();
+                }
+            })
+            .ok();
+        })
+        .detach();
 }
 
 /// A link's curve in canvas points (from, its pulls, to): side to side
@@ -898,7 +1268,7 @@ impl MetricsTab {
                     }
                 }),
             );
-        let sends = !object.kind.shows_rows();
+        let sends = object.kind.sends();
         div()
             .id(("object", id as usize))
             .absolute()
@@ -1032,6 +1402,100 @@ impl MetricsTab {
                         .on_click(cx.listener(move |this, _, _, cx| this.submit(id, cx))),
                 )
                 .into_any_element(),
+            Kind::Exporter | Kind::Importer => {
+                let exporter = object.kind == Kind::Exporter;
+                let (label, about) = if exporter {
+                    (format!("Export {}…", format_of(&object.format).label()), "Saves its query's rows to a file".to_string())
+                } else if object.table.is_empty() {
+                    ("Import…".to_string(), "Choose its table in its settings".to_string())
+                } else {
+                    ("Import…".to_string(), format!("CSV, JSON or SQL into {}", qualified(&object.schema, &object.table)))
+                };
+                let note = live.and_then(|l| l.note.clone());
+                v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .px_2()
+                    .child(
+                        Button::new(("transfer", id as usize))
+                            .primary()
+                            .small()
+                            .loading(live.is_some_and(|l| l.loading))
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if exporter {
+                                    this.export(id, None, window, cx);
+                                } else {
+                                    this.import(id, None, window, cx);
+                                }
+                            })),
+                    )
+                    .child(match note {
+                        Some(note) => div().text_xs().text_color(theme.danger).line_clamp(2).child(note),
+                        None => div().text_xs().text_color(muted).overflow_hidden().whitespace_nowrap().text_ellipsis().child(about),
+                    })
+                    .into_any_element()
+            }
+            Kind::Connection => {
+                let saved = (object.connection != 0).then(|| AppState::store(cx).connection_list()).unwrap_or_default();
+                let name = saved.iter().find(|c| c.id == object.connection).map(|c| c.name.clone());
+                let remote = self.remotes.get(&id);
+                let (dot, status) = match remote {
+                    Some(Remote { error: Some(error), .. }) => (theme.danger, error.clone()),
+                    Some(Remote { db: Some(_), .. }) => {
+                        let n = self.board().using(id).len();
+                        (theme.success, format!("Open · {n} object{} {}", super::plural(n), if n == 1 { "uses it" } else { "use it" }))
+                    }
+                    Some(_) => (theme.warning, "Opening…".to_string()),
+                    None => (muted, "Not open".to_string()),
+                };
+                let failed = remote.is_some_and(|r| r.error.is_some());
+                v_flex()
+                    .p_2()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(div().size(px(8.)).rounded_full().bg(dot).flex_shrink_0())
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(name.unwrap_or_else(|| "No connection chosen".into())),
+                            )
+                            .when(!object.database.is_empty(), |d| {
+                                d.child(div().text_xs().text_color(muted).child(format!("/ {}", object.database)))
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(if failed { theme.danger } else { muted })
+                                    .line_clamp(2)
+                                    .child(status),
+                            )
+                            .when(failed && object.connection != 0, |d| {
+                                d.child(
+                                    Button::new(("reconnect", id as usize))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Try again")
+                                        .on_click(cx.listener(move |this, _, _, cx| this.reconnect(id, cx))),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
             _ => {
                 let Some(live) = live else { return div().into_any_element() };
                 let rows = match &live.result {
@@ -1219,7 +1683,75 @@ impl MetricsTab {
                     })
                 })
         };
-        let runs_query = object.kind.shows_rows() || object.kind == Kind::Dropdown;
+        let runs_query = object.kind.shows_rows() || matches!(object.kind, Kind::Dropdown | Kind::Exporter);
+        // A menu of choices, the one picked ticked.
+        let menu = |name: &'static str, label: String, choices: Vec<(String, bool, Rc<dyn Fn(&mut Object)>)>| {
+            let weak = weak.clone();
+            Button::new(name).outline().small().w_full().justify_start().label(label).dropdown_caret(true).dropdown_menu(
+                move |menu, _, _| {
+                    choices.iter().fold(menu, |menu, (label, on, set)| {
+                        let (weak, set) = (weak.clone(), set.clone());
+                        menu.item(PopupMenuItem::new(label.clone()).checked(*on).on_click(move |_, _, cx| {
+                            let set = set.clone();
+                            weak.update(cx, |this, cx| this.change(id, move |o| set(o), cx)).ok();
+                        }))
+                    })
+                },
+            )
+        };
+        let format_menu = {
+            let current = format_of(&object.format);
+            let choices = Format::ALL
+                .into_iter()
+                .map(|f| (f.label().to_string(), f == current, Rc::new(move |o: &mut Object| o.format = f.extension().into()) as Rc<dyn Fn(&mut Object)>))
+                .collect();
+            menu("object-format", current.label().to_string(), choices)
+        };
+        let table_menu = {
+            let tables = match self.live.get(&id).and_then(|l| l.tables.as_ref()) {
+                Some(Ok(tables)) => tables.clone(),
+                _ => Vec::new(),
+            };
+            let label =
+                if object.table.is_empty() { "Choose a table".to_string() } else { qualified(&object.schema, &object.table) };
+            let choices = tables
+                .into_iter()
+                .map(|t| {
+                    let on = t.name == object.table && t.schema.as_deref().unwrap_or("") == object.schema;
+                    let label = qualified(t.schema.as_deref().unwrap_or(""), &t.name);
+                    let set = Rc::new(move |o: &mut Object| {
+                        o.table = t.name.clone();
+                        o.schema = t.schema.clone().unwrap_or_default();
+                    }) as Rc<dyn Fn(&mut Object)>;
+                    (label, on, set)
+                })
+                .collect();
+            menu("object-table", label, choices)
+        };
+        let tables_note = match self.live.get(&id).and_then(|l| l.tables.as_ref()) {
+            None => Some("Reading its tables…".to_string()),
+            Some(Err(err)) => Some(err.clone()),
+            Some(Ok(_)) => None,
+        };
+        let connection_menu = {
+            let saved = AppState::store(cx).connection_list();
+            let label = saved.iter().find(|c| c.id == object.connection).map_or("Choose a connection".into(), |c| c.name.clone());
+            let weak = weak.clone();
+            Button::new("object-connection").outline().small().w_full().justify_start().label(label).dropdown_caret(true).dropdown_menu(
+                move |menu, _, _| {
+                    saved.iter().fold(menu, |menu, c| {
+                        let (weak, chosen) = (weak.clone(), c.id);
+                        menu.item(PopupMenuItem::new(c.name.clone()).checked(c.id == object.connection).on_click(move |_, _, cx| {
+                            weak.update(cx, |this, cx| {
+                                this.change(id, |o| o.connection = chosen, cx);
+                                this.reconnect(id, cx);
+                            })
+                            .ok();
+                        }))
+                    })
+                },
+            )
+        };
         let charted = matches!(object.kind, Kind::Scoreboard | Kind::Bar | Kind::Line | Kind::Pie);
         let names = metrics::names(&object.query);
         Some(
@@ -1267,6 +1799,24 @@ impl MetricsTab {
                     d.child(heading("Variable name")).child(Input::new(&editing.variable).small()).child(heading("Submit")).child(submit_menu)
                 })
                 .when(object.kind == Kind::Dropdown, |d| d.child(heading("Values")).child(Textarea::new(&editing.values).small()))
+                .when(object.kind == Kind::Exporter, |d| d.child(heading("Format")).child(format_menu))
+                .when(object.kind == Kind::Importer, |d| {
+                    d.child(heading("Table"))
+                        .child(table_menu)
+                        .when_some(tables_note, |d, note| d.child(div().pt_1().text_xs().text_color(muted).child(note)))
+                        .child(div().pt_1().text_xs().text_color(muted).child(
+                            "A CSV or JSON file goes in through the import dialog; an SQL file runs as it is, after a look.",
+                        ))
+                })
+                .when(object.kind == Kind::Connection, |d| {
+                    d.child(heading("Connection"))
+                        .child(connection_menu)
+                        .child(heading("Database"))
+                        .child(Input::new(&editing.database).small())
+                        .child(div().pt_1().text_xs().text_color(muted).child(
+                            "Link it to the objects that should run there: its safe mode applies to them.",
+                        ))
+                })
                 .child(
                     h_flex()
                         .pt_4()

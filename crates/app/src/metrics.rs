@@ -2,7 +2,9 @@
 //! by a query (tables, scoreboards, charts) or feeding others (input
 //! fields, dropdowns, buttons), wired by links. A control's value reaches
 //! the queries it is linked to as `$name`, put in as typed; submitting it
-//! (or pressing a button) refreshes what it is linked to.
+//! (or pressing a button) refreshes what it is linked to. Exporters save a
+//! query's rows to a file, importers load a file into a table, and a
+//! connection object has what it is linked to run on another connection.
 //!
 //! This is the model: what a board is, as saved, and how values and events
 //! flow along its links. `ui::metrics` draws it.
@@ -49,11 +51,30 @@ pub enum Kind {
     Dropdown,
     /// Sends an event to what it is linked to.
     Button,
+    /// Saves its query's rows to a file: CSV, JSON, SQL…
+    Exporter,
+    /// Loads a CSV, JSON or SQL file into a table; then what it is linked
+    /// to runs again.
+    Importer,
+    /// A saved connection (and database) for what it is linked to, in
+    /// place of the board's own.
+    Connection,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 8] =
-        [Kind::Table, Kind::Scoreboard, Kind::Bar, Kind::Line, Kind::Pie, Kind::Input, Kind::Dropdown, Kind::Button];
+    pub const ALL: [Kind; 11] = [
+        Kind::Table,
+        Kind::Scoreboard,
+        Kind::Bar,
+        Kind::Line,
+        Kind::Pie,
+        Kind::Input,
+        Kind::Dropdown,
+        Kind::Button,
+        Kind::Exporter,
+        Kind::Importer,
+        Kind::Connection,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -65,6 +86,9 @@ impl Kind {
             Kind::Input => "Input Field",
             Kind::Dropdown => "Dropdown",
             Kind::Button => "Button",
+            Kind::Exporter => "Exporter",
+            Kind::Importer => "Importer",
+            Kind::Connection => "Connection",
         }
     }
 
@@ -78,6 +102,18 @@ impl Kind {
         matches!(self, Kind::Input | Kind::Dropdown)
     }
 
+    /// Has a green dot, to link from: values and events go along its
+    /// links (a connection object's connection, an importer's "done").
+    pub fn sends(self) -> bool {
+        matches!(self, Kind::Input | Kind::Dropdown | Kind::Button | Kind::Importer | Kind::Connection)
+    }
+
+    /// Reaches the database, so a connection object can stand in for the
+    /// board's own.
+    pub fn uses_connection(self) -> bool {
+        self.shows_rows() || matches!(self, Kind::Dropdown | Kind::Exporter | Kind::Importer)
+    }
+
     /// Its size when added.
     fn size(self) -> (f32, f32) {
         match self {
@@ -86,6 +122,8 @@ impl Kind {
             Kind::Bar | Kind::Line | Kind::Pie => (420., 280.),
             Kind::Input | Kind::Dropdown => (240., 84.),
             Kind::Button => (160., 64.),
+            Kind::Exporter | Kind::Importer => (220., 84.),
+            Kind::Connection => (240., 84.),
         }
     }
 }
@@ -187,6 +225,15 @@ pub struct Object {
     pub values: Vec<String>,
     /// An input's or dropdown's value, as last submitted.
     pub value: String,
+    /// An exporter's file type, as its extension: `csv`, `json`, `sql`…
+    pub format: String,
+    /// An importer's table, and its schema where the database has them.
+    pub table: String,
+    pub schema: String,
+    /// A connection object's saved connection, and the database it opens
+    /// there (its own when empty).
+    pub connection: u64,
+    pub database: String,
 }
 
 impl Object {
@@ -199,6 +246,7 @@ impl Object {
             frame: Frame { x: at.0, y: at.1, w, h },
             refresh: if kind.shows_rows() { Refresh::Manual } else { Refresh::OnEvent },
             variable: if kind.holds_value() { "input".into() } else { String::new() },
+            format: if kind == Kind::Exporter { "csv".into() } else { String::new() },
             ..Default::default()
         }
     }
@@ -222,12 +270,17 @@ impl Board {
         self.objects.iter().map(|o| o.id).max().unwrap_or(0) + 1
     }
 
-    /// Link `from` to `to`: not to itself, not twice, and nothing that
-    /// shows rows sends (it has nothing to send).
+    /// Link `from` to `to`: not to itself, not twice, only from what
+    /// sends, and nothing into a connection object. A connection object
+    /// links only to what reaches the database, and to each such object
+    /// only one connection.
     pub fn link(&mut self, from: u64, to: u64) -> bool {
-        let sends = self.object(from).is_some_and(|o| !o.kind.shows_rows());
+        let (Some(source), Some(target)) = (self.object(from), self.object(to)) else { return false };
         let link = Link { from, to };
-        if from == to || !sends || self.object(to).is_none() || self.links.contains(&link) {
+        if from == to || !source.kind.sends() || target.kind == Kind::Connection || self.links.contains(&link) {
+            return false;
+        }
+        if source.kind == Kind::Connection && (!target.kind.uses_connection() || self.connection_of(to).is_some()) {
             return false;
         }
         self.links.push(link);
@@ -264,6 +317,20 @@ impl Board {
         values
     }
 
+    /// The connection object linked to `id`, if one is: `id` runs there.
+    pub fn connection_of(&self, id: u64) -> Option<&Object> {
+        self.links
+            .iter()
+            .filter(|l| l.to == id)
+            .filter_map(|l| self.object(l.from))
+            .find(|o| o.kind == Kind::Connection)
+    }
+
+    /// The objects connection object `id` stands in for.
+    pub fn using(&self, id: u64) -> Vec<u64> {
+        self.links.iter().filter(|l| l.from == id).map(|l| l.to).collect()
+    }
+
     /// What `from` submitting (or being pressed) sets off: the objects that
     /// run their queries again, and the inputs and dropdowns that submit
     /// on an event along the way, in order, each once.
@@ -275,10 +342,12 @@ impl Board {
             let mut next = Vec::new();
             for source in wave {
                 for link in self.links.iter().filter(|l| l.from == source) {
-                    if !seen.insert(link.to) {
+                    let Some(target) = self.object(link.to) else { continue };
+                    // A connection object's links carry a connection, not
+                    // events.
+                    if self.object(source).is_some_and(|o| o.kind == Kind::Connection) || !seen.insert(link.to) {
                         continue;
                     }
-                    let Some(target) = self.object(link.to) else { continue };
                     if target.kind.shows_rows() || (target.kind == Kind::Dropdown && !target.query.trim().is_empty()) {
                         fired.refresh.push(target.id);
                     }
@@ -390,6 +459,29 @@ mod tests {
         assert_eq!(board.values_for(5), values(&[("input", "bola"), ("region", "'EU'")]), "the nearest input");
         assert_eq!(board.fire(3), Fired { refresh: vec![4, 5], submit: vec![1, 2] }, "the button sets both off");
         assert_eq!(board.fire(6), Fired { refresh: vec![5], submit: vec![] });
+    }
+
+    /// A connection object stands in for the board's connection where it
+    /// is linked; an importer, done, sets off what it is linked to.
+    #[test]
+    fn connection_objects_and_importers() {
+        let mut board = board();
+        for (id, kind) in [(7, Kind::Connection), (8, Kind::Importer), (9, Kind::Exporter), (10, Kind::Connection)] {
+            board.objects.push(Object::new(id, kind, (0., 0.)));
+        }
+        assert!(board.link(7, 4) && board.link(7, 9) && board.link(7, 8));
+        assert!(!board.link(10, 4), "one connection each");
+        assert!(!board.link(7, 1), "an input doesn't reach the database");
+        assert!(!board.link(3, 7), "nothing links into a connection object");
+        assert!(!board.link(9, 4), "an exporter sends nothing");
+        assert_eq!(board.connection_of(4).map(|o| o.id), Some(7));
+        assert_eq!(board.connection_of(5), None);
+        assert_eq!(board.using(7), [4, 9, 8]);
+        assert_eq!(board.fire(7), Fired::default(), "a connection isn't an event");
+        assert!(board.link(8, 5) && board.link(1, 9));
+        assert_eq!(board.fire(8), Fired { refresh: vec![5], submit: vec![] });
+        assert_eq!(board.values_for(9), values(&[("input", "ada")]), "an exporter's query reads values too");
+        assert_eq!(Object::new(9, Kind::Exporter, (0., 0.)).format, "csv");
     }
 
     #[test]

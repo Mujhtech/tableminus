@@ -3473,9 +3473,10 @@ impl Workspace {
             // `metrics`; `metrics-add:KIND|SQL` adds an object (KIND as
             // Add names it: table, scoreboard, bar, line, pie, input…);
             // `metrics-link:FROM,TO` links two by id; `metrics-import:PATH`
-            // adds the board in the file.
+            // adds the board in the file; `metrics-run:ID,PATH` has exporter
+            // ID save to PATH, or importer ID load it.
             "metrics" => self.open_metrics(window, cx),
-            "metrics-add" | "metrics-link" | "metrics-import" => {
+            "metrics-add" | "metrics-link" | "metrics-import" | "metrics-run" => {
                 if let Some(TabItem::Metrics(tab)) = self.tabs.get(self.active) {
                     tab.update(cx, |tab, cx| match verb {
                         "metrics-add" => {
@@ -3483,6 +3484,13 @@ impl Workspace {
                             tab.dev_add(kind, sql, window, cx);
                         }
                         "metrics-import" => tab.import_from(std::path::Path::new(arg), window, cx),
+                        "metrics-run" => {
+                            if let Some((id, path)) = arg.split_once(',')
+                                && let Ok(id) = id.trim().parse()
+                            {
+                                tab.dev_run(id, path.into(), window, cx);
+                            }
+                        }
                         _ => {
                             let mut ids = arg.split(',').filter_map(|n| n.trim().parse().ok());
                             if let (Some(from), Some(to)) = (ids.next(), ids.next()) {
