@@ -442,14 +442,22 @@ fn receive(message: Message, cx: &mut App) {
         Message::Run(work) => return work(cx),
         message => message,
     };
-    let ask = matches!(message, Message::Ask { .. });
+    let ask = match &message {
+        Message::Ask { call, .. } => Some(*call),
+        _ => None,
+    };
     let activity = cx.global::<Agents>().activity.clone();
     activity.update(cx, |activity, cx| {
         activity.receive(message);
         cx.notify();
     });
-    // The user has to see it to answer it.
-    if ask {
+    // The user has to see it to answer it: told by macOS when TableMinus
+    // is in the background.
+    if let Some(id) = ask {
+        let asked = activity.read(cx).calls.iter().rev().find(|c| c.call.id == id).map(|c| (c.call.clone(), c.agent.clone()));
+        if let Some((call, agent)) = asked {
+            crate::notify::agent_asks(&call, &agent, cx);
+        }
         crate::open_agents(cx);
     }
 }

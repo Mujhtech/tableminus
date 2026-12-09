@@ -1,6 +1,7 @@
 mod agents;
 mod assets;
 mod disposable;
+mod notify;
 mod state;
 mod themes;
 mod ui;
@@ -18,6 +19,7 @@ fn main() {
             state::AppState::init(cx);
             agents::init(cx);
             disposable::init(cx);
+            notify::init(cx);
             state::apply_appearance(None, cx);
             ui::actions::bind_keys(cx);
             ui::picker::bind_keys(cx);

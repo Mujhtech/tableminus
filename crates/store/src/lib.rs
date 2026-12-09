@@ -122,6 +122,11 @@ pub struct Settings {
     pub record_history: bool,
     /// Open the connections left open at quitting again at launch.
     pub reopen_at_startup: bool,
+    /// Notify when a long query finishes while its window isn't in front.
+    pub notify_queries: bool,
+    /// Notify when an agent asks to change data while TableMinus is in the
+    /// background.
+    pub notify_agents: bool,
     /// Seconds a query tab's run may take before it is cancelled; 0 lets
     /// it run.
     pub query_timeout: u64,
@@ -393,6 +398,8 @@ impl Default for Settings {
             font_size: 13,
             record_history: true,
             reopen_at_startup: true,
+            notify_queries: true,
+            notify_agents: true,
             query_timeout: 0,
             keep_alive: true,
             editor: EditorSettings::default(),

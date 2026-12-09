@@ -706,6 +706,21 @@ impl SettingsView {
                 cx,
             ),
             section(
+                Some("Notifications"),
+                vec![
+                    Row::new("When a query finishes")
+                        .description(format!(
+                            "If it took {} seconds or more and its window isn't in front",
+                            crate::notify::LONG_QUERY.as_secs()
+                        ))
+                        .control(switch("notify-queries", settings.notify_queries, |s, on| s.notify_queries = on, cx)),
+                    Row::new("When an agent asks to change data")
+                        .description("If TableMinus is in the background; Allow and Decline from the notification")
+                        .control(switch("notify-agents", settings.notify_agents, |s, on| s.notify_agents = on, cx)),
+                ],
+                cx,
+            ),
+            section(
                 Some("Connections"),
                 vec![
                     Row::new("Query timeout")

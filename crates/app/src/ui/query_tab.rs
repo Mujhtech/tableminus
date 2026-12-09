@@ -640,6 +640,9 @@ impl QueryTab {
                     }
                 }
                 this.show_outcomes(outcomes, elapsed, Some(run), window, cx);
+                if let Some((ok, summary)) = this.status.clone() {
+                    crate::notify::query_finished(&this.config.name, ok, &summary, elapsed, window, cx);
+                }
                 cx.emit(QueryTabEvent::Saved);
                 cx.notify();
             })
