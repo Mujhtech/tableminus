@@ -115,9 +115,10 @@ is sometimes skipped, so start with `wait`.
 
 ## What works
 
-- **Engines**: SQLite, PostgreSQL, MySQL/MariaDB, CockroachDB, DuckDB,
-  ClickHouse, Cassandra/ScyllaDB, Redis, Valkey, MongoDB, Cloudflare D1,
-  BigQuery, Snowflake, SQL Server, Oracle. Redis query tabs run commands (one
+- **Engines**: SQLite, PostgreSQL, MySQL/MariaDB, CockroachDB, Amazon
+  Redshift, Greenplum, SingleStore, DuckDB, ClickHouse, Cassandra/ScyllaDB,
+  Redis, Valkey, MongoDB, Cloudflare D1, BigQuery, Snowflake, SQL Server,
+  Oracle. Redis query tabs run commands (one
   per line); MongoDB ones run `db.users.find({ age: { $gt: 30 } })`-style calls
 - **Connections**: tags with colours, groups, SSH tunnels (key, agent or
   password), TLS options, a Unix socket for PostgreSQL, MySQL and Redis,

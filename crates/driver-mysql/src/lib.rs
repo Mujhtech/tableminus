@@ -1,4 +1,6 @@
-//! MySQL and MariaDB driver (pure Rust client, text protocol).
+//! MySQL and MariaDB driver (pure Rust client, text protocol), also for
+//! SingleStore, which speaks MySQL's protocol and has no foreign keys,
+//! triggers or checks to ask about.
 
 use std::{sync::Mutex, time::Instant};
 
@@ -9,7 +11,7 @@ use mysql::{
     prelude::Queryable,
 };
 use tm_core::{
-    CheckInfo, ColumnInfo, ConnectionConfig, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, ObjectKind,
+    CheckInfo, ColumnInfo, ConnectionConfig, Database, Dialect, Driver, ForeignKey, IndexInfo, ObjectInfo, ObjectKind,
     QueryResult, TableColumns, TableInfo, TableKind, TableStats, TriggerInfo, Value,
 };
 
@@ -17,6 +19,8 @@ use tm_core::{
 const BINARY_CHARSET: u16 = 63;
 
 pub struct Mysql {
+    /// MySQL (MariaDB alike) or SingleStore.
+    engine: Driver,
     conn: Mutex<Conn>,
     opts: Opts,
     connection_id: u32,
@@ -38,26 +42,35 @@ impl Mysql {
             .socket((!config.option("socket").is_empty()).then(|| config.option("socket")))
             .tcp_connect_timeout(Some(std::time::Duration::from_secs(10)));
         let ssl = ssl_opts(config)?;
+        let (engine, connecting) = (config.driver, format!("connecting to {}", config.driver.label()));
         let opts: Opts = builder.clone().ssl_opts(ssl.clone()).into();
         let conn = match Conn::new(opts.clone()) {
             Ok(conn) => conn,
             // `prefer`: TLS when the server has it, as libmysqlclient does.
             Err(_) if config.option("sslmode") == "prefer" => {
                 let plain: Opts = builder.ssl_opts(None::<SslOpts>).into();
-                let conn = Conn::new(plain.clone()).context("connecting to MySQL")?;
+                let conn = Conn::new(plain.clone()).context(connecting)?;
                 return Ok(Self {
+                    engine,
                     connection_id: conn.connection_id(),
                     conn: Mutex::new(conn),
                     opts: plain,
                 });
             }
-            Err(e) => return Err(anyhow::Error::new(e).context("connecting to MySQL")),
+            Err(e) => return Err(anyhow::Error::new(e).context(connecting)),
         };
         Ok(Self {
+            engine,
             connection_id: conn.connection_id(),
             conn: Mutex::new(conn),
             opts,
         })
+    }
+}
+
+impl Mysql {
+    fn singlestore(&self) -> bool {
+        self.engine == Driver::SingleStore
     }
 }
 
@@ -226,6 +239,9 @@ impl Database for Mysql {
 
     /// The current database's tables', as `tables` lists them.
     fn all_foreign_keys(&self) -> Result<Option<Vec<(TableInfo, ForeignKey)>>> {
+        if self.singlestore() {
+            return Ok(Some(Vec::new()));
+        }
         let mut conn = self.conn.lock().unwrap();
         let rows: Vec<(String, String, String, Option<String>, String, String)> = conn.query(
             "SELECT CAST(TABLE_NAME AS CHAR), CAST(CONSTRAINT_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR), \
@@ -283,6 +299,9 @@ impl Database for Mysql {
     }
 
     fn foreign_keys(&self, table: &TableInfo) -> Result<Vec<ForeignKey>> {
+        if self.singlestore() {
+            return Ok(Vec::new());
+        }
         let mut conn = self.conn.lock().unwrap();
         let rows: Vec<(String, String, String, String, String, String, String)> = conn.exec(
             "SELECT CAST(k.CONSTRAINT_NAME AS CHAR), CAST(k.COLUMN_NAME AS CHAR), \
@@ -339,6 +358,9 @@ impl Database for Mysql {
     }
 
     fn triggers(&self, table: &TableInfo) -> Result<Vec<TriggerInfo>> {
+        if self.singlestore() {
+            return Ok(Vec::new());
+        }
         let mut conn = self.conn.lock().unwrap();
         let rows: Vec<(String, String, String)> = conn.exec(
             "SELECT CAST(TRIGGER_NAME AS CHAR), CAST(ACTION_TIMING AS CHAR), CAST(EVENT_MANIPULATION AS CHAR) \
@@ -367,6 +389,9 @@ impl Database for Mysql {
     /// MariaDB lists a table's checks by its name; MySQL (8.0.16 and later)
     /// by the constraints of the table. Older servers have none.
     fn checks(&self, table: &TableInfo) -> Result<Vec<CheckInfo>> {
+        if self.singlestore() {
+            return Ok(Vec::new());
+        }
         let mut conn = self.conn.lock().unwrap();
         let params = (table.schema.clone(), table.name.clone());
         let mariadb = "SELECT CAST(CONSTRAINT_NAME AS CHAR), CAST(CHECK_CLAUSE AS CHAR) \

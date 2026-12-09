@@ -23,6 +23,13 @@ pub enum Driver {
     Mongo,
     SqlServer,
     Oracle,
+    /// Amazon Redshift, over the PostgreSQL protocol with a catalog of its
+    /// own.
+    Redshift,
+    /// Greenplum (and Cloudberry), PostgreSQL underneath.
+    Greenplum,
+    /// SingleStore, over the MySQL protocol.
+    SingleStore,
 }
 
 /// Where a connection setting is kept in [`ConnectionConfig`].
@@ -118,11 +125,14 @@ const MYSQL_SSL: &[(&str, &str)] =
 const ENCRYPT: &[(&str, &str)] = &[("on", "On"), ("off", "Off"), ("required", "Required")];
 
 impl Driver {
-    pub const ALL: [Driver; 15] = [
+    pub const ALL: [Driver; 18] = [
         Driver::Sqlite,
         Driver::Postgres,
         Driver::Mysql,
         Driver::Cockroach,
+        Driver::Redshift,
+        Driver::Greenplum,
+        Driver::SingleStore,
         Driver::DuckDb,
         Driver::ClickHouse,
         Driver::Cassandra,
@@ -153,6 +163,9 @@ impl Driver {
             Driver::Mongo => "MongoDB",
             Driver::SqlServer => "SQL Server",
             Driver::Oracle => "Oracle",
+            Driver::Redshift => "Redshift",
+            Driver::Greenplum => "Greenplum",
+            Driver::SingleStore => "SingleStore",
         }
     }
 
@@ -174,6 +187,9 @@ impl Driver {
             Driver::Mongo => "Mg",
             Driver::SqlServer => "MS",
             Driver::Oracle => "Or",
+            Driver::Redshift => "RS",
+            Driver::Greenplum => "GP",
+            Driver::SingleStore => "S2",
         }
     }
 
@@ -181,8 +197,9 @@ impl Driver {
         match self {
             Driver::Sqlite | Driver::DuckDb | Driver::BigQuery | Driver::D1 => 0,
             Driver::Snowflake => 443,
-            Driver::Postgres => 5432,
-            Driver::Mysql => 3306,
+            Driver::Postgres | Driver::Greenplum => 5432,
+            Driver::Redshift => 5439,
+            Driver::Mysql | Driver::SingleStore => 3306,
             Driver::Cockroach => 26257,
             Driver::ClickHouse => 8123,
             Driver::Cassandra => 9042,
@@ -196,7 +213,9 @@ impl Driver {
     pub fn default_user(self) -> &'static str {
         match self {
             Driver::Postgres => "postgres",
-            Driver::Mysql | Driver::Cockroach => "root",
+            Driver::Mysql | Driver::Cockroach | Driver::SingleStore => "root",
+            Driver::Redshift => "awsuser",
+            Driver::Greenplum => "gpadmin",
             Driver::ClickHouse => "default",
             Driver::SqlServer => "sa",
             Driver::Oracle => "system",
@@ -212,7 +231,18 @@ impl Driver {
     /// Engines whose tables reference each other by foreign keys, so an
     /// ER diagram has something to draw.
     pub fn has_foreign_keys(self) -> bool {
-        !matches!(self, Driver::ClickHouse | Driver::Cassandra | Driver::Redis | Driver::Valkey | Driver::Mongo)
+        // SingleStore takes no foreign keys; Redshift's are only declared,
+        // and its catalog can't list their columns.
+        !matches!(
+            self,
+            Driver::ClickHouse
+                | Driver::Cassandra
+                | Driver::Redis
+                | Driver::Valkey
+                | Driver::Mongo
+                | Driver::Redshift
+                | Driver::SingleStore
+        )
     }
 
     /// Engines reached over HTTPS APIs rather than a host and port (so no
@@ -224,8 +254,8 @@ impl Driver {
     pub fn dialect(self) -> Dialect {
         match self {
             Driver::Sqlite | Driver::D1 => Dialect::Sqlite,
-            Driver::Postgres | Driver::Cockroach => Dialect::Postgres,
-            Driver::Mysql => Dialect::Mysql,
+            Driver::Postgres | Driver::Cockroach | Driver::Redshift | Driver::Greenplum => Dialect::Postgres,
+            Driver::Mysql | Driver::SingleStore => Dialect::Mysql,
             Driver::DuckDb => Dialect::DuckDb,
             Driver::ClickHouse => Dialect::ClickHouse,
             Driver::Cassandra => Dialect::Cassandra,
@@ -276,14 +306,21 @@ impl Driver {
         match self {
             Driver::Sqlite => vec![spec(File, "File", "/path/to/database.sqlite").path()],
             Driver::DuckDb => vec![spec(File, "File", "/path/to/data.duckdb (empty: in memory)").path()],
-            Driver::Postgres | Driver::Cockroach => {
+            Driver::Postgres | Driver::Cockroach | Driver::Greenplum => {
                 let mut fields = server("Database", "Database");
                 fields.push(spec(Option("sslmode"), "SSL mode", "").choice(PG_SSL));
                 fields.push(ca("Optional root certificate (.crt)"));
                 fields.push(socket("/tmp or /var/run/postgresql (instead of the host)"));
                 fields
             }
-            Driver::Mysql => {
+            Driver::Redshift => {
+                let mut fields = server("Database", "dev");
+                fields[0].placeholder = "name.account.region.redshift-serverless.amazonaws.com";
+                fields.push(spec(Option("sslmode"), "SSL mode", "").choice(PG_SSL));
+                fields.push(ca("Optional root certificate (.crt)"));
+                fields
+            }
+            Driver::Mysql | Driver::SingleStore => {
                 let mut fields = server("Database", "Database");
                 fields.push(spec(Option("sslmode"), "SSL mode", "").choice(MYSQL_SSL));
                 fields.push(ca("Optional root certificate (.pem)"));
@@ -553,9 +590,13 @@ impl ConnectionConfig {
         let (scheme, rest) = url.trim().split_once("://")?;
         let scheme = scheme.to_ascii_lowercase();
         let driver = match scheme.as_str() {
+            "postgres" | "postgresql" if is_redshift_host(rest) => Driver::Redshift,
             "postgres" | "postgresql" => Driver::Postgres,
             "cockroachdb" | "cockroach" | "crdb" => Driver::Cockroach,
+            "redshift" | "jdbc:redshift" => Driver::Redshift,
+            "greenplum" | "cloudberry" => Driver::Greenplum,
             "mysql" | "mariadb" => Driver::Mysql,
+            "singlestore" | "memsql" => Driver::SingleStore,
             "sqlite" | "sqlite3" | "file" => Driver::Sqlite,
             "duckdb" => Driver::DuckDb,
             "clickhouse" | "clickhouses" => Driver::ClickHouse,
@@ -646,6 +687,15 @@ impl ConnectionConfig {
         };
         Some(config)
     }
+}
+
+/// Whether a URL's `user@host:port/db` names a Redshift endpoint, which
+/// `postgres://` URLs from the AWS console do.
+fn is_redshift_host(rest: &str) -> bool {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let host = host.rsplit_once(':').map_or(host, |(host, _)| host).to_ascii_lowercase();
+    host.ends_with(".redshift.amazonaws.com") || host.ends_with(".redshift-serverless.amazonaws.com")
 }
 
 /// `scheme://user:pw@hosts/db?x` → (`scheme://hosts/db?x`, `Some("user:pw")`).
@@ -771,6 +821,22 @@ mod tests {
 
         let ch = ConnectionConfig::from_url("clickhouse://default@localhost/logs").unwrap();
         assert_eq!((ch.port, ch.database.as_str()), (8123, "logs"));
+    }
+
+    #[test]
+    fn engines_on_another_ones_protocol_have_their_own_urls() {
+        let console = "postgres://awsuser:pw@wg.123456789012.us-east-1.redshift-serverless.amazonaws.com:5439/dev";
+        let redshift = ConnectionConfig::from_url(console).unwrap();
+        assert_eq!((redshift.driver, redshift.port, redshift.database.as_str()), (Driver::Redshift, 5439, "dev"));
+        let redshift = ConnectionConfig::from_url("redshift://awsuser@examplecluster.abc.us-west-2.redshift.amazonaws.com/dev").unwrap();
+        assert_eq!((redshift.driver, redshift.port), (Driver::Redshift, 5439));
+        let plain = ConnectionConfig::from_url("postgres://me@redshift.example.com/app").unwrap();
+        assert_eq!(plain.driver, Driver::Postgres);
+
+        let gp = ConnectionConfig::from_url("greenplum://gpadmin@mdw/warehouse").unwrap();
+        assert_eq!((gp.driver, gp.port, gp.driver.dialect()), (Driver::Greenplum, 5432, Dialect::Postgres));
+        let s2 = ConnectionConfig::from_url("singlestore://admin:pw@svc-1.aws-virginia-6.svc.singlestore.com/db").unwrap();
+        assert_eq!((s2.driver, s2.port, s2.driver.dialect()), (Driver::SingleStore, 3306, Dialect::Mysql));
     }
 
     #[test]

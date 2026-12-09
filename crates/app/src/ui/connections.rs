@@ -57,6 +57,9 @@ pub fn driver_color(driver: Driver, _: &App) -> Hsla {
         Driver::D1 => 0xe5711a,
         Driver::SqlServer => 0xa91d22,
         Driver::Oracle => 0xc74634,
+        Driver::Redshift => 0x6a3fd0,
+        Driver::Greenplum => 0x2e7d43,
+        Driver::SingleStore => 0x8a1fd1,
     })
     .into()
 }
@@ -228,6 +231,9 @@ fn engine_aliases(driver: Driver) -> &'static str {
         Driver::Postgres => "pg supabase neon timescale",
         Driver::Mysql => "mariadb planetscale",
         Driver::Cockroach => "crdb",
+        Driver::Redshift => "aws amazon",
+        Driver::Greenplum => "gp cloudberry",
+        Driver::SingleStore => "memsql",
         Driver::SqlServer => "mssql azure",
         Driver::Mongo => "atlas",
         Driver::BigQuery => "google gcp",
@@ -1732,6 +1738,9 @@ impl ConnectionsView {
                 "Needs Oracle Instant Client (brew install instantclient-basic, or set its folder under Advanced).",
             ),
             Driver::SqlServer => Some("Azure SQL needs Encryption: Required."),
+            Driver::Redshift => {
+                Some("A cluster's or Serverless workgroup's endpoint, on port 5439, as a database user.")
+            }
             _ => None,
         };
 

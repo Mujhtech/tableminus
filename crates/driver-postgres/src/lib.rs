@@ -4,6 +4,12 @@
 //! text and any column type works. For a single statement the driver first
 //! prepares it (without running it) to learn the column types, then decodes
 //! integers, floats, booleans and bytea into typed values.
+//!
+//! The same driver serves engines built on PostgreSQL: CockroachDB and
+//! Greenplum answer its catalog queries (older servers' gaps aside), and
+//! Redshift has a catalog of its own ([`redshift`]).
+
+mod redshift;
 
 use std::{
     collections::HashMap,
@@ -20,7 +26,7 @@ use postgres::{
 };
 use postgres_native_tls::MakeTlsConnector;
 use tm_core::{
-    CheckInfo, ColumnInfo, ConnectionConfig, Database, Dialect, ForeignKey, IndexInfo, ObjectInfo, ObjectKind,
+    CheckInfo, ColumnInfo, ConnectionConfig, Database, Dialect, Driver, ForeignKey, IndexInfo, ObjectInfo, ObjectKind,
     QueryResult, TableColumns, TableInfo, TableKind, TableStats, TableStructure, TriggerInfo, Value,
 };
 
@@ -70,6 +76,11 @@ fn fk_action(code: &str) -> Option<String> {
 }
 
 pub struct Postgres {
+    /// Postgres, or an engine built on it.
+    engine: Driver,
+    /// `server_version_num`, learned the first time it's needed: 0 when
+    /// the server doesn't say.
+    version: OnceLock<u32>,
     client: Mutex<Client>,
     cancel: CancelToken,
     tls: MakeTlsConnector,
@@ -187,6 +198,8 @@ impl Postgres {
         pg.ssl_mode(mode);
         let client = pg.connect(tls.clone()).context("connecting")?;
         Ok(Self {
+            engine: config.driver,
+            version: OnceLock::new(),
             cancel: client.cancel_token(),
             client: Mutex::new(client),
             tls,
@@ -197,6 +210,38 @@ impl Postgres {
 }
 
 impl Postgres {
+    fn redshift(&self) -> bool {
+        self.engine == Driver::Redshift
+    }
+
+    /// The server's version as a number: 90424 for 9.4.24, 120012 for 12.12.
+    fn version(&self, client: &mut Client) -> u32 {
+        *self.version.get_or_init(|| {
+            let shown = client.simple_query("SHOW server_version_num").ok().and_then(|messages| {
+                messages.into_iter().find_map(|message| match message {
+                    SimpleQueryMessage::Row(row) => row.get(0).and_then(|n| n.parse().ok()),
+                    _ => None,
+                })
+            });
+            shown.unwrap_or(0)
+        })
+    }
+
+    /// The condition that leaves partitions out of the tables listed (their
+    /// parent stands for them): `relispartition` from PostgreSQL 10, and
+    /// before Greenplum 7, which partitioned its own way, its partition
+    /// rules.
+    fn not_partitions(&self, client: &mut Client) -> &'static str {
+        let version = self.version(client);
+        match (self.engine, version) {
+            (_, 0) | (_, 100000..) => "AND c.relispartition IS NOT TRUE",
+            (Driver::Greenplum, _) => {
+                "AND NOT EXISTS (SELECT 1 FROM pg_partition_rule r WHERE r.parchildrelid = c.oid)"
+            }
+            _ => "",
+        }
+    }
+
     /// The table as `CREATE TABLE` (or its view's definition), from
     /// `columns` already read.
     fn ddl_with(&self, table: &TableInfo, columns: &[ColumnInfo]) -> Result<Option<String>> {
@@ -253,7 +298,18 @@ impl Postgres {
                 Dialect::Postgres.quote_ident(&constraint)
             ));
         }
-        let mut ddl = format!("CREATE TABLE {name} (\n{}\n);", lines.join(",\n"));
+        let mut ddl = format!("CREATE TABLE {name} (\n{}\n)", lines.join(",\n"));
+        // How Greenplum spreads the rows over its segments.
+        if self.engine == Driver::Greenplum {
+            let spread = self
+                .catalog(&mut client, &format!("SELECT pg_get_table_distributedby({REGCLASS})"), &[&schema, &table.name])
+                .ok()
+                .and_then(|rows| rows.first().and_then(|row| row.try_get::<_, String>(0).ok()));
+            if let Some(spread) = spread.filter(|s| !s.is_empty()) {
+                ddl.push_str(&format!("\n{spread}"));
+            }
+        }
+        ddl.push(';');
         for row in self.catalog(
             &mut client,
             &format!(
@@ -337,13 +393,20 @@ impl Database for Postgres {
 
     fn tables(&self) -> Result<Vec<TableInfo>> {
         let mut client = self.client.lock().unwrap();
+        if self.redshift() {
+            return redshift::tables(&mut client);
+        }
+        let not_partitions = self.not_partitions(&mut client);
         let rows = client.query(
-            "SELECT n.nspname::text, c.relname::text, c.relkind::text \
-             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND c.relispartition IS NOT TRUE \
-               AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension') \
-               AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%' \
-             ORDER BY n.nspname = 'public' DESC, n.nspname, c.relkind IN ('v', 'm'), c.relname",
+            &format!(
+                "SELECT n.nspname::text, c.relname::text, c.relkind::text \
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') {not_partitions} \
+                   AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension', \
+                                         'gp_toolkit', 'pg_aoseg', 'pg_bitmapindex') \
+                   AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%' \
+                 ORDER BY n.nspname = 'public' DESC, n.nspname, c.relkind IN ('v', 'm'), c.relname"
+            ),
             &[],
         )?;
         Ok(rows
@@ -366,6 +429,9 @@ impl Database for Postgres {
     fn columns(&self, table: &TableInfo) -> Result<Vec<ColumnInfo>> {
         let schema = table.schema.as_deref().unwrap_or("public");
         let mut client = self.client.lock().unwrap();
+        if self.redshift() {
+            return redshift::columns(&mut client, table);
+        }
         let rows = self.catalog(
             &mut client,
             "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
@@ -396,17 +462,24 @@ impl Database for Postgres {
     /// The tables and views `tables` lists.
     fn all_columns(&self) -> Result<Option<Vec<TableColumns>>> {
         let mut client = self.client.lock().unwrap();
+        if self.redshift() {
+            return redshift::all_columns(&mut client).map(Some);
+        }
+        let not_partitions = self.not_partitions(&mut client);
         let rows = self.catalog(
             &mut client,
-            "SELECT n.nspname::text, c.relname::text, a.attname::text, format_type(a.atttypid, a.atttypmod) \
-             FROM pg_attribute a \
-             JOIN pg_class c ON c.oid = a.attrelid \
-             JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND c.relispartition IS NOT TRUE \
-               AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension') \
-               AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%' \
-               AND a.attnum > 0 AND NOT a.attisdropped \
-             ORDER BY n.nspname, c.relname, a.attnum",
+            &format!(
+                "SELECT n.nspname::text, c.relname::text, a.attname::text, format_type(a.atttypid, a.atttypmod) \
+                 FROM pg_attribute a \
+                 JOIN pg_class c ON c.oid = a.attrelid \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') {not_partitions} \
+                   AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension', \
+                                         'gp_toolkit', 'pg_aoseg', 'pg_bitmapindex') \
+                   AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%' \
+                   AND a.attnum > 0 AND NOT a.attisdropped \
+                 ORDER BY n.nspname, c.relname, a.attnum"
+            ),
             &[],
         )?;
         Ok(Some(tm_core::group_columns(rows.iter().map(|row| (Some(row.get(0)), row.get(1), row.get(2), row.get(3))))))
@@ -414,13 +487,19 @@ impl Database for Postgres {
 
     fn indexes(&self, table: &TableInfo) -> Result<Vec<IndexInfo>> {
         let schema = table.schema.as_deref().unwrap_or("public");
+        if self.redshift() {
+            return Ok(Vec::new());
+        }
         let mut client = self.client.lock().unwrap();
+        // Before PostgreSQL 11 an index has no INCLUDE columns, so all its
+        // columns are keys.
+        let keys = if (1..110000).contains(&self.version(&mut client)) { "indnatts" } else { "indnkeyatts" };
         let rows = self.catalog(
             &mut client,
             &format!(
                 "SELECT ic.relname::text, i.indisunique, i.indisprimary, \
                         ARRAY(SELECT pg_get_indexdef(i.indexrelid, k, true) \
-                              FROM generate_series(1, i.indnkeyatts) k ORDER BY k) \
+                              FROM generate_series(1, i.{keys}) k ORDER BY k) \
                  FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid \
                  WHERE i.indrelid = {REGCLASS} \
                  ORDER BY i.indisprimary DESC, ic.relname"
@@ -444,6 +523,9 @@ impl Database for Postgres {
 
     fn foreign_keys(&self, table: &TableInfo) -> Result<Vec<ForeignKey>> {
         let schema = table.schema.as_deref().unwrap_or("public");
+        if self.redshift() {
+            return Ok(Vec::new());
+        }
         let mut client = self.client.lock().unwrap();
         let columns = |key: &str, rel: &str| {
             format!(
@@ -483,6 +565,9 @@ impl Database for Postgres {
     }
 
     fn all_foreign_keys(&self) -> Result<Option<Vec<(TableInfo, ForeignKey)>>> {
+        if self.redshift() {
+            return Ok(Some(Vec::new()));
+        }
         let mut client = self.client.lock().unwrap();
         let columns = |key: &str, rel: &str| {
             format!(
@@ -531,6 +616,10 @@ impl Database for Postgres {
     /// Columns read once, for themselves and the DDL.
     fn structure(&self, table: &TableInfo) -> Result<TableStructure> {
         let columns = self.columns(table)?;
+        if self.redshift() {
+            let ddl = redshift::ddl(&mut self.client.lock().unwrap(), table, &columns)?;
+            return Ok(TableStructure { ddl, columns, ..TableStructure::default() });
+        }
         Ok(TableStructure {
             indexes: self.indexes(table)?,
             foreign_keys: self.foreign_keys(table)?,
@@ -544,6 +633,9 @@ impl Database for Postgres {
     /// A check on one column names it, as a column's own check is kept.
     fn checks(&self, table: &TableInfo) -> Result<Vec<CheckInfo>> {
         let schema = table.schema.as_deref().unwrap_or("public");
+        if self.redshift() {
+            return Ok(Vec::new());
+        }
         let mut client = self.client.lock().unwrap();
         let rows = self.catalog(
             &mut client,
@@ -566,11 +658,18 @@ impl Database for Postgres {
     }
 
     fn ddl(&self, table: &TableInfo) -> Result<Option<String>> {
-        self.ddl_with(table, &self.columns(table)?)
+        let columns = self.columns(table)?;
+        if self.redshift() {
+            return redshift::ddl(&mut self.client.lock().unwrap(), table, &columns);
+        }
+        self.ddl_with(table, &columns)
     }
 
     fn triggers(&self, table: &TableInfo) -> Result<Vec<TriggerInfo>> {
         let schema = table.schema.as_deref().unwrap_or("public");
+        if self.redshift() {
+            return Ok(Vec::new());
+        }
         let mut client = self.client.lock().unwrap();
         // CockroachDB before v24.3 has no triggers (or no pg_trigger rows).
         let rows = self
@@ -601,6 +700,9 @@ impl Database for Postgres {
     fn estimated_rows(&self, table: &TableInfo) -> Result<Option<u64>> {
         let schema = table.schema.as_deref().unwrap_or("public");
         let mut client = self.client.lock().unwrap();
+        if self.redshift() {
+            return Ok(redshift::stats(&mut client, table)?.and_then(|stats| stats.rows));
+        }
         let row = self.catalog_one(
             &mut client,
             &format!("SELECT c.reltuples::float8 FROM pg_class c WHERE c.oid = {REGCLASS}"),
@@ -612,6 +714,13 @@ impl Database for Postgres {
 
     fn stats(&self, table: &TableInfo) -> Result<TableStats> {
         let schema = table.schema.as_deref().unwrap_or("public");
+        if self.redshift() {
+            let kept = redshift::stats(&mut self.client.lock().unwrap(), table)?;
+            return match kept {
+                Some(stats) => Ok(stats),
+                None => Ok(TableStats { rows: Some(self.count(table, None)?), ..TableStats::default() }),
+            };
+        }
         let estimate = {
             let mut client = self.client.lock().unwrap();
             client
@@ -696,6 +805,9 @@ impl Database for Postgres {
 
     fn databases(&self) -> Result<Vec<String>> {
         let mut client = self.client.lock().unwrap();
+        if self.redshift() {
+            return redshift::databases(&mut client);
+        }
         Ok(client
             .query(
                 "SELECT datname::text FROM pg_database WHERE NOT datistemplate AND datallowconn ORDER BY 1",
@@ -708,11 +820,15 @@ impl Database for Postgres {
 
     fn schemas(&self) -> Result<Vec<String>> {
         let mut client = self.client.lock().unwrap();
+        if self.redshift() {
+            return redshift::schemas(&mut client);
+        }
         // The schemas `tables` reads from, held or not.
         Ok(client
             .query(
                 "SELECT nspname::text FROM pg_namespace \
-                 WHERE nspname NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension') \
+                 WHERE nspname NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', 'pg_extension', \
+                                       'gp_toolkit', 'pg_aoseg', 'pg_bitmapindex') \
                    AND nspname NOT LIKE 'pg\\_toast%' AND nspname NOT LIKE 'pg\\_temp%' \
                  ORDER BY nspname = 'public' DESC, nspname",
                 &[],
@@ -724,6 +840,9 @@ impl Database for Postgres {
 
     fn objects(&self) -> Result<Vec<ObjectInfo>> {
         let mut client = self.client.lock().unwrap();
+        if self.redshift() {
+            return redshift::objects(&mut client);
+        }
         const USER_SCHEMAS: &str = "n.nspname NOT IN ('pg_catalog', 'information_schema', 'crdb_internal', \
             'pg_extension') AND n.nspname NOT LIKE 'pg\\_%'";
         // Functions that belong to an extension are the extension's business.
@@ -791,6 +910,9 @@ impl Database for Postgres {
 
     fn object_definition(&self, object: &ObjectInfo) -> Result<Option<String>> {
         let mut client = self.client.lock().unwrap();
+        if self.redshift() {
+            return redshift::object_definition(&mut client, object);
+        }
         let oid: i64 = object.id.parse().context("bad object id")?;
         if object.kind == ObjectKind::Sequence {
             let row = client.query_opt(

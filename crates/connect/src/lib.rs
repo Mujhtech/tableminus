@@ -51,7 +51,10 @@ fn holds_one_session(driver: Driver) -> bool {
         driver,
         Driver::Postgres
             | Driver::Cockroach
+            | Driver::Redshift
+            | Driver::Greenplum
             | Driver::Mysql
+            | Driver::SingleStore
             | Driver::ClickHouse
             | Driver::Redis
             | Driver::Valkey
@@ -195,11 +198,12 @@ fn open(config: &ConnectionConfig) -> Result<Arc<dyn Database>> {
     }
     match config.driver {
         Driver::Sqlite => driver!("sqlite", tm_driver_sqlite::Sqlite::open(&config.path)),
-        // CockroachDB speaks the Postgres protocol.
-        Driver::Postgres | Driver::Cockroach => {
+        // CockroachDB, Redshift and Greenplum speak the Postgres protocol,
+        // SingleStore MySQL's.
+        Driver::Postgres | Driver::Cockroach | Driver::Redshift | Driver::Greenplum => {
             driver!("postgres", tm_driver_postgres::Postgres::connect(config))
         }
-        Driver::Mysql => driver!("mysql", tm_driver_mysql::Mysql::connect(config)),
+        Driver::Mysql | Driver::SingleStore => driver!("mysql", tm_driver_mysql::Mysql::connect(config)),
         Driver::DuckDb => driver!("duckdb", tm_driver_duckdb::DuckDb::open(&config.path)),
         Driver::ClickHouse => driver!("clickhouse", tm_driver_clickhouse::ClickHouse::connect(config)),
         Driver::Cassandra => driver!("cassandra", tm_driver_cassandra::Cassandra::connect(config)),
