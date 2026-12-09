@@ -147,6 +147,29 @@ fn text(value: &Value) -> String {
     }
 }
 
+/// A column type in lower case for matching, `enum('ACTIVE','Blocked')`'s
+/// values as they are: they are the labels the enum type gets, and what
+/// the rows hold.
+fn lowercase_type(column_type: &str) -> String {
+    let mut out = String::with_capacity(column_type.len());
+    let (mut quoted, mut chars) = (false, column_type.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                quoted = !quoted;
+                out.push(c);
+            }
+            '\\' if quoted => {
+                out.push(c);
+                out.extend(chars.next());
+            }
+            c if quoted => out.push(c),
+            c => out.extend(c.to_lowercase()),
+        }
+    }
+    out
+}
+
 fn optional(value: &Value) -> Option<String> {
     (!value.is_null()).then(|| text(value))
 }
@@ -208,7 +231,7 @@ pub fn read(db: &dyn Database) -> Result<Catalog> {
         let Some(&ix) = index_of.get(&text(&row[0])) else { continue };
         catalog.tables[ix].columns.push(Column {
             name: text(&row[1]),
-            column_type: text(&row[2]).to_lowercase(),
+            column_type: lowercase_type(&text(&row[2])),
             nullable: text(&row[3]) == "YES",
             default: optional(&row[4]),
             extra: text(&row[5]).to_lowercase(),
@@ -439,6 +462,15 @@ pub fn batch_sql(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn types_lower_their_case_but_not_their_values() {
+        assert_eq!(lowercase_type("ENUM('ACTIVE','Blocked','it''s')"), "enum('ACTIVE','Blocked','it''s')");
+        assert_eq!(lowercase_type("SET('A\\'B','c')"), "set('A\\'B','c')");
+        assert_eq!(lowercase_type("INT UNSIGNED"), "int unsigned");
+        assert_eq!(crate::types::enum_values(&lowercase_type("enum('ACTIVE','INACTIVE')")), ["ACTIVE", "INACTIVE"]);
+    }
+
     use super::*;
 
     #[test]

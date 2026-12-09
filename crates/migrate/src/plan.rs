@@ -460,6 +460,21 @@ fn key(table: &str, column: &str) -> (String, String) {
 
 /// The plan for `catalog`'s chosen tables, given what the data checks
 /// found and what the target already has.
+/// An enum column's default as its label is spelled: MySQL matches one
+/// whatever its case, PostgreSQL only as the label is. MariaDB quotes it.
+fn enum_label(raw: &str, column_type: &str, mariadb: bool) -> String {
+    if !column_type.starts_with("enum(") {
+        return raw.to_string();
+    }
+    let quoted = raw.trim().strip_prefix('\'').and_then(|r| r.strip_suffix('\'')).filter(|_| mariadb);
+    let wanted = quoted.unwrap_or(raw.trim());
+    match types::enum_values(column_type).into_iter().find(|v| v != wanted && v.eq_ignore_ascii_case(wanted)) {
+        Some(label) if quoted.is_some() => format!("'{}'", label.replace('\'', "''")),
+        Some(label) => label,
+        None => raw.to_string(),
+    }
+}
+
 pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Target, resuming: bool) -> Plan {
     let mut plan = Plan {
         database: catalog.database.clone(),
@@ -735,7 +750,8 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
                     block(&mut plan, Some(name), format!("{place} is AUTO_INCREMENT but becomes {target_type}, which can't hold an identity."));
                 }
             } else if let Some(raw) = &c.default {
-                match types::pg_default(raw, &c.extra, &upper, catalog.mariadb) {
+                let raw = enum_label(raw, &c.column_type, catalog.mariadb);
+                match types::pg_default(&raw, &c.extra, &upper, catalog.mariadb) {
                     Ok(Some(default)) => definition.push_str(&format!(" DEFAULT {default}")),
                     Ok(None) => {}
                     Err(why) => {
@@ -1075,6 +1091,26 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    /// Labels keep their case: TypeORM's enums are upper case, and their
+    /// defaults name them.
+    #[test]
+    fn enum_labels_keep_their_case() {
+        let mut catalog = catalog();
+        let users = catalog.tables.iter_mut().find(|t| t.name == "users").unwrap();
+        users.columns.push(Column {
+            default: Some("active".into()),
+            ..column("status", "enum('ACTIVE','INACTIVE')")
+        });
+        let plan = build(&catalog, &Checks::new(), &Options::default(), &Target::default(), false);
+        let status = plan.enums.iter().find(|(name, _)| name == "users_status_enum").unwrap();
+        assert_eq!(status.1, "CREATE TYPE \"public\".\"users_status_enum\" AS ENUM ('ACTIVE', 'INACTIVE')");
+        let users = plan.tables.iter().find(|t| t.name == "users").unwrap();
+        assert!(users.create.contains("\"status\" \"public\".\"users_status_enum\" NOT NULL DEFAULT 'ACTIVE'"), "{}", users.create);
+        assert_eq!(enum_label("'inactive'", "enum('ACTIVE','INACTIVE')", true), "'INACTIVE'");
+        assert_eq!(enum_label("other", "enum('ACTIVE')", false), "other");
+        assert_eq!(enum_label("x", "varchar(9)", false), "x");
     }
 
     #[test]
