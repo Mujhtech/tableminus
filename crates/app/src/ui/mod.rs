@@ -192,7 +192,24 @@ pub fn to_reopen(cx: &App) -> Vec<Vec<tm_core::ConnectionConfig>> {
     if scripted || !AppState::settings(cx).reopen_at_startup {
         return Vec::new();
     }
-    AppState::store(cx).ui_state().reopen
+    let mut reopen = AppState::store(cx).ui_state().reopen;
+    // A disposable database removed since isn't there to open.
+    let saved: std::collections::HashSet<u64> = AppState::store(cx).connection_list().iter().map(|c| c.id).collect();
+    for window in &mut reopen {
+        window.retain(|config| tm_disposable::container_of(config).is_none() || saved.contains(&config.id));
+    }
+    reopen.retain(|window| !window.is_empty());
+    reopen
+}
+
+/// Tell each window showing one of `gone`, disposable databases (id, name)
+/// whose containers were removed, that it's gone, with a way to close it.
+pub fn databases_removed(gone: &[(u64, String)], cx: &mut App) {
+    for handle in cx.windows() {
+        if let Some(handle) = handle.downcast::<AppView>() {
+            handle.update(cx, |view, window, cx| view.databases_removed(gone, window, cx)).ok();
+        }
+    }
 }
 
 /// One open connection: its workspace and what it reports.
@@ -641,6 +658,28 @@ impl AppView {
 
     /// Disconnect the connection at `ix`, after asking if it has changes
     /// not yet committed.
+    fn databases_removed(&mut self, gone: &[(u64, String)], window: &mut Window, cx: &mut Context<Self>) {
+        for session in &self.sessions {
+            let id = session.workspace.read(cx).config().id;
+            let Some((_, name)) = gone.iter().find(|(gone, _)| *gone == id) else {
+                continue;
+            };
+            let (view, workspace) = (cx.entity().downgrade(), session.workspace.downgrade());
+            let note = Toast::warning(format!("{name} is gone: its disposable database was removed")).action(
+                "Close",
+                move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        if let Some(ix) = this.sessions.iter().position(|s| s.workspace.downgrade() == workspace) {
+                            this.close_session(ix, window, cx);
+                        }
+                    })
+                    .ok();
+                },
+            );
+            window.push_toast(note, cx);
+        }
+    }
+
     fn close_session(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.sessions.get(ix) else {
             return;

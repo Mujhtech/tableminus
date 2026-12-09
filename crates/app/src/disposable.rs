@@ -136,10 +136,15 @@ pub fn remove(config: &ConnectionConfig) -> Result<()> {
     }
 }
 
-/// Forget saved connections, and list the rest again.
+/// Forget saved connections, and list the rest again. Windows that have
+/// one open hear it is gone.
 pub fn forget(ids: &[u64], cx: &mut App) {
-    if AppState::store(cx).remove_connections(ids).is_ok() {
+    let store = AppState::store(cx);
+    let gone: Vec<(u64, String)> =
+        store.connection_list().into_iter().filter(|c| ids.contains(&c.id)).map(|c| (c.id, c.name)).collect();
+    if store.remove_connections(ids).is_ok() {
         AppState::connections_changed(cx);
+        crate::ui::databases_removed(&gone, cx);
     }
 }
 

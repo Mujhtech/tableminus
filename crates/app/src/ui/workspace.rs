@@ -1013,6 +1013,21 @@ impl Workspace {
         if self.reconnecting {
             return;
         }
+        // A disposable database whose time ran out: removed, not down.
+        let id = self.config.id;
+        if tm_disposable::container_of(&self.config).is_some()
+            && !AppState::store(cx).connection_list().iter().any(|c| c.id == id)
+        {
+            let this = cx.entity().downgrade();
+            let text = format!("{} is gone: its disposable database expired and was removed", self.config.name);
+            window.push_toast(
+                Toast::warning(text).action("Close", move |_, cx| {
+                    this.update(cx, |_, cx| cx.emit(WorkspaceEvent::Disconnect)).ok();
+                }),
+                cx,
+            );
+            return;
+        }
         self.reconnecting = true;
         cx.notify();
         let task = cx.background_spawn({
