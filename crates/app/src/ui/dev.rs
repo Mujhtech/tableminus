@@ -265,8 +265,8 @@ fn timed(name: &str, window: &mut Window, cx: &mut App, mut step: impl FnMut(f32
         frames.push(start.elapsed().as_secs_f64() * 1000.);
     }
     let mean = frames.iter().sum::<f64>() / frames.len() as f64;
-    let worst = frames.iter().copied().fold(0., f64::max);
-    eprintln!("{name}: {} frames, mean {mean:.1} ms, worst {worst:.1} ms", frames.len());
+    let (at, worst) = frames.iter().copied().enumerate().fold((0, 0.), |w, (i, t)| if t > w.1 { (i + 1, t) } else { w });
+    eprintln!("{name}: {} frames, mean {mean:.1} ms, worst {worst:.1} ms (frame {at})", frames.len());
 }
 
 /// Scroll by `DX,DY` points at `X,Y`; with `platform`, as with ⌘ held.
