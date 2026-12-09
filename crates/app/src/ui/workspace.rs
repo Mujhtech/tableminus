@@ -42,7 +42,7 @@ use super::{
     diagram::{DiagramEvent, DiagramTab},
     export,
     guard::{self, Guard},
-    migrate::MigrateTab,
+    migrate::{MigrateEvent, MigrateTab},
     processes::ProcessesTab,
     users::UsersTab,
     name_dialog,
@@ -1930,6 +1930,14 @@ impl Workspace {
             None => {
                 let (config, tables) = (self.config.clone(), self.tables.clone());
                 let tab = cx.new(|cx| MigrateTab::new(config, &tables, window, cx));
+                // An issue's SQL, to run on this database.
+                self._subscriptions.push(cx.subscribe_in(&tab, window, |this, _, event: &MigrateEvent, window, cx| {
+                    match event {
+                        MigrateEvent::OpenQuery(sql) => {
+                            this.open_query("Migration check".into(), sql, window, cx);
+                        }
+                    }
+                }));
                 self.tabs.push(TabItem::Migrate(tab));
                 self.tabs.len() - 1
             }

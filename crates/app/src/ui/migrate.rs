@@ -38,7 +38,7 @@ use gpui_kit::{
 };
 use tm_core::{ConnectionConfig, Database, Driver, TableInfo, TableKind};
 use tm_migrate::{
-    Checkpoint, Options, Outcome, Phase, Plan, Run, Scans, Status, TableState,
+    Checkpoint, Fix, Options, Outcome, Phase, Plan, Run, Scans, Status, TableState,
     run::{self, TableProgress},
 };
 
@@ -69,6 +69,13 @@ enum Ended {
     Stopped,
     Failed(SharedString),
 }
+
+pub enum MigrateEvent {
+    /// Open SQL to run on the source in a query tab.
+    OpenQuery(String),
+}
+
+impl EventEmitter<MigrateEvent> for MigrateTab {}
 
 pub struct MigrateTab {
     focus_handle: FocusHandle,
@@ -507,6 +514,28 @@ impl MigrateTab {
                 .ok();
             })
             .detach();
+    }
+
+    /// An issue's cast, added to the type overrides (once).
+    fn add_cast(&mut self, line: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let casts = self.casts.read(cx).value().to_string();
+        let place = line.split('=').next().unwrap_or(line).trim();
+        if casts.lines().any(|l| l.split('=').next().unwrap_or("").trim() == place) {
+            window.push_toast(Toast::info(format!("{place} already has an override.")), cx);
+            return;
+        }
+        let text = match casts.trim_end() {
+            "" => line.to_string(),
+            casts => format!("{casts}\n{line}"),
+        };
+        self.casts.update(cx, |input, cx| input.set_value(text, window, cx));
+        window.push_toast(Toast::success(format!("Added {line} to Type overrides: Check again.")), cx);
+        cx.notify();
+    }
+
+    fn copy_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        window.push_toast(Toast::success("Copied."), cx);
     }
 
     fn copy_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1044,7 +1073,7 @@ impl MigrateTab {
             }))
     }
 
-    fn render_issues(&self, cx: &App) -> AnyElement {
+    fn render_issues(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let Some(plan) = &self.plan else {
@@ -1058,11 +1087,59 @@ impl MigrateTab {
                 .child(div().text_sm().child("Nothing needs attention."))
                 .into_any_element();
         }
-        let issues = plan.blockers().chain(plan.warnings());
+        let issues: Vec<_> = plan.blockers().chain(plan.warnings()).cloned().collect();
+        let busy = self.busy.is_some();
+        let mono = theme.mono_font_family.clone();
+        let (border, code_bg) = (theme.border, theme.muted.opacity(0.35));
         v_flex()
             .w_full()
             .pb_4()
-            .children(issues.map(|issue| {
+            .children(issues.into_iter().enumerate().map(|(ix, issue)| {
+                // The suggestion, shown as code, with what can be done with it.
+                let (code, actions): (Option<String>, Vec<AnyElement>) = match &issue.fix {
+                    Some(Fix::Cast(line)) => {
+                        let line = line.clone();
+                        let add = Button::new(("issue-cast", ix))
+                            .outline()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .label("Add override")
+                            .tooltip("Add it to Type overrides, then Check again")
+                            .disabled(busy)
+                            .on_click(cx.listener({
+                                let line = line.clone();
+                                move |this, _, window, cx| this.add_cast(&line, window, cx)
+                            }));
+                        (Some(line), vec![add.into_any_element()])
+                    }
+                    Some(Fix::SourceSql(sql)) => {
+                        let open = Button::new(("issue-open", ix))
+                            .outline()
+                            .xsmall()
+                            .icon(IconName::SquareTerminal)
+                            .label("Open in Query")
+                            .tooltip("Open it in a query tab on this database, to run")
+                            .on_click(cx.listener({
+                                let sql = sql.clone();
+                                move |_, _, _, cx| cx.emit(MigrateEvent::OpenQuery(sql.clone()))
+                            }));
+                        (Some(sql.clone()), vec![open.into_any_element()])
+                    }
+                    Some(Fix::TargetSql(sql)) => (Some(sql.clone()), Vec::new()),
+                    None => (None, Vec::new()),
+                };
+                let copied = code.clone().unwrap_or_else(|| issue.text.clone());
+                let copy = Button::new(("issue-copy", ix))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Copy)
+                    .tooltip(if code.is_some() { "Copy the suggestion" } else { "Copy the text" })
+                    .on_click(cx.listener(move |this, _, window, cx| this.copy_text(copied.clone(), window, cx)));
+                let where_to_run = match &issue.fix {
+                    Some(Fix::SourceSql(_)) => Some("Run in MySQL"),
+                    Some(Fix::TargetSql(_)) => Some("Run in PostgreSQL"),
+                    _ => None,
+                };
                 h_flex()
                     .items_start()
                     .gap_2()
@@ -1077,7 +1154,35 @@ impl MigrateTab {
                                 .text_color(if issue.blocker { theme.danger } else { theme.warning }),
                         ),
                     )
-                    .child(div().flex_1().min_w_0().text_sm().child(issue.text.clone()))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(div().text_sm().child(issue.text.clone()))
+                            .when_some(code, |d, code| {
+                                d.child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(border)
+                                                .bg(code_bg)
+                                                .font_family(mono.clone())
+                                                .text_xs()
+                                                .child(code),
+                                        )
+                                        .when_some(where_to_run, |d, place| {
+                                            d.child(div().text_xs().text_color(muted).child(place))
+                                        }),
+                                )
+                            }),
+                    )
+                    .child(h_flex().flex_shrink_0().gap_1().children(actions).child(copy))
             }))
             .into_any_element()
     }

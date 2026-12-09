@@ -10,7 +10,7 @@ pub mod run;
 pub mod translate;
 pub mod types;
 
-pub use plan::{Issue, Manual, ObjectPlan, Options, Phase, Plan, Scans};
+pub use plan::{Fix, Issue, Manual, ObjectPlan, Options, Phase, Plan, Scans};
 pub use run::{Checkpoint, Outcome, Run, Status, TableState};
 
 use std::{collections::BTreeSet, sync::atomic::AtomicBool};

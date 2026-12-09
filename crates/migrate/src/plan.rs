@@ -66,6 +66,20 @@ pub struct Issue {
     pub blocker: bool,
     pub table: Option<String>,
     pub text: String,
+    /// What the text suggests doing about it, to do in a click.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<Fix>,
+}
+
+/// What an issue suggests doing about it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Fix {
+    /// A line for the type overrides: `table.column=TYPE`.
+    Cast(String),
+    /// SQL to run in MySQL, to find the rows at fault.
+    SourceSql(String),
+    /// SQL to run in PostgreSQL, to clear the way.
+    TargetSql(String),
 }
 
 /// SQL left for a person to review and run.
@@ -455,10 +469,16 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
     };
     let schema = options.schema.trim();
     let warn = |plan: &mut Plan, table: Option<&str>, text: String| {
-        plan.issues.push(Issue { blocker: false, table: table.map(str::to_string), text })
+        plan.issues.push(Issue { blocker: false, table: table.map(str::to_string), text, fix: None })
     };
     let block = |plan: &mut Plan, table: Option<&str>, text: String| {
-        plan.issues.push(Issue { blocker: true, table: table.map(str::to_string), text })
+        plan.issues.push(Issue { blocker: true, table: table.map(str::to_string), text, fix: None })
+    };
+    // The fix the issue just raised suggests.
+    let fix = |plan: &mut Plan, fix: Fix| {
+        if let Some(issue) = plan.issues.last_mut() {
+            issue.fix = Some(fix);
+        }
     };
     if schema.is_empty() || schema.len() > MAX_NAME {
         block(&mut plan, None, format!("The target schema needs a name of 1 to {MAX_NAME} bytes."));
@@ -552,6 +572,7 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
             let place = format!("{}.{}", t.name, c.name);
             if anchored {
                 block(&mut plan, Some(&t.name), format!("{place} holds values past BIGINT, but a foreign key joins it to an integer column. Cast the group to numeric(20) (e.g. {place}=numeric(20)) on both ends."));
+                fix(&mut plan, Fix::Cast(format!("{place}=numeric(20)")));
             } else if unsigned.iter().any(|(_, _, c)| c.is_auto_increment()) {
                 block(&mut plan, Some(&t.name), format!("{place} is AUTO_INCREMENT with values past BIGINT; an identity can't be NUMERIC."));
             } else {
@@ -573,7 +594,8 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
             (Phase::DataOnly, None) => block(&mut plan, Some(name), format!("{name} isn't in the schema {schema}; a data-only run copies into tables made before.")),
             (Phase::DataOnly, Some(true)) if !resuming => block(&mut plan, Some(name), format!("{name} in {schema} already has rows.")),
             (Phase::All | Phase::SchemaOnly, Some(_)) if !resuming => {
-                block(&mut plan, Some(name), format!("{name} is already in the schema {schema}: pick another schema, or drop it first."))
+                block(&mut plan, Some(name), format!("{name} is already in the schema {schema}: pick another schema, or drop it first."));
+                fix(&mut plan, Fix::TargetSql(format!("DROP TABLE {};", qualified(schema, name))));
             }
             _ => {}
         }
@@ -606,9 +628,11 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
                                 "{place}: {} row{} hold MySQL's empty marker for an invalid value; '' joins the enum so they copy. Find them with SELECT * FROM {} WHERE {} = ''.",
                                 group(checked.enum_markers), if checked.enum_markers == 1 { "" } else { "s" }, quote_my(name), quote_my(&c.name)
                             ));
+                            fix(&mut plan, Fix::SourceSql(format!("SELECT * FROM {} WHERE {} = '';", quote_my(name), quote_my(&c.name))));
                         }
                         if target.enums.contains(&type_name) && !resuming && options.phase != Phase::DataOnly {
                             block(&mut plan, Some(name), format!("The type {type_name} is already in {schema}."));
+                            fix(&mut plan, Fix::TargetSql(format!("DROP TYPE {};", qualified(schema, &type_name))));
                         }
                         let values: Vec<String> = values.iter().map(|v| pg_literal(v)).collect();
                         plan.enums.push((
@@ -637,6 +661,7 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
                 Ok(t) => t,
                 Err(err) => {
                     block(&mut plan, Some(name), format!("{place}: {err} (e.g. {place}=text)."));
+                    fix(&mut plan, Fix::Cast(format!("{place}=text")));
                     continue;
                 }
             };
@@ -664,6 +689,8 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
                         "{place} is NOT NULL but {rows} hold a zero date (a zero year, month or day, as in 0000-00-00 or 2024-03-00), which PostgreSQL can't store. Fix them in MySQL (SELECT * FROM {} WHERE {}), or make the column nullable.",
                         quote_my(name), types::zero_in_date_sql(&quote_my(&c.name))
                     ));
+                    let find = format!("SELECT * FROM {} WHERE {};", quote_my(name), types::zero_in_date_sql(&quote_my(&c.name)));
+                    fix(&mut plan, Fix::SourceSql(find));
                 }
             }
             if checked.nul_bytes > 0 && kind == Kind::Text {
@@ -672,9 +699,11 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
             // A cast says what the values become; the scan reads them anyway.
             if checked.long_times > 0 && cast.is_none() {
                 block(&mut plan, Some(name), format!("{place}: {} TIME value{} lie outside a day (MySQL TIME is a duration). Cast it to interval: {place}=interval.", group(checked.long_times), if checked.long_times == 1 { "" } else { "s" }));
+                fix(&mut plan, Fix::Cast(format!("{place}=interval")));
             }
             if checked.not_booleans > 0 && kind == Kind::Bool {
                 block(&mut plan, Some(name), format!("{place} is tinyint(1) but {} value{} aren't 0 or 1. Cast it: {place}=smallint.", group(checked.not_booleans), if checked.not_booleans == 1 { "" } else { "s" }));
+                fix(&mut plan, Fix::Cast(format!("{place}=smallint")));
             }
 
             let mut definition = format!("{} {target_type}", quote_pg(&c.name));
@@ -940,6 +969,7 @@ fn objects(plan: &mut Plan, catalog: &Catalog, schema: &str, chosen: &BTreeSet<S
         plan.issues.push(Issue {
             blocker: false,
             table: None,
+            fix: None,
             text: format!(
                 "{made} view{}, function{0} and trigger{0} in all are translated to PostgreSQL and made last: \
                  check they behave as they did.",
@@ -951,6 +981,7 @@ fn objects(plan: &mut Plan, catalog: &Catalog, schema: &str, chosen: &BTreeSet<S
         plan.issues.push(Issue {
             blocker: false,
             table: None,
+            fix: None,
             text: format!("{left} view{}, function{0} or trigger{0} can't be translated whole: see Manual SQL.", plural(left)),
         });
     }
@@ -1107,6 +1138,10 @@ mod tests {
         assert!(blockers.iter().any(|b| b.contains("AUTO_INCREMENT with values past BIGINT")), "{blockers:?}");
         assert!(blockers.iter().any(|b| b.contains("aren't 0 or 1")));
         assert!(plan.warnings().any(|w| w.text.contains("zero date") && w.text.contains("NULL")), "nullable: a warning");
+        // Each suggestion, to take in a click.
+        let fixes: Vec<&Fix> = plan.issues.iter().filter_map(|i| i.fix.as_ref()).collect();
+        assert!(fixes.contains(&&Fix::Cast("users.active=smallint".into())), "{fixes:?}");
+        assert!(fixes.contains(&&Fix::SourceSql("SELECT * FROM `users` WHERE `role` = '';".into())), "{fixes:?}");
         // A cast settles both.
         let options = Options { casts: "users.active=smallint\norders.id=numeric(20)".into(), ..Default::default() };
         let plan = build(&catalog(), &checks, &options, &Target::default(), false);
@@ -1119,7 +1154,8 @@ mod tests {
     fn the_target_and_the_choice() {
         let target = Target { tables: [("users".to_string(), false)].into(), enums: BTreeSet::new() };
         let plan = build(&catalog(), &Checks::new(), &Options::default(), &target, false);
-        assert!(plan.blockers().any(|b| b.text.contains("already in the schema")));
+        let taken = plan.blockers().find(|b| b.text.contains("already in the schema")).unwrap();
+        assert_eq!(taken.fix, Some(Fix::TargetSql("DROP TABLE \"public\".\"users\";".into())));
         assert_eq!(build(&catalog(), &Checks::new(), &Options::default(), &target, true).blockers().count(), 0, "resuming");
         let options = Options { tables: Some(["orders".to_string()].into()), ..Default::default() };
         let plan = build(&catalog(), &Checks::new(), &options, &Target::default(), false);
