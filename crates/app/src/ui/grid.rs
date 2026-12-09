@@ -1192,7 +1192,9 @@ impl TableDelegate for ResultGrid {
                 let tint = div().size_full().bg(selected);
                 d.child(div().absolute().top_0().left_0().size_full().bg(cx.theme().table).child(tint))
             })
-            .on_hover(cx.listener(move |state, hovered: &bool, _, cx| {
+            // The row under the pointer shows its cells' menus of values
+            // (see `choice_menu`); a grid without them needn't redraw.
+            .when(self.choices.is_some(), |d| d.on_hover(cx.listener(move |state, hovered: &bool, _, cx| {
                 let grid = state.delegate_mut();
                 let was = grid.hovered_row;
                 if *hovered {
@@ -1203,7 +1205,7 @@ impl TableDelegate for ResultGrid {
                 if grid.hovered_row != was {
                     cx.notify();
                 }
-            }))
+            })))
             .when(inserted && !self.quiet_inserts, |d| d.bg(pending.opacity(0.22)))
             .when(updated && !deleted, |d| d.bg(pending.opacity(0.08)))
             .when_some(self.adds_rows().filter(|_| filler), |d, add| {
