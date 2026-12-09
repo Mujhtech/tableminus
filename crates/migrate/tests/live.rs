@@ -364,3 +364,50 @@ fn copies_a_large_table() {
     admin.execute("DROP DATABASE tm_large").unwrap();
     target.execute("DROP SCHEMA large CASCADE").unwrap();
 }
+
+/// Enum labels keep their case, a default among them (MySQL reports a
+/// column's type in capitals or not as it was written).
+#[test]
+#[ignore = "needs MySQL and PostgreSQL servers"]
+fn keeps_enum_labels_case() {
+    let admin = mysql("");
+    admin.execute("DROP DATABASE IF EXISTS tm_enum").unwrap();
+    admin.execute("CREATE DATABASE tm_enum").unwrap();
+    let source = mysql("tm_enum");
+    source
+        .execute(
+            "CREATE TABLE business_wallets (
+               id INT PRIMARY KEY,
+               status ENUM('ACTIVE','Frozen','closed') NOT NULL DEFAULT 'ACTIVE'
+             );
+             INSERT INTO business_wallets VALUES (1, 'ACTIVE'), (2, 'Frozen'), (3, 'closed');",
+        )
+        .unwrap();
+    let target = postgres();
+    target.execute("DROP SCHEMA IF EXISTS wallets CASCADE").unwrap();
+    let options = Options { schema: "wallets".into(), ..Default::default() };
+    let (scans, never) = (&mut Scans::new(), &AtomicBool::new(false));
+    let mut heard = |_: &str, _, _| {};
+    let plan = tm_migrate::prepare(source.as_ref(), target.as_ref(), &options, None, scans, never, &mut heard).unwrap();
+    let (stop, status) = (AtomicBool::new(false), Mutex::new(Status::default()));
+    let extra = writers(&options);
+    let job = Run {
+        source: source.as_ref(),
+        target: target.as_ref(),
+        writers: extra.iter().map(|w| w.as_ref()).collect(),
+        plan: &plan,
+        stop: &stop,
+        status: &status,
+    };
+    assert_eq!(run(&job, &mut Checkpoint::default(), &mut |_| {}).unwrap(), Outcome::Finished);
+    let labels = "SELECT string_agg(e::text, ',' ORDER BY e) \
+                  FROM unnest(enum_range(NULL::wallets.business_wallets_status_enum)) e";
+    assert_eq!(one(target.as_ref(), labels), Value::Text("ACTIVE,Frozen,closed".into()));
+    let rows = "SELECT string_agg(status::text, ',' ORDER BY id) FROM wallets.business_wallets";
+    assert_eq!(one(target.as_ref(), rows), Value::Text("ACTIVE,Frozen,closed".into()));
+    target.execute("INSERT INTO wallets.business_wallets (id) VALUES (4)").unwrap();
+    let added = "SELECT status::text FROM wallets.business_wallets WHERE id = 4";
+    assert_eq!(one(target.as_ref(), added), Value::Text("ACTIVE".into()), "the default");
+    admin.execute("DROP DATABASE tm_enum").unwrap();
+    target.execute("DROP SCHEMA wallets CASCADE").unwrap();
+}
