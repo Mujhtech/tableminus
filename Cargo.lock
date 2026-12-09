@@ -9451,6 +9451,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "tm-core",
+ "tm-driver-athena",
  "tm-driver-bigquery",
  "tm-driver-cassandra",
  "tm-driver-clickhouse",
@@ -9497,6 +9498,19 @@ dependencies = [
  "tm-connect",
  "tm-core",
  "tm-dump",
+]
+
+[[package]]
+name = "tm-driver-athena"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "jiff",
+ "serde_json",
+ "tm-aws",
+ "tm-core",
+ "tm-http",
+ "tm-sql",
 ]
 
 [[package]]

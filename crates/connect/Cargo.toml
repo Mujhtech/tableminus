@@ -8,7 +8,7 @@ license.workspace = true
 # One feature per driver, all on by default. Turning one off (for a faster
 # build without DuckDB's C++, say) makes connecting with it an error.
 [features]
-default = ["sqlite", "postgres", "mysql", "duckdb", "clickhouse", "cassandra", "redis", "mongo", "d1", "libsql", "elasticsearch", "influxdb", "dynamodb", "bigquery", "snowflake", "sqlserver", "oracle"]
+default = ["sqlite", "postgres", "mysql", "duckdb", "clickhouse", "cassandra", "redis", "mongo", "d1", "libsql", "elasticsearch", "influxdb", "dynamodb", "athena", "bigquery", "snowflake", "sqlserver", "oracle"]
 sqlite = ["dep:tm-driver-sqlite"]
 postgres = ["dep:tm-driver-postgres"]
 mysql = ["dep:tm-driver-mysql"]
@@ -22,6 +22,7 @@ libsql = ["dep:tm-driver-libsql"]
 elasticsearch = ["dep:tm-driver-elasticsearch"]
 influxdb = ["dep:tm-driver-influxdb"]
 dynamodb = ["dep:tm-driver-dynamodb"]
+athena = ["dep:tm-driver-athena"]
 bigquery = ["dep:tm-driver-bigquery"]
 snowflake = ["dep:tm-driver-snowflake"]
 sqlserver = ["dep:tm-driver-sqlserver"]
@@ -38,6 +39,7 @@ tm-driver-duckdb = { workspace = true, optional = true }
 tm-driver-elasticsearch = { workspace = true, optional = true }
 tm-driver-influxdb = { workspace = true, optional = true }
 tm-driver-dynamodb = { workspace = true, optional = true }
+tm-driver-athena = { workspace = true, optional = true }
 tm-driver-libsql = { workspace = true, optional = true }
 tm-driver-mongo = { workspace = true, optional = true }
 tm-driver-mysql = { workspace = true, optional = true }

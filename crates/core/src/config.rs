@@ -38,6 +38,8 @@ pub enum Driver {
     InfluxDb,
     /// Amazon DynamoDB, over its JSON API with PartiQL.
     DynamoDb,
+    /// Amazon Athena, over its JSON API.
+    Athena,
 }
 
 /// Where a connection setting is kept in [`ConnectionConfig`].
@@ -133,7 +135,7 @@ const MYSQL_SSL: &[(&str, &str)] =
 const ENCRYPT: &[(&str, &str)] = &[("on", "On"), ("off", "Off"), ("required", "Required")];
 
 impl Driver {
-    pub const ALL: [Driver; 22] = [
+    pub const ALL: [Driver; 23] = [
         Driver::Sqlite,
         Driver::Postgres,
         Driver::Mysql,
@@ -146,6 +148,7 @@ impl Driver {
         Driver::Cassandra,
         Driver::BigQuery,
         Driver::Snowflake,
+        Driver::Athena,
         Driver::D1,
         Driver::Libsql,
         Driver::Redis,
@@ -182,6 +185,7 @@ impl Driver {
             Driver::Elasticsearch => "Elasticsearch",
             Driver::InfluxDb => "InfluxDB",
             Driver::DynamoDb => "DynamoDB",
+            Driver::Athena => "Athena",
         }
     }
 
@@ -210,12 +214,13 @@ impl Driver {
             Driver::Elasticsearch => "ES",
             Driver::InfluxDb => "IX",
             Driver::DynamoDb => "DY",
+            Driver::Athena => "AT",
         }
     }
 
     pub fn default_port(self) -> u16 {
         match self {
-            Driver::Sqlite | Driver::DuckDb | Driver::BigQuery | Driver::D1 | Driver::Libsql | Driver::DynamoDb => 0,
+            Driver::Sqlite | Driver::DuckDb | Driver::BigQuery | Driver::D1 | Driver::Libsql | Driver::DynamoDb | Driver::Athena => 0,
             Driver::Snowflake => 443,
             Driver::Postgres | Driver::Greenplum => 5432,
             Driver::Redshift => 5439,
@@ -268,26 +273,33 @@ impl Driver {
                 | Driver::Elasticsearch
                 | Driver::InfluxDb
                 | Driver::DynamoDb
+                | Driver::Athena
         )
     }
 
     /// Whether the server lists its sessions as its dialect's engine does,
     /// for the Processes tab: Redshift's catalog doesn't, nor do the SQL
-    /// layers of Elasticsearch, InfluxDB and DynamoDB.
+    /// layers of Elasticsearch, InfluxDB, DynamoDB and Athena.
     pub fn lists_processes(self) -> bool {
-        !matches!(self, Driver::Redshift | Driver::Elasticsearch | Driver::InfluxDb | Driver::DynamoDb)
+        !matches!(
+            self,
+            Driver::Redshift | Driver::Elasticsearch | Driver::InfluxDb | Driver::DynamoDb | Driver::Athena
+        )
     }
 
     /// Whether a backup in SQL (and a restore from one) works here: not
     /// where SQL only reads.
     pub fn backs_up_in_sql(self) -> bool {
-        !matches!(self, Driver::Elasticsearch | Driver::InfluxDb | Driver::DynamoDb)
+        !matches!(self, Driver::Elasticsearch | Driver::InfluxDb | Driver::DynamoDb | Driver::Athena)
     }
 
     /// Engines reached over HTTPS APIs rather than a host and port (so no
     /// SSH tunnel).
     pub fn is_cloud_api(self) -> bool {
-        matches!(self, Driver::BigQuery | Driver::Snowflake | Driver::D1 | Driver::Libsql | Driver::DynamoDb)
+        matches!(
+            self,
+            Driver::BigQuery | Driver::Snowflake | Driver::D1 | Driver::Libsql | Driver::DynamoDb | Driver::Athena
+        )
     }
 
     pub fn dialect(self) -> Dialect {
@@ -301,8 +313,9 @@ impl Driver {
             | Driver::Greenplum
             | Driver::Elasticsearch
             | Driver::InfluxDb
-            // And PartiQL.
-            | Driver::DynamoDb => Dialect::Postgres,
+            // And PartiQL, and Athena's (Trino's).
+            | Driver::DynamoDb
+            | Driver::Athena => Dialect::Postgres,
             Driver::Mysql | Driver::SingleStore => Dialect::Mysql,
             Driver::DuckDb => Dialect::DuckDb,
             Driver::ClickHouse => Dialect::ClickHouse,
@@ -450,6 +463,17 @@ impl Driver {
                 spec(Password, "Secret key", ""),
                 spec(Option("profile"), "Profile", "default"),
                 spec(Option("endpoint"), "Endpoint", "http://localhost:8000 for DynamoDB Local").advanced(),
+            ],
+            Driver::Athena => vec![
+                spec(Option("region"), "Region", "us-east-1 (empty: the profile's)"),
+                spec(User, "Access key ID", "Empty: a profile in ~/.aws, or the environment"),
+                spec(Password, "Secret key", ""),
+                spec(Option("profile"), "Profile", "default"),
+                spec(Database, "Database", "default"),
+                spec(Option("workgroup"), "Workgroup", "primary"),
+                spec(Option("output_location"), "Results in", "s3://bucket/path/ (empty: the workgroup's)"),
+                spec(Option("catalog"), "Catalog", "AwsDataCatalog").advanced(),
+                spec(Option("endpoint"), "Endpoint", "A VPC endpoint's URL").advanced(),
             ],
             Driver::InfluxDb => vec![
                 spec(Host, "Host", "127.0.0.1 or https://…"),
@@ -627,6 +651,10 @@ impl ConnectionConfig {
             Driver::D1 => return format!("D1 {}", self.database),
             Driver::Libsql => return self.host.clone(),
             Driver::DynamoDb => return aws_place(self),
+            Driver::Athena => {
+                let database = if self.database.is_empty() { "default" } else { &self.database };
+                return format!("{database} in {}", aws_place(self));
+            }
             Driver::Mongo if !self.option("uri").is_empty() => {
                 return split_uri_credentials(self.option("uri")).0;
             }

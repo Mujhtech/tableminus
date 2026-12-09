@@ -64,6 +64,7 @@ pub fn driver_color(driver: Driver, _: &App) -> Hsla {
         Driver::Elasticsearch => 0x00799d,
         Driver::InfluxDb => 0x5146c4,
         Driver::DynamoDb => 0x3b48cc,
+        Driver::Athena => 0x7b3fe4,
     })
     .into()
 }
@@ -242,6 +243,7 @@ fn engine_aliases(driver: Driver) -> &'static str {
         Driver::Elasticsearch => "opensearch elastic kibana search",
         Driver::InfluxDb => "influx time series metrics",
         Driver::DynamoDb => "aws amazon dynamo partiql nosql",
+        Driver::Athena => "aws amazon presto trino glue s3 lake",
         Driver::SqlServer => "mssql azure",
         Driver::Mongo => "atlas",
         Driver::BigQuery => "google gcp",
@@ -1756,6 +1758,9 @@ impl ConnectionsView {
             Driver::InfluxDb => Some("InfluxDB 3 Core or Enterprise, on port 8181; query tabs run SQL or InfluxQL."),
             Driver::DynamoDb => Some(
                 "Query tabs run PartiQL. A SELECT whose WHERE names the partition key queries; any other scans the table.",
+            ),
+            Driver::Athena => Some(
+                "Athena bills each query by the data it scans: a page of a table, its row count and each statement run.",
             ),
             _ => None,
         };

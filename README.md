@@ -45,7 +45,7 @@ export TM_TEST_SSH_TARGET=127.0.0.1:22                              # to an addr
 The same variables drive live tests of structure editing (`tm-schema`) and of
 dump-and-restore (`tm-dump`, Postgres and MySQL).
 
-The D1, libSQL, Elasticsearch, InfluxDB, DynamoDB, BigQuery and Snowflake drivers are tested against a local mock of
+The D1, libSQL, Elasticsearch, InfluxDB, DynamoDB, BigQuery, Snowflake and Athena drivers are tested against a local mock of
 their APIs.
 
 Debug builds take a script in `TM_DEV`, to reach a screen for a screenshot
@@ -118,7 +118,8 @@ is sometimes skipped, so start with `wait`.
 - **Engines**: SQLite, PostgreSQL, MySQL/MariaDB, CockroachDB, Amazon
   Redshift, Greenplum, SingleStore, DuckDB, ClickHouse, Cassandra/ScyllaDB,
   Redis, Valkey, MongoDB, Cloudflare D1, libSQL/Turso, Elasticsearch/OpenSearch,
-  InfluxDB 3, Amazon DynamoDB, BigQuery, Snowflake, SQL Server, Oracle. Redis query tabs run commands (one
+  InfluxDB 3, Amazon DynamoDB, BigQuery, Snowflake, Amazon Athena, SQL Server,
+  Oracle. Redis query tabs run commands (one
   per line); Elasticsearch ones run SQL, or a request as in Kibana's Dev Tools
   (`GET /orders/_search` with its JSON body below), whose hits come back as
   rows; InfluxDB ones run SQL, or InfluxQL's `SHOW MEASUREMENTS`, `SHOW TAG
@@ -268,7 +269,7 @@ crates/
   driver-sqlite/    driver-postgres/    driver-mysql/    driver-duckdb/
   driver-clickhouse/  driver-cassandra/  driver-redis/   driver-mongo/
   driver-d1/        driver-libsql/      driver-bigquery/  driver-snowflake/
-  driver-elasticsearch/ driver-influxdb/ driver-dynamodb/
+  driver-elasticsearch/ driver-influxdb/ driver-dynamodb/ driver-athena/
   driver-sqlserver/ driver-oracle/
   connect/          tunnel + pick the driver
 ```

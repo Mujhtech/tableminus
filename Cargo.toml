@@ -27,6 +27,7 @@ tm-ai = { path = "crates/ai" }
 tm-aws = { path = "crates/aws" }
 tm-connect = { path = "crates/connect" }
 tm-core = { path = "crates/core" }
+tm-driver-athena = { path = "crates/driver-athena" }
 tm-driver-bigquery = { path = "crates/driver-bigquery" }
 tm-driver-cassandra = { path = "crates/driver-cassandra" }
 tm-driver-clickhouse = { path = "crates/driver-clickhouse" }
