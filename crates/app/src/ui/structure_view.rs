@@ -222,6 +222,11 @@ impl StructureView {
             .update(cx, |editor, cx| editor.set_columns(&structure.columns, editable, cx));
         self.structure = structure;
         self.stats = None;
+        // Info shown before the structure came: its figures again, for
+        // the structure now shown.
+        if self.section == Section::Info {
+            self.load_stats(cx);
+        }
         self.show(cx);
     }
 
