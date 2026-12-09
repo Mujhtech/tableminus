@@ -1265,8 +1265,6 @@ impl TableDelegate for ResultGrid {
             .is_some_and(|c| c.is_modified(row_ix, col_ix));
         let numeric = self.current_ref(row_ix, col_ix).is_some_and(Value::is_numeric);
         div()
-            // Each cell's own, for its menu's state.
-            .id(("cell", row_ix * 10_000 + col_ix))
             .size_full()
             .px_2()
             .flex()
@@ -1304,26 +1302,6 @@ impl TableDelegate for ResultGrid {
                 },
             )
             .when_some(self.choice_menu(row_ix, col_ix, cx), |d, menu| d.pr_0p5().gap_1().child(menu))
-            // The table's own menu opens only for a row, not a cell, when
-            // cells are selectable: each cell opens it, on itself selected.
-            .context_menu({
-                let state = cx.entity().downgrade();
-                move |menu, window, cx| {
-                    let Some(state) = state.upgrade() else {
-                        return menu;
-                    };
-                    state.update(cx, |state, cx| {
-                        // On a picked row the menu is for all of them: they
-                        // stay picked.
-                        if !state.delegate().is_picked(row_ix) {
-                            state.select_data_cell(row_ix, col_ix, cx);
-                        }
-                        // Its actions go to the grid, wherever focus was.
-                        let menu = menu.action_context(state.focus_handle(cx));
-                        state.delegate_mut().context_menu(row_ix, menu, window, cx)
-                    })
-                }
-            })
             .into_any_element()
     }
 
@@ -1456,19 +1434,105 @@ pub fn data_table(state: &Entity<TableState<ResultGrid>>, cx: &App) -> impl Into
 /// A grid as a view of its own, drawn with [`cached`]: typing in the
 /// editor or filter above it, or anything else around it, then redraws
 /// without its cells, and scrolling it without what is around it.
+///
+/// It holds the cells' menu too: one menu for the grid, opened where the
+/// cell was right-clicked, rather than one waiting in every cell drawn.
 pub struct GridView {
     state: Entity<TableState<ResultGrid>>,
+    /// Where the last right click went down, for the menu it opens.
+    right_click: Option<Point<Pixels>>,
+    /// The cell menu open, and where.
+    menu: Option<(Entity<PopupMenu>, Point<Pixels>)>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl GridView {
-    pub fn new(state: Entity<TableState<ResultGrid>>, _: &mut Window, cx: &mut App) -> Entity<Self> {
-        cx.new(|_| Self { state })
+    pub fn new(state: Entity<TableState<ResultGrid>>, window: &mut Window, cx: &mut App) -> Entity<Self> {
+        cx.new(|cx| {
+            // The table says which cell a right click landed on once it
+            // has taken the click; the menu opens then.
+            let right_clicked = cx.subscribe_in(&state, window, |this: &mut Self, _, event: &TableEvent, window, cx| {
+                if let TableEvent::RightClickedCell(row, col) = *event {
+                    this.open_menu(row, col, window, cx);
+                }
+            });
+            Self { state, right_click: None, menu: None, _subscriptions: vec![right_clicked] }
+        })
+    }
+
+    /// The menu of the cell at `row`, `col` (the table's column, counting
+    /// the row numbers): for every picked row when the cell is on one, else
+    /// for the cell, which it selects.
+    fn open_menu(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(position) = self.right_click.take() else {
+            return;
+        };
+        if self.state.read(cx).delegate().is_numbers(col) {
+            return;
+        }
+        let state = self.state.clone();
+        let menu = PopupMenu::build(window, cx, |menu, window, cx| {
+            state.update(cx, |state, cx| {
+                let col = state.delegate().data_col(col);
+                if !state.delegate().is_picked(row) {
+                    state.select_data_cell(row, col, cx);
+                }
+                // Its actions go to the grid, wherever focus was, and
+                // focus goes back there when it closes.
+                let menu = menu.action_context(state.focus_handle(cx));
+                state.delegate_mut().context_menu(row, menu, window, cx)
+            })
+        });
+        if menu.read(cx).is_empty() {
+            return;
+        }
+        menu.focus_handle(cx).focus(window, cx);
+        let dismissed = cx.subscribe_in(&menu, window, |this, menu, _: &DismissEvent, _, cx| {
+            if this.menu.as_ref().is_some_and(|(open, _)| open == menu) {
+                this.menu = None;
+                cx.notify();
+            }
+        });
+        self._subscriptions.truncate(1);
+        self._subscriptions.push(dismissed);
+        self.menu = Some((menu, position));
+        cx.notify();
     }
 }
 
 impl Render for GridView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        data_table(&self.state, cx)
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        div()
+            .size_full()
+            // Before the cell takes the click, which goes no further.
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, _| {
+                if event.button == MouseButton::Right {
+                    this.right_click = Some(event.position);
+                }
+            }))
+            .child(data_table(&self.state, cx))
+            .when_some(self.menu.clone(), |d, (menu, position)| {
+                d.child(
+                    deferred(
+                        anchored().child(
+                            // Over the whole window, so nothing scrolls
+                            // under the open menu.
+                            div()
+                                .w(viewport.width)
+                                .h(viewport.height)
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    anchored()
+                                        .position(position)
+                                        .snap_to_window_with_margin(px(8.))
+                                        .child(menu),
+                                ),
+                        ),
+                    )
+                    .with_priority(gpui_kit::base::POPUP_PRIORITY),
+                )
+            })
     }
 }
 
