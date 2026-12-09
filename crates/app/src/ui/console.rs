@@ -187,8 +187,11 @@ impl ConsolePanel {
         let (muted, danger) = (theme.muted_foreground, theme.danger);
         let meta = is_meta(&entry);
         let failed = entry.error.is_some();
-        let text = super::inspector::head(&entry.text, SHOWN_BYTES);
-        let left = entry.text.len() - text.len();
+        // A transaction's statements end with a line break, which would
+        // show as an empty line.
+        let shown = entry.text.trim_end();
+        let text = super::inspector::head(shown, SHOWN_BYTES);
+        let left = shown.len() - text.len();
         let statement = match meta || !self.sql {
             true => StyledText::new(text.to_string()),
             false => StyledText::new(text.to_string()).with_highlights(highlights(text, cx)),
