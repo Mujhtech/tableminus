@@ -1,6 +1,7 @@
-//! Changes waiting to be committed, in one table or across every open one,
-//! as TablePlus lists them: each change's SQL, grouped by table, with a way
-//! to leave any of them out before committing.
+//! Changes waiting to be committed, across every open table, query result
+//! and structure, and the tables marked to empty or drop, as TablePlus
+//! lists them: each change's SQL, grouped by where it is, with a way to
+//! leave any of them out before committing.
 
 use std::rc::Rc;
 
@@ -14,36 +15,350 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
-use tm_edit::Pending;
+use tm_core::{Dialect, TableInfo};
+use tm_edit::{ChangeSet, Pending};
 
-use super::table_tab::TableTab;
+use super::{
+    query_tab::QueryTab,
+    sql_dialog::{Batch, Phase},
+    structure_view::{StructureView, TakenStructure},
+    table_tab::TableTab,
+};
+
+/// Where changes wait to be committed: an open table's rows, a query's
+/// result that comes straight from one table, a table's structure, and the
+/// tables to empty or drop. The toolbar's count, Preview, Discard and
+/// Commit take them all together.
+#[derive(Clone)]
+pub enum Edits {
+    Table(Entity<TableTab>),
+    Query(Entity<QueryTab>),
+    Structure(Entity<StructureView>),
+    Tables(Entity<TableOps>),
+}
+
+/// [`Edits`] that don't keep a closed tab alive.
+#[derive(Clone)]
+pub enum WeakEdits {
+    Table(WeakEntity<TableTab>),
+    Query(WeakEntity<QueryTab>),
+    Structure(WeakEntity<StructureView>),
+    Tables(WeakEntity<TableOps>),
+}
+
+impl WeakEdits {
+    pub fn upgrade(&self) -> Option<Edits> {
+        match self {
+            WeakEdits::Table(tab) => tab.upgrade().map(Edits::Table),
+            WeakEdits::Query(tab) => tab.upgrade().map(Edits::Query),
+            WeakEdits::Structure(view) => view.upgrade().map(Edits::Structure),
+            WeakEdits::Tables(ops) => ops.upgrade().map(Edits::Tables),
+        }
+    }
+}
+
+/// One pending change, as the preview lists it.
+pub struct Item {
+    pub change: Change,
+    /// What it does, in a word: edit, new, delete, add, drop, empty.
+    pub word: &'static str,
+    /// It loses something: a row, a column, an index, a table.
+    pub danger: bool,
+    pub statements: Result<Vec<String>, String>,
+}
+
+/// Which change of its place an [`Item`] is, to leave it out.
+#[derive(Clone, Copy)]
+pub enum Change {
+    /// A row of a grid: a table's, a result's, or a column's.
+    Row(Pending),
+    /// The n-th change held in a list.
+    Op(usize),
+}
+
+/// What Discard took from one place, for Undo to put back.
+#[derive(Clone)]
+pub enum Taken {
+    Rows(u64, ChangeSet),
+    Structure(TakenStructure),
+    Tables(Vec<TableOp>),
+}
+
+impl Taken {
+    pub fn len(&self) -> usize {
+        match self {
+            Taken::Rows(_, changes) => changes.len(),
+            Taken::Structure(taken) => taken.len(),
+            Taken::Tables(ops) => ops.len(),
+        }
+    }
+}
+
+/// A table to empty or drop when the toolbar commits.
+#[derive(Clone)]
+pub struct TableOp {
+    pub table: TableInfo,
+    pub drop: bool,
+    pub statement: String,
+}
+
+/// The tables marked, from the sidebar, to empty or drop.
+pub struct TableOps {
+    dialect: Dialect,
+    pub ops: Vec<TableOp>,
+}
+
+impl TableOps {
+    pub fn new(dialect: Dialect) -> Self {
+        Self { dialect, ops: vec![] }
+    }
+
+    /// Whether `table` is to be dropped (`Some(true)`) or emptied.
+    pub fn pending(&self, table: &TableInfo) -> Option<bool> {
+        self.ops.iter().find(|op| &op.table == table).map(|op| op.drop)
+    }
+
+    /// Mark a table; marked the same way already, it's unmarked. A drop
+    /// takes the place of emptying it.
+    pub fn toggle(&mut self, op: TableOp, cx: &mut Context<Self>) {
+        match self.ops.iter().position(|o| o.table == op.table) {
+            Some(ix) if self.ops[ix].drop == op.drop => {
+                self.ops.remove(ix);
+            }
+            Some(ix) => self.ops[ix] = op,
+            None => self.ops.push(op),
+        }
+        cx.notify();
+    }
+
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        if !self.ops.is_empty() {
+            self.ops.clear();
+            cx.notify();
+        }
+    }
+
+    fn items(&self) -> Vec<Item> {
+        self.ops
+            .iter()
+            .enumerate()
+            .map(|(ix, op)| Item {
+                change: Change::Op(ix),
+                word: if op.drop { "drop" } else { "empty" },
+                danger: true,
+                statements: Ok(vec![op.statement.clone()]),
+            })
+            .collect()
+    }
+}
+
+/// A grid's pending row changes as the preview lists them.
+fn row_items(changes: Vec<(Pending, Result<Vec<String>, String>)>) -> Vec<Item> {
+    changes
+        .into_iter()
+        .map(|(change, statements)| Item {
+            change: Change::Row(change),
+            word: kind(change),
+            danger: matches!(change, Pending::Delete(_)),
+            statements,
+        })
+        .collect()
+}
+
+impl Edits {
+    pub fn downgrade(&self) -> WeakEdits {
+        match self {
+            Edits::Table(tab) => WeakEdits::Table(tab.downgrade()),
+            Edits::Query(tab) => WeakEdits::Query(tab.downgrade()),
+            Edits::Structure(view) => WeakEdits::Structure(view.downgrade()),
+            Edits::Tables(ops) => WeakEdits::Tables(ops.downgrade()),
+        }
+    }
+
+    /// How many changes wait here.
+    pub fn count(&self, cx: &App) -> usize {
+        match self {
+            Edits::Table(tab) => tab.read(cx).data_changes(cx),
+            Edits::Query(tab) => tab.read(cx).data_changes(cx),
+            Edits::Structure(view) => view.read(cx).change_count(cx),
+            Edits::Tables(ops) => ops.read(cx).ops.len(),
+        }
+    }
+
+    /// Where the changes are, as the preview heads them.
+    pub fn name(&self, cx: &App) -> String {
+        match self {
+            Edits::Table(tab) => tab.read(cx).table.display_name(),
+            Edits::Query(tab) => {
+                let tab = tab.read(cx);
+                format!("{} (in {})", tab.edited_table().unwrap_or_default(), tab.title)
+            }
+            Edits::Structure(view) => format!("{} structure", view.read(cx).table().display_name()),
+            Edits::Tables(_) => "Tables".to_string(),
+        }
+    }
+
+    /// Rows matched on every column: a query's result is only edited when
+    /// it has the primary key.
+    fn has_no_key(&self, cx: &App) -> bool {
+        match self {
+            Edits::Table(tab) => tab.read(cx).has_no_key(),
+            _ => false,
+        }
+    }
+
+    fn dialect(&self, cx: &App) -> Dialect {
+        match self {
+            Edits::Table(tab) => tab.read(cx).dialect(),
+            Edits::Query(tab) => tab.read(cx).dialect(),
+            Edits::Structure(view) => view.read(cx).dialect(),
+            Edits::Tables(ops) => ops.read(cx).dialect,
+        }
+    }
+
+    /// Each pending change, with the statements it makes.
+    pub fn items(&self, cx: &App) -> Vec<Item> {
+        match self {
+            Edits::Table(tab) => row_items(tab.read(cx).pending_changes(cx)),
+            Edits::Query(tab) => row_items(tab.read(cx).pending_changes(cx)),
+            Edits::Structure(view) => view.read(cx).items(cx),
+            Edits::Tables(ops) => ops.read(cx).items(),
+        }
+    }
+
+    /// The statements committing runs, with when they run, or why it can't.
+    pub fn batches(&self, cx: &App) -> Result<Vec<Batch>, String> {
+        let rows = |statements: Vec<String>| vec![Batch { phase: Phase::Rows, statements }];
+        match self {
+            Edits::Table(tab) => tab.read(cx).pending_statements(cx).map(rows),
+            Edits::Query(tab) => tab.read(cx).pending_statements(cx).map(rows),
+            Edits::Structure(view) => view.read(cx).batches(cx),
+            Edits::Tables(ops) => Ok(ops
+                .read(cx)
+                .ops
+                .iter()
+                .map(|op| Batch {
+                    phase: if op.drop { Phase::DropTables } else { Phase::Empty },
+                    statements: vec![op.statement.clone()],
+                })
+                .collect()),
+        }
+    }
+
+    /// Whether committing loses more than rows: a table, its rows all at
+    /// once, a column, an index, a key, a check or a trigger.
+    pub fn drops_something(&self, cx: &App) -> bool {
+        match self {
+            Edits::Table(_) | Edits::Query(_) => false,
+            Edits::Structure(view) => view.read(cx).drops_something(cx),
+            Edits::Tables(ops) => !ops.read(cx).ops.is_empty(),
+        }
+    }
+
+    /// End the cell being typed in, so what's typed counts.
+    pub fn finish_edit(&self, cx: &mut App) {
+        match self {
+            Edits::Table(tab) => tab.update(cx, |tab, cx| tab.finish_edit(cx)),
+            Edits::Query(tab) => tab.update(cx, |tab, cx| tab.finish_edit(cx)),
+            Edits::Structure(view) => view.update(cx, |view, cx| view.finish_edit(cx)),
+            Edits::Tables(_) => {}
+        }
+    }
+
+    /// Committed: drop the changes, and show what they changed as it now is.
+    pub fn committed(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Edits::Table(tab) => tab.update(cx, |tab, cx| tab.committed(cx)),
+            Edits::Query(tab) => tab.update(cx, |tab, cx| tab.committed(window, cx)),
+            Edits::Structure(view) => view.update(cx, |view, cx| view.committed(cx)),
+            Edits::Tables(ops) => ops.update(cx, |ops, cx| ops.clear(cx)),
+        }
+    }
+
+    /// Leave one change out of the commit.
+    pub fn revert(&self, change: Change, cx: &mut App) {
+        match (self, change) {
+            (Edits::Table(tab), Change::Row(change)) => tab.update(cx, |tab, cx| tab.revert_change(change, cx)),
+            (Edits::Query(tab), Change::Row(change)) => tab.update(cx, |tab, cx| tab.revert_change(change, cx)),
+            (Edits::Structure(view), change) => view.update(cx, |view, cx| view.revert(change, cx)),
+            (Edits::Tables(ops), Change::Op(ix)) => ops.update(cx, |ops, cx| {
+                if ix < ops.ops.len() {
+                    ops.ops.remove(ix);
+                    cx.notify();
+                }
+            }),
+            _ => {}
+        }
+    }
+
+    /// Drop the changes, handing them back for Undo.
+    pub fn take(&self, cx: &mut App) -> Option<Taken> {
+        match self {
+            Edits::Table(tab) => tab.update(cx, |tab, cx| tab.take_changes(cx)).map(|(at, c)| Taken::Rows(at, c)),
+            Edits::Query(tab) => tab.update(cx, |tab, cx| tab.take_changes(cx)).map(|(at, c)| Taken::Rows(at, c)),
+            Edits::Structure(view) => view.update(cx, |view, cx| view.take_changes(cx)).map(Taken::Structure),
+            Edits::Tables(ops) => ops.update(cx, |ops, cx| {
+                let taken = std::mem::take(&mut ops.ops);
+                cx.notify();
+                (!taken.is_empty()).then_some(Taken::Tables(taken))
+            }),
+        }
+    }
+
+    /// Put back what [`Self::take`] dropped, unless what they were made on
+    /// has moved on.
+    pub fn restore(&self, taken: Taken, cx: &mut App) -> bool {
+        match (self, taken) {
+            (Edits::Table(tab), Taken::Rows(at, changes)) => {
+                tab.update(cx, |tab, cx| tab.restore_changes(at, changes, cx))
+            }
+            (Edits::Query(tab), Taken::Rows(at, changes)) => {
+                tab.update(cx, |tab, cx| tab.restore_changes(at, changes, cx))
+            }
+            (Edits::Structure(view), Taken::Structure(taken)) => {
+                view.update(cx, |view, cx| view.restore_changes(taken, cx))
+            }
+            (Edits::Tables(ops), Taken::Tables(taken)) => ops.update(cx, |ops, cx| {
+                for op in taken {
+                    if ops.pending(&op.table).is_none() {
+                        ops.ops.push(op);
+                    }
+                }
+                cx.notify();
+                true
+            }),
+            _ => false,
+        }
+    }
+}
 
 /// Called by the preview's Commit button.
 pub type CommitHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// The list in the Pending Changes dialog.
 pub struct ChangesPreview {
-    tabs: Vec<WeakEntity<TableTab>>,
+    sources: Vec<WeakEdits>,
 }
 
 impl ChangesPreview {
-    fn tabs(&self) -> impl Iterator<Item = Entity<TableTab>> + '_ {
-        self.tabs.iter().filter_map(WeakEntity::upgrade)
+    fn sources(&self) -> impl Iterator<Item = Edits> + '_ {
+        self.sources.iter().filter_map(WeakEdits::upgrade)
     }
 
     fn count(&self, cx: &App) -> usize {
-        self.tabs().map(|tab| tab.read(cx).data_changes(cx)).sum()
+        self.sources().map(|source| source.count(cx)).sum()
     }
 }
 
-/// Show the changes pending in `tabs`; Commit closes the dialog and calls
-/// `on_commit`.
-pub fn open_preview(tabs: Vec<Entity<TableTab>>, on_commit: CommitHandler, window: &mut Window, cx: &mut App) {
-    for tab in &tabs {
-        tab.update(cx, |tab, cx| tab.finish_edit(cx));
+/// Show the changes pending in `sources` (rows, results, structure and
+/// tables);
+/// Commit closes the dialog and calls `on_commit`.
+pub fn open_preview(sources: Vec<Edits>, on_commit: CommitHandler, window: &mut Window, cx: &mut App) {
+    for source in &sources {
+        source.finish_edit(cx);
     }
     let view = cx.new(|_| ChangesPreview {
-        tabs: tabs.iter().map(Entity::downgrade).collect(),
+        sources: sources.iter().map(Edits::downgrade).collect(),
     });
     window.open_dialog(cx, move |dialog, _, cx| {
         let on_commit = on_commit.clone();
@@ -83,11 +398,10 @@ fn kind(change: Pending) -> &'static str {
 impl Render for ChangesPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let groups: Vec<_> = self
-            .tabs()
+            .sources()
             .filter_map(|tab| {
-                let t = tab.read(cx);
-                let changes = t.pending_changes(cx);
-                (!changes.is_empty()).then(|| (t.table.display_name(), t.has_no_key(), t.dialect(), changes, tab.clone()))
+                let changes = tab.items(cx);
+                (!changes.is_empty()).then(|| (tab.name(cx), tab.has_no_key(cx), tab.dialect(cx), changes, tab.clone()))
             })
             .collect();
         if groups.is_empty() {
@@ -136,7 +450,8 @@ impl Render for ChangesPreview {
                                 .border_color(border)
                                 .bg(code_bg)
                                 .overflow_hidden()
-                                .children(changes.into_iter().enumerate().map(|(ix, (change, statements))| {
+                                .children(changes.into_iter().enumerate().map(|(ix, item)| {
+                                    let Item { change, word, danger: loses, statements } = item;
                                     let (text, failed) = match statements {
                                         Ok(statements) => (super::sql_dialog::script(&statements, dialect), false),
                                         Err(err) => (format!("-- {err}"), true),
@@ -155,8 +470,8 @@ impl Render for ChangesPreview {
                                                 .flex_shrink_0()
                                                 .pt(px(3.))
                                                 .text_xs()
-                                                .text_color(if matches!(change, Pending::Delete(_)) { danger } else { muted })
-                                                .child(kind(change)),
+                                                .text_color(if loses { danger } else { muted })
+                                                .child(word),
                                         )
                                         .child(
                                             div()
@@ -177,7 +492,7 @@ impl Render for ChangesPreview {
                                                 .tab_stop(false)
                                                 .tooltip("Leave out this change")
                                                 .on_click(cx.listener(move |_, _, _, cx| {
-                                                    tab.update(cx, |tab, cx| tab.revert_change(change, cx));
+                                                    tab.revert(change, cx);
                                                     cx.notify();
                                                 })),
                                         )

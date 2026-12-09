@@ -9,7 +9,7 @@ use gpui_kit::{
     *,
 };
 use tm_core::{ColumnInfo, Dialect, QueryResult, Value};
-use tm_edit::Cell;
+use tm_edit::{Cell, ChangeSet, Pending};
 use tm_schema::{ColumnDef, ColumnEdit};
 
 use super::grid::{Choice, ChoicesFn, NewRowHandler, ResultGrid};
@@ -228,13 +228,73 @@ impl ColumnEditor {
         cx.notify();
     }
 
-    /// Every row as it was and as it is now.
-    pub fn edits(&self, cx: &mut Context<Self>) -> Vec<ColumnEdit> {
-        // Keep what is being typed.
+    /// End the cell being typed in, so what's typed counts.
+    pub fn finish_edit(&mut self, cx: &mut Context<Self>) {
         self.grid.update(cx, |state, cx| {
             state.delegate_mut().commit_edit(cx);
             cx.notify();
         });
+    }
+
+    /// Leave one row's change out.
+    pub fn revert(&mut self, change: Pending, cx: &mut Context<Self>) {
+        self.grid.update(cx, |state, cx| {
+            if let Some(changes) = &mut state.delegate_mut().changes {
+                changes.revert(change);
+            }
+            state.refresh(cx);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// Drop the pending changes, handing them back, with the rows they
+    /// were made on, for Undo.
+    pub fn take(&mut self, cx: &mut Context<Self>) -> Option<(u64, ChangeSet)> {
+        let taken = self.grid.update(cx, |state, cx| {
+            let grid = state.delegate_mut();
+            grid.cancel_edit();
+            let rows = grid.generation;
+            let changes = grid.changes.as_mut().filter(|c| !c.is_empty())?;
+            let taken = changes.clone();
+            changes.clear();
+            state.refresh(cx);
+            cx.notify();
+            Some((rows, taken))
+        });
+        cx.notify();
+        taken
+    }
+
+    /// Put back what [`Self::take`] dropped; not once the columns were
+    /// read again, or have changes again.
+    pub fn restore(&mut self, rows: u64, changes: ChangeSet, cx: &mut Context<Self>) -> bool {
+        let restored = self.grid.update(cx, |state, cx| {
+            let grid = state.delegate_mut();
+            let fresh = grid.changes.as_ref().is_some_and(|c| c.is_empty());
+            if grid.generation != rows || !fresh {
+                return false;
+            }
+            grid.changes = Some(changes);
+            state.refresh(cx);
+            cx.notify();
+            true
+        });
+        cx.notify();
+        restored
+    }
+
+    /// Every row as it was and as it is now, what's being typed included.
+    pub fn edits(&self, cx: &mut Context<Self>) -> Vec<ColumnEdit> {
+        self.grid.update(cx, |state, cx| {
+            state.delegate_mut().commit_edit(cx);
+            cx.notify();
+        });
+        self.current_edits(cx)
+    }
+
+    /// Every row as it was and as it is now.
+    pub fn current_edits(&self, cx: &App) -> Vec<ColumnEdit> {
         let grid = self.grid.read(cx).delegate();
         let Some(changes) = &grid.changes else {
             return vec![];

@@ -31,7 +31,7 @@ use gpui_kit::{
 };
 use super::toast::{Toast, ToastExt as _};
 use tm_core::{Ask, ConnectionConfig, Database, Dialect, QueryResult, TableInfo, TableKind};
-use tm_edit::{ChangeSet, Target};
+use tm_edit::{ChangeSet, Pending, Target};
 use tm_export::Format;
 use tm_store::{CompleteKey, EditorSettings, Favorite, HistoryEntry};
 
@@ -677,7 +677,7 @@ impl QueryTab {
                         super::grid::pick_rows(state, cx)
                     });
                     let view = super::grid::GridView::new(grid.clone(), window, cx);
-                    // The commit bar follows the grid's edits.
+                    // The toolbar's count of changes follows the grid's edits.
                     let changes = cx.observe(&grid, |this, grid, cx| {
                         let n = grid.read(cx).delegate().changes.as_ref().map_or(0, |c| c.len());
                         if let Some(result) = this.results.iter_mut().find(|r| r.grid == grid) {
@@ -844,84 +844,138 @@ impl QueryTab {
         }
     }
 
-    /// How many rows of the result shown have pending edits.
-    fn result_changes(&self) -> usize {
-        self.results.get(self.active_result).map_or(0, |r| r.changes)
+    /// The result whose rows can be edited: one straight from a table.
+    fn edited(&self) -> Option<&ResultView> {
+        self.results.iter().find(|r| r.edit.is_some())
     }
 
-    /// Commit the edits made to the result shown, in one transaction, as the
-    /// connection's safe mode allows; then load its rows again.
-    fn commit_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(result) = self.results.get(self.active_result) else {
+    /// How many rows of its result have pending edits. They wait with every
+    /// open table's: the toolbar commits, previews and discards them all.
+    pub(super) fn data_changes(&self, cx: &App) -> usize {
+        self.edited().map_or(0, |r| r.grid.read(cx).delegate().changes.as_ref().map_or(0, |c| c.len()))
+    }
+
+    /// The table its result's edits go to.
+    pub(super) fn edited_table(&self) -> Option<String> {
+        self.edited().and_then(|r| r.edit.as_ref()).map(|edit| edit.table.display_name())
+    }
+
+    pub(super) fn dialect(&self) -> Dialect {
+        self.db.dialect()
+    }
+
+    /// Run `f` with the pending edits and what they apply to.
+    fn with_changes<R>(&self, cx: &App, f: impl FnOnce(&ChangeSet, &Target) -> R) -> Option<R> {
+        let result = self.edited()?;
+        let edit = result.edit.as_ref()?;
+        let delegate = result.grid.read(cx).delegate();
+        let changes = delegate.changes.as_ref()?;
+        let target = Target {
+            dialect: self.db.dialect(),
+            table: &edit.table,
+            columns: &delegate.columns,
+            primary_key: &edit.primary_key,
+            rows: &delegate.rows,
+            types: &edit.types,
+        };
+        Some(f(changes, &target))
+    }
+
+    /// The statements committing would run, or why it can't.
+    pub(super) fn pending_statements(&self, cx: &App) -> Result<Vec<String>, String> {
+        self.with_changes(cx, |changes, target| changes.statements(target).map_err(|e| e.to_string()))
+            .unwrap_or(Ok(vec![]))
+    }
+
+    /// Each pending edit, with the statements it makes.
+    pub(super) fn pending_changes(&self, cx: &App) -> Vec<(Pending, Result<Vec<String>, String>)> {
+        self.with_changes(cx, |changes, target| {
+            changes
+                .pending()
+                .into_iter()
+                .map(|change| (change, changes.statements_for(change, target).map_err(|e| e.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Run `f` on the edited result's grid.
+    fn update_edited<R>(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut ResultGrid) -> R) -> Option<R> {
+        let grid = self.edited()?.grid.clone();
+        let out = grid.update(cx, |state, cx| {
+            let out = f(state.delegate_mut());
+            state.refresh(cx);
+            cx.notify();
+            out
+        });
+        cx.notify();
+        Some(out)
+    }
+
+    /// For scripted runs: type `text` into a cell of the editable result.
+    pub(super) fn set_text(&mut self, row: usize, col: usize, text: String, cx: &mut Context<Self>) {
+        self.update_edited(cx, |grid| grid.set_text(row, col, text));
+    }
+
+    /// Leave one edit out of the commit.
+    pub(super) fn revert_change(&mut self, change: Pending, cx: &mut Context<Self>) {
+        self.update_edited(cx, |grid| {
+            if let Some(changes) = &mut grid.changes {
+                changes.revert(change);
+            }
+        });
+    }
+
+    /// End the cell being typed in, so what's typed counts.
+    pub(super) fn finish_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(grid) = self.edited().map(|r| r.grid.clone()) else {
             return;
         };
-        let Some(edit) = result.edit.clone() else {
-            return;
-        };
-        let grid = result.grid.clone();
         grid.update(cx, |state, cx| {
             state.delegate_mut().commit_edit(cx);
             cx.notify();
         });
-        let dialect = self.db.dialect();
-        let statements = {
-            let delegate = grid.read(cx).delegate();
-            let Some(changes) = delegate.changes.as_ref().filter(|c| !c.is_empty()) else {
-                return;
-            };
-            let target = Target {
-                dialect,
-                table: &edit.table,
-                columns: &delegate.columns,
-                primary_key: &edit.primary_key,
-                rows: &delegate.rows,
-                types: &edit.types,
-            };
-            match changes.statements(&target) {
-                Ok(statements) => statements,
-                Err(err) => {
-                    window.push_toast(Toast::error(err.to_string()), cx);
-                    return;
-                }
-            }
-        };
-        let guard = Guard::new(&self.config);
-        if guard.ask_for(&statements, dialect, true, cx) == Ask::Nothing {
-            return self.run_commit(grid, statements, window, cx);
-        }
-        let weak = cx.entity().downgrade();
-        let to_run = statements.clone();
-        guard.run(&statements, dialect, true, "Commit", window, cx, move |window, cx| {
-            let (grid, statements) = (grid.clone(), to_run.clone());
-            weak.update(cx, |tab, cx| tab.run_commit(grid, statements, window, cx)).ok();
-        });
     }
 
-    fn run_commit(
-        &mut self,
-        grid: Entity<TableState<ResultGrid>>,
-        statements: Vec<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let db = self.db.clone();
-        let changed = grid.read(cx).delegate().changes.as_ref().map_or(0, |c| c.len());
-        let task = cx.background_spawn(async move { db.execute_in_transaction(&statements) });
-        cx.spawn_in(window, async move |this, cx| {
-            let committed = task.await;
-            this.update_in(cx, |this, window, cx| match committed {
-                Ok(_) => {
-                    window.push_toast(Toast::success(format!("Committed {}", count(changed, "change"))), cx);
-                    this.reload_result(grid, window, cx);
-                }
-                Err(err) => {
-                    let text = format!("Couldn't commit: {}", super::error_text(&err));
-                    window.push_toast(Toast::error(text), cx);
-                }
-            })
-            .ok();
+    /// Committed with the rest (the toolbar's Commit): drop the edits and
+    /// load the rows again, as they now are.
+    pub(super) fn committed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_edited(cx, |grid| {
+            if let Some(changes) = &mut grid.changes {
+                changes.clear();
+            }
+        });
+        if let Some(grid) = self.edited().map(|r| r.grid.clone()) {
+            self.reload_result(grid, window, cx);
+        }
+    }
+
+    /// Drop the pending edits, handing them back with the rows they were
+    /// made on, so Undo can put them back.
+    pub(super) fn take_changes(&mut self, cx: &mut Context<Self>) -> Option<(u64, ChangeSet)> {
+        self.update_edited(cx, |grid| {
+            grid.cancel_edit();
+            let rows = grid.generation;
+            let changes = grid.changes.as_mut().filter(|c| !c.is_empty())?;
+            let taken = changes.clone();
+            changes.clear();
+            Some((rows, taken))
         })
-        .detach();
+        .flatten()
+    }
+
+    /// Put back what [`Self::take_changes`] dropped; not once the result
+    /// holds other rows, or has edits again.
+    pub(super) fn restore_changes(&mut self, rows: u64, changes: ChangeSet, cx: &mut Context<Self>) -> bool {
+        self.update_edited(cx, |grid| {
+            let fresh = grid.changes.as_ref().is_some_and(|c| c.is_empty());
+            if grid.generation != rows || !fresh {
+                return false;
+            }
+            grid.changes = Some(changes);
+            true
+        })
+        .unwrap_or(false)
     }
 
     /// Run a result's statement again, for its rows as they now are.
@@ -964,21 +1018,6 @@ impl QueryTab {
             .ok();
         })
         .detach();
-    }
-
-    /// Drop the edits made to the result shown.
-    fn discard_result(&mut self, cx: &mut Context<Self>) {
-        if let Some(result) = self.results.get(self.active_result) {
-            result.grid.update(cx, |state, cx| {
-                let grid = state.delegate_mut();
-                grid.cancel_edit();
-                if let Some(changes) = &mut grid.changes {
-                    changes.clear();
-                }
-                state.refresh(cx);
-                cx.notify();
-            });
-        }
     }
 
     /// The plan of the statement under the cursor (or the selection).
@@ -1491,30 +1530,6 @@ impl QueryTab {
                     .when(self.running, |d| {
                         d.child(Spinner::new().xsmall().color(cx.theme().muted_foreground))
                     })
-                    .when(self.result_changes() > 0 && !self.running, |d| {
-                        let n = self.result_changes();
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("{} edited", count(n, "row"))),
-                        )
-                        .child(
-                            Button::new("discard-result")
-                                .ghost()
-                                .xsmall()
-                                .label("Discard")
-                                .on_click(cx.listener(|this, _, _, cx| this.discard_result(cx))),
-                        )
-                        .child(
-                            Button::new("commit-result")
-                                .primary()
-                                .xsmall()
-                                .label("Commit")
-                                .tooltip("Write the edits to the table (⌘S)")
-                                .on_click(cx.listener(|this, _, window, cx| this.commit_result(window, cx))),
-                        )
-                    })
                     .when_some(self.cut.clone().filter(|_| !self.running), |d, sql| {
                         d.child(
                             Button::new("show-all-rows")
@@ -1640,10 +1655,11 @@ impl Render for QueryTab {
             .on_action(cx.listener(|this, _: &SaveFavorite, window, cx| {
                 this.save_favorite(window, cx)
             }))
-            // ⌘S commits edits to the result, as in a table; else saves.
+            // ⌘S commits pending edits, as in a table: with every open
+            // table's, through the toolbar's Commit. Else it saves.
             .on_action(cx.listener(|this, _: &SaveQuery, window, cx| {
-                if this.result_changes() > 0 {
-                    this.commit_result(window, cx);
+                if this.data_changes(cx) > 0 {
+                    window.dispatch_action(Box::new(Commit), cx);
                 } else {
                     this.save(window, cx);
                 }

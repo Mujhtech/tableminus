@@ -137,6 +137,72 @@ pub fn run_batch(db: &dyn Database, statements: &[String]) -> Result<u64> {
     Ok(affected)
 }
 
+/// When a pending change runs, in the order the toolbar's Commit runs them:
+/// rows first, then each table's structure (drops before the columns
+/// change, additions after), then whole tables emptied, then dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Phase {
+    Rows,
+    DropParts,
+    Columns,
+    AddParts,
+    /// SQLite making a table again, which runs on its own.
+    Rebuild,
+    Empty,
+    DropTables,
+}
+
+/// Statements of one pending change, and when they run.
+#[derive(Clone, Debug)]
+pub struct Batch {
+    pub phase: Phase,
+    pub statements: Vec<String>,
+}
+
+/// Whether `batches` run as one transaction: rows always can; structure
+/// only where the engine rolls DDL back; a SQLite rebuild never does (it
+/// turns foreign keys off around itself).
+pub fn runs_together(dialect: Dialect, batches: &[Batch]) -> bool {
+    batches.iter().all(|batch| match batch.phase {
+        Phase::Rows => true,
+        Phase::Rebuild => false,
+        _ => transactional_ddl(dialect),
+    })
+}
+
+/// Commit pending changes of every kind, in their [`Phase`] order: in one
+/// transaction where [`runs_together`] says so, otherwise the rows in one,
+/// then the structure one batch at a time. Blocking; call from a
+/// background task.
+pub fn run_all(db: &dyn Database, batches: &[Batch]) -> Result<u64> {
+    let mut batches = batches.to_vec();
+    batches.sort_by_key(|batch| batch.phase);
+    if runs_together(db.dialect(), &batches) {
+        let all: Vec<String> = batches.into_iter().flat_map(|batch| batch.statements).collect();
+        return db.execute_in_transaction(&all);
+    }
+    let rows: Vec<String> = batches
+        .iter()
+        .filter(|batch| batch.phase == Phase::Rows)
+        .flat_map(|batch| batch.statements.clone())
+        .collect();
+    let mut affected = if rows.is_empty() { 0 } else { db.execute_in_transaction(&rows)? };
+    let rest: Vec<&Batch> = batches.iter().filter(|batch| batch.phase != Phase::Rows).collect();
+    let total = rest.len();
+    for (ix, batch) in rest.into_iter().enumerate() {
+        let ran = match batch.phase {
+            Phase::Rebuild => run_rebuild(db, &batch.statements),
+            _ => run_batch(db, &batch.statements),
+        };
+        affected += ran.with_context(|| match (ix, rows.is_empty()) {
+            (0, true) => "nothing before it was changed".to_string(),
+            (0, false) => "the rows' changes before it were committed".to_string(),
+            _ => format!("the {ix} change{} before it of {total} were applied", if ix == 1 { "" } else { "s" }),
+        })?;
+    }
+    Ok(affected)
+}
+
 /// A SQLite table made again: its `DROP TABLE` mustn't act on the rows that
 /// reference it, so foreign keys are off while it runs (a pragma a
 /// transaction ignores), then as they were.
@@ -159,6 +225,53 @@ pub fn run_rebuild(db: &dyn Database, statements: &[String]) -> Result<u64> {
 mod tests {
     use super::script;
     use tm_core::Dialect;
+
+    #[test]
+    fn every_kind_of_change_commits_in_its_order() {
+        use super::{Batch, Phase, run_all, runs_together};
+        let dir = std::env::temp_dir().join(format!("tm-run-all-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shop.db");
+        let _ = std::fs::remove_file(&path);
+        let config = tm_core::ConnectionConfig {
+            path: path.to_string_lossy().into_owned(),
+            ..tm_core::ConnectionConfig::new(tm_core::Driver::Sqlite)
+        };
+        let db = tm_connect::connect(&config).unwrap();
+        for sql in [
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)",
+            "CREATE INDEX items_name ON items (name)",
+            "CREATE TABLE old (id INTEGER)",
+            "INSERT INTO items VALUES (1, 'a')",
+        ] {
+            db.execute(sql).unwrap();
+        }
+        let batch = |phase, sql: &str| Batch { phase, statements: vec![sql.to_string()] };
+        // Given out of order: the drop of a column's index must run first.
+        let batches = vec![
+            batch(Phase::DropTables, "DROP TABLE old"),
+            batch(Phase::Columns, "ALTER TABLE items DROP COLUMN name"),
+            batch(Phase::Rows, "UPDATE items SET name = 'b' WHERE id = 1"),
+            batch(Phase::DropParts, "DROP INDEX items_name"),
+        ];
+        assert!(runs_together(Dialect::Sqlite, &batches));
+        assert!(!runs_together(Dialect::Mysql, &batches));
+        run_all(db.as_ref(), &batches).unwrap();
+        let tables = db.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").unwrap();
+        assert_eq!(tables.rows.len(), 1, "old is dropped");
+        let columns = db.execute("SELECT * FROM items").unwrap();
+        assert_eq!(columns.columns, vec!["id".to_string()]);
+
+        // One failing: nothing of a transaction is left applied.
+        let failing = vec![
+            batch(Phase::Rows, "INSERT INTO items VALUES (2)"),
+            batch(Phase::DropTables, "DROP TABLE missing"),
+        ];
+        assert!(run_all(db.as_ref(), &failing).is_err());
+        let rows = db.execute("SELECT * FROM items").unwrap();
+        assert_eq!(rows.rows.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn scripts_end_statements_for_the_engine() {

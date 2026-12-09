@@ -220,6 +220,11 @@ pub struct ResultGrid {
     pub column_types: HashMap<String, String>,
     /// New rows go untinted, where every row is new (the New Table dialog).
     pub quiet_inserts: bool,
+    /// Rows of a grid that isn't edited drawn as pending: dropped (by load
+    /// position) and, from `added_from` on, added. The structure's indexes,
+    /// keys and checks wait so for the toolbar's Commit.
+    pub struck_rows: Vec<usize>,
+    pub added_from: Option<usize>,
     /// Adds a row; double-clicking the empty space below the last row (or
     /// an empty grid) calls it, as in TablePlus.
     new_row: Option<NewRowHandler>,
@@ -337,6 +342,8 @@ impl ResultGrid {
             choices: None,
             column_types: HashMap::new(),
             quiet_inserts: false,
+            struck_rows: vec![],
+            added_from: None,
             new_row: None,
             hovered_row: None,
             menu_cell: Default::default(),
@@ -698,6 +705,8 @@ impl ResultGrid {
             .collect();
         self.loading = false;
         self.editing = None;
+        self.struck_rows.clear();
+        self.added_from = None;
         self.changes = editable.then(|| ChangeSet::new(self.rows.len(), self.columns.len()));
         // Room for the chevrons of columns with a menu of values.
         if let Some(choices) = self.choices.clone().filter(|_| editable) {
@@ -731,6 +740,12 @@ impl ResultGrid {
 
     pub fn is_editable(&self) -> bool {
         self.changes.is_some()
+    }
+
+    /// Where the row shown at `row` came in the rows as loaded, whatever
+    /// they are sorted by.
+    pub fn load_index(&self, row: usize) -> usize {
+        self.load_order.get(row).copied().unwrap_or(row)
     }
 
     /// Whether clicking a header sorts. Pending edits are kept by row
@@ -1146,7 +1161,11 @@ impl TableDelegate for ResultGrid {
     ) -> Stateful<Div> {
         let (inserted, updated, deleted) = match &self.changes {
             Some(c) => (c.is_inserted(row_ix), c.is_updated(row_ix), c.is_deleted(row_ix)),
-            None => (false, false, false),
+            None => {
+                let at = self.load_index(row_ix);
+                let added = self.added_from.is_some_and(|from| at >= from && row_ix < self.rows.len());
+                (added, false, self.struck_rows.contains(&at))
+            }
         };
         // The rows the grid draws past its last one, to fill the space.
         let filler = row_ix >= self.rows_count(cx);

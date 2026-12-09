@@ -700,21 +700,9 @@ impl TableTab {
         Some(f(changes, &target))
     }
 
-    /// ⌘S in the structure applies its changes. The data's go with every
-    /// other open table's, from the toolbar: the workspace takes it.
-    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.mode {
-            Mode::Data => cx.propagate(),
-            Mode::Structure => self.structure.update(cx, |view, cx| view.commit(window, cx)),
-        }
-    }
-
-    /// As [`Self::commit`]: the structure's own, else every table's.
-    fn discard(&mut self, cx: &mut Context<Self>) {
-        match self.mode {
-            Mode::Data => cx.propagate(),
-            Mode::Structure => self.structure.update(cx, |view, cx| view.discard(cx)),
-        }
+    /// The structure side, whose changes wait with the data's.
+    pub(super) fn structure_view(&self) -> Entity<StructureView> {
+        self.structure.clone()
     }
 
     /// Drop the pending data changes, handing them back, with the page
@@ -1334,8 +1322,6 @@ impl Render for TableTab {
             .key_context("TableTab")
             .track_focus(&self.focus_handle)
             .size_full()
-            .on_action(cx.listener(|this, _: &Commit, window, cx| this.commit(window, cx)))
-            .on_action(cx.listener(|this, _: &Discard, _, cx| this.discard(cx)))
             .on_action(cx.listener(|this, _: &InsertRow, window, cx| this.insert_row(window, cx)))
             .on_action(cx.listener(|this, _: &DuplicateRow, _, cx| this.duplicate_row(cx)))
             .on_action(cx.listener(|this, _: &DeleteRows, window, cx| this.delete_rows(window, cx)))

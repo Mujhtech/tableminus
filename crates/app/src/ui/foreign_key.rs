@@ -299,7 +299,7 @@ fn show(
                     .child(
                         Button::new("fk-review")
                             .primary()
-                            .label("Review…")
+                            .label("Add")
                             .on_click(move |_, window, cx| go(window, cx)),
                     ),
             )

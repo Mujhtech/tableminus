@@ -53,7 +53,9 @@ use super::{
     sql_dialog,
     table_tab::{TableTab, TableTabEvent},
 };
+use super::changes::{Edits, TableOp, TableOps};
 use super::plural;
+use super::sql_dialog::Batch;
 use crate::state::AppState;
 
 pub enum WorkspaceEvent {
@@ -454,8 +456,10 @@ pub struct Workspace {
     toolbar_fit: Rc<ToolbarFit>,
     /// Failed requests seen: the connection is checked after one.
     failed_seen: usize,
-    /// The toolbar's Commit is running every open table's changes.
+    /// The toolbar's Commit is running every pending change.
     committing: bool,
+    /// Tables marked, from the sidebar, to empty or drop at the next Commit.
+    table_ops: Entity<TableOps>,
     /// The window's open connections, as tabs under the toolbar.
     sessions: Option<Entity<super::sessions::SessionTabs>>,
     /// Writes the open tabs a moment after they last changed.
@@ -506,6 +510,9 @@ impl Workspace {
         subscriptions.push(cx.subscribe_in(&assistant, window, |this, _, event, window, cx| match event {
             AssistantEvent::UseQuery { sql, origin } => this.use_query(sql, origin.clone(), window, cx),
         }));
+        // The sidebar marks the tables to empty or drop.
+        let table_ops = cx.new(|_| TableOps::new(db.dialect()));
+        subscriptions.push(cx.observe(&table_ops, |_, _, cx| cx.notify()));
         let mut this = Self {
             focus_handle: cx.focus_handle(),
             db,
@@ -548,6 +555,7 @@ impl Workspace {
             menu_seconds: 0,
             failed_seen: 0,
             committing: false,
+            table_ops,
             sessions: None,
             _save_tabs: Task::ready(()),
             preview: None,
@@ -998,6 +1006,8 @@ impl Workspace {
             self.toggled = folds(&config, cx);
             self.config = config;
             self.tabs.clear();
+            // Tables marked in the other database stay unmarked.
+            self.table_ops.update(cx, |ops, cx| ops.clear(cx));
             self.active = 0;
             self.tables.clear();
             self.table_keys.clear();
@@ -1302,7 +1312,8 @@ impl Workspace {
         );
     }
 
-    /// Truncate or drop `table`, after showing the statement.
+    /// Mark `table` to empty or drop at the toolbar's next Commit, as
+    /// TablePlus does; marked so already, the mark comes off.
     fn destroy(&mut self, table: TableInfo, drop: bool, window: &mut Window, cx: &mut Context<Self>) {
         let dialect = self.db.dialect();
         let statement = if drop {
@@ -1310,51 +1321,10 @@ impl Workspace {
         } else {
             tm_schema::truncate_table(dialect, &table)
         };
-        let statement = match statement {
-            Ok(statement) => statement,
-            Err(err) => {
-                window.push_toast(Toast::error(err.to_string()), cx);
-                return;
-            }
-        };
-        let (title, ok, note) = if drop {
-            (format!("Drop {}?", table.display_name()), "Drop", "The table and every row in it will be gone.")
-        } else {
-            (format!("Empty {}?", table.display_name()), "Truncate", "Every row will be deleted.")
-        };
-        let weak = cx.entity().downgrade();
-        let db = self.db.clone();
-        let statements = vec![statement];
-        let to_run = statements.clone();
-        sql_dialog::confirm(window, cx, title, Some(note.into()), &statements, dialect, ok, true, move |window, cx| {
-            let db = db.clone();
-            let (statements, table, weak) = (to_run.clone(), table.clone(), weak.clone());
-            let task = cx.background_spawn(async move { sql_dialog::run_batch(db.as_ref(), &statements) });
-            window
-                .spawn(cx, async move |cx| {
-                    let result = task.await;
-                    weak.update_in(cx, |this, window, cx| {
-                        match result {
-                            Ok(_) if drop => {
-                                if let Some(ix) = this.tabs.iter().position(|t| matches!(t, TabItem::Table(tab) if tab.read(cx).table == table)) {
-                                    this.close_tab(ix, window, cx);
-                                }
-                                window.push_toast(Toast::success(format!("Dropped {}", table.display_name())), cx);
-                            }
-                            Ok(_) => {
-                                window.push_toast(Toast::success(format!("Emptied {}", table.display_name())), cx);
-                                if let Some(TabItem::Table(tab)) = this.tabs.iter().find(|t| matches!(t, TabItem::Table(tab) if tab.read(cx).table == table)) {
-                                    tab.update(cx, |tab, cx| tab.reload(window, cx));
-                                }
-                            }
-                            Err(err) => window.push_toast(Toast::error(format!("{}", super::error_text(&err))), cx),
-                        }
-                        this.load_tables(cx);
-                    })
-                    .ok();
-                })
-                .detach();
-        });
+        match statement {
+            Ok(statement) => self.table_ops.update(cx, |ops, cx| ops.toggle(TableOp { table, drop, statement }, cx)),
+            Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
+        }
     }
 
     /// Rename `table`, after showing the statement; a tab on it follows.
@@ -1530,6 +1500,7 @@ impl Workspace {
         writable: bool,
         diagram: bool,
         views: bool,
+        marked: Option<bool>,
         menu: gpui_kit::component::menu::PopupMenu,
     ) -> gpui_kit::component::menu::PopupMenu {
         let item = |label: &'static str, action: fn(&mut Self, TableInfo, &mut Window, &mut Context<Self>)| {
@@ -1581,7 +1552,9 @@ impl Workspace {
                     menu.item(item("Rename…", |this, table, window, cx| this.rename_table(table, window, cx)))
                         .item(item("Duplicate…", |this, table, window, cx| this.duplicate_table(table, window, cx)))
                 })
-                .item(item("Truncate…", |this, table, window, cx| this.destroy(table, false, window, cx)));
+                .item(item(if marked == Some(false) { "Don't Truncate" } else { "Truncate" }, |this, table, window, cx| {
+                    this.destroy(table, false, window, cx)
+                }));
         }
         if views && table.kind == TableKind::View {
             menu = menu
@@ -1590,7 +1563,12 @@ impl Workspace {
                 .item(item("New View…", |this, table, window, cx| this.new_view(table, window, cx)));
         }
         menu.when(writable, |menu| {
-            menu.item(item(if table.kind == TableKind::View { "Drop View…" } else { "Drop Table…" }, |this, table, window, cx| {
+            let label = match (marked, table.kind) {
+                (Some(true), _) => "Don't Drop",
+                (_, TableKind::View) => "Drop View",
+                (_, TableKind::Table) => "Drop Table",
+            };
+            menu.item(item(label, |this, table, window, cx| {
                 this.destroy(table, true, window, cx)
             }))
         })
@@ -2014,21 +1992,6 @@ impl Workspace {
         self.open_query(title, sql, window, cx);
     }
 
-    fn table_tabs(&self) -> Vec<Entity<TableTab>> {
-        self.tabs
-            .iter()
-            .filter_map(|tab| match tab {
-                TabItem::Table(tab) => Some(tab.clone()),
-                TabItem::Query(_)
-                | TabItem::Diagram(_)
-                | TabItem::Migrate(_)
-                | TabItem::Metrics(_)
-                | TabItem::Processes(_)
-                | TabItem::Users(_) => None,
-            })
-            .collect()
-    }
-
     /// The connection's name, as its tab and the window title show it.
     pub fn name(&self) -> String {
         self.config.name.clone()
@@ -2043,46 +2006,63 @@ impl Workspace {
         self.sessions = Some(sessions);
     }
 
-    /// Rows with pending changes, across every open table.
-    pub fn pending_changes(&self, cx: &App) -> usize {
-        self.table_tabs().iter().map(|tab| tab.read(cx).data_changes(cx)).sum()
+    /// Where changes wait: every open table's rows and structure, every
+    /// query tab's result, and the tables marked to empty or drop.
+    fn edits(&self, cx: &App) -> Vec<Edits> {
+        let mut edits = Vec::new();
+        for tab in &self.tabs {
+            match tab {
+                TabItem::Table(tab) => {
+                    edits.push(Edits::Table(tab.clone()));
+                    edits.push(Edits::Structure(tab.read(cx).structure_view()));
+                }
+                TabItem::Query(tab) => edits.push(Edits::Query(tab.clone())),
+                _ => {}
+            }
+        }
+        edits.push(Edits::Tables(self.table_ops.clone()));
+        edits
     }
 
-    /// Every open table's pending changes, each of which can be left out.
+    /// Changes pending anywhere: rows, query results, structure, and the
+    /// tables marked to empty or drop.
+    pub fn pending_changes(&self, cx: &App) -> usize {
+        self.edits(cx).iter().map(|source| source.count(cx)).sum()
+    }
+
+    /// Every pending change, each of which can be left out.
     fn preview_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.entity().downgrade();
         let on_commit: super::changes::CommitHandler = Rc::new(move |window, cx| {
             weak.update(cx, |this, cx| this.commit_all(window, cx)).ok();
         });
-        super::changes::open_preview(self.table_tabs(), on_commit, window, cx);
+        super::changes::open_preview(self.edits(cx), on_commit, window, cx);
     }
 
-    /// Drop every open table's changes, at once rather than after a
-    /// question: the toast offers them back.
+    /// Drop every pending change at once rather than after a question:
+    /// the toast offers them back.
     fn discard_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.committing {
             return;
         }
         let taken: Vec<_> = self
-            .table_tabs()
+            .edits(cx)
             .into_iter()
-            .filter_map(|tab| {
-                let changes = tab.update(cx, |tab, cx| tab.take_changes(cx))?;
-                Some((tab.downgrade(), changes))
+            .filter_map(|source| {
+                let taken = source.take(cx)?;
+                Some((source.downgrade(), taken))
             })
             .collect();
-        let count: usize = taken.iter().map(|(_, (_, changes))| changes.len()).sum();
+        let count: usize = taken.iter().map(|(_, taken)| taken.len()).sum();
         if count == 0 {
             return;
         }
         let undo = move |window: &mut Window, cx: &mut App| {
             let mut lost = 0;
-            for (tab, (page, changes)) in &taken {
-                let restored = tab
-                    .update(cx, |tab, cx| tab.restore_changes(*page, changes.clone(), cx))
-                    .unwrap_or(false);
+            for (source, taken) in &taken {
+                let restored = source.upgrade().is_some_and(|source| source.restore(taken.clone(), cx));
                 if !restored {
-                    lost += changes.len();
+                    lost += taken.len();
                 }
             }
             if lost > 0 {
@@ -2094,105 +2074,118 @@ impl Workspace {
         window.push_toast(Toast::info(message).action("Undo", undo), cx);
     }
 
-    /// Commit the changes made in every open table together, in one
-    /// transaction, as TablePlus's toolbar does; asking first where the
-    /// connection is guarded or the engine can't roll back.
+    /// Commit every pending change together, as TablePlus's toolbar does:
+    /// rows, then structure, then the tables marked, in one transaction
+    /// where the engine can roll it all back. It asks first where the
+    /// connection is guarded, the engine can't roll back, or something is
+    /// dropped.
     fn commit_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.committing {
             return;
         }
-        let mut tabs = Vec::new();
-        let mut statements = Vec::new();
-        for tab in self.table_tabs() {
-            tab.update(cx, |tab, cx| tab.finish_edit(cx));
-            let t = tab.read(cx);
-            if t.data_changes(cx) == 0 {
+        let mut sources = Vec::new();
+        let mut batches = Vec::new();
+        let mut drops = false;
+        for source in self.edits(cx) {
+            source.finish_edit(cx);
+            if source.count(cx) == 0 {
                 continue;
             }
-            match t.pending_statements(cx) {
-                Ok(s) => statements.extend(s),
+            match source.batches(cx) {
+                Ok(more) => batches.extend(more),
                 Err(err) => {
-                    let name = t.table.display_name();
+                    let name = source.name(cx);
                     window.push_toast(Toast::error(format!("{name}: {err}")), cx);
                     return;
                 }
             }
-            tabs.push(tab);
+            drops |= source.drops_something(cx);
+            sources.push(source);
         }
-        if statements.is_empty() {
+        batches.retain(|batch| !batch.statements.is_empty());
+        if batches.is_empty() {
             return;
         }
+        batches.sort_by_key(|batch| batch.phase);
+        let statements: Vec<String> = batches.iter().flat_map(|batch| batch.statements.clone()).collect();
+        let dialect = self.db.dialect();
         let atomic = self.db.edits_are_atomic();
+        let together = atomic && sql_dialog::runs_together(dialect, &batches);
         let guard = Guard::new(&self.config);
         match guard.ask(true, cx) {
             Ask::Refuse => return guard::refuse(window, cx),
             Ask::Password => {
                 let weak = cx.entity().downgrade();
-                let to_run = statements.clone();
-                let dialect = self.db.dialect();
                 guard.unlock(Some((&statements, dialect)), "Commit", window, cx, move |window, cx| {
-                    let (tabs, statements) = (tabs.clone(), to_run.clone());
-                    weak.update(cx, |this, cx| this.run_commit_all(tabs, statements, window, cx)).ok();
+                    let (sources, batches) = (sources.clone(), batches.clone());
+                    weak.update(cx, |this, cx| this.run_commit_all(sources, batches, window, cx)).ok();
                 });
                 return;
             }
-            Ask::Nothing if atomic => return self.run_commit_all(tabs, statements, window, cx),
+            Ask::Nothing if together && !drops => return self.run_commit_all(sources, batches, window, cx),
             _ => {}
         }
-        let title = if self.config.tag.is_guarded() { "Commit to production?" } else { "Commit changes?" };
-        let note = (!atomic).then(|| {
-            SharedString::from(
+        let guarded = self.config.tag.is_guarded();
+        let title = if guarded { "Commit to production?" } else { "Commit changes?" };
+        let mut notes = Vec::new();
+        if drops {
+            notes.push("Some of these drop or empty what can't be brought back.");
+        }
+        if !atomic {
+            notes.push(
                 "This engine applies these one at a time, not as a transaction: \
                  if one fails, the ones before it stay applied.",
-            )
-        });
+            );
+        } else if !together {
+            notes.push(
+                "This engine can't roll back changes to structure: the rows' changes commit together, \
+                 then the rest one at a time; if one fails, the ones before it stay applied.",
+            );
+        }
+        let note = (!notes.is_empty()).then(|| SharedString::from(notes.join(" ")));
         let weak = cx.entity().downgrade();
-        let to_run = statements.clone();
         sql_dialog::confirm(
             window,
             cx,
             title,
             note,
             &statements,
-            self.db.dialect(),
+            dialect,
             "Commit",
-            self.config.tag.is_guarded(),
+            guarded || drops,
             move |window, cx| {
-                let (tabs, statements) = (tabs.clone(), to_run.clone());
-                weak.update(cx, |this, cx| this.run_commit_all(tabs, statements, window, cx)).ok();
+                let (sources, batches) = (sources.clone(), batches.clone());
+                weak.update(cx, |this, cx| this.run_commit_all(sources, batches, window, cx)).ok();
             },
         );
     }
 
-    fn run_commit_all(
-        &mut self,
-        tabs: Vec<Entity<TableTab>>,
-        statements: Vec<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn run_commit_all(&mut self, sources: Vec<Edits>, batches: Vec<Batch>, window: &mut Window, cx: &mut Context<Self>) {
         self.committing = true;
         cx.notify();
         let db = self.db.clone();
-        let count: usize = tabs.iter().map(|tab| tab.read(cx).data_changes(cx)).sum();
-        let task = cx.background_spawn(async move { db.execute_in_transaction(&statements) });
+        let count: usize = sources.iter().map(|source| source.count(cx)).sum();
+        // The tables marked as it started: any marked while it runs wait.
+        let marked = match sources.iter().any(|source| matches!(source, Edits::Tables(_))) {
+            true => self.table_ops.read(cx).ops.clone(),
+            false => vec![],
+        };
+        let structure = sources.iter().any(|source| matches!(source, Edits::Structure(_) | Edits::Tables(_)));
+        let task = cx.background_spawn(async move { sql_dialog::run_all(db.as_ref(), &batches) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
                 this.committing = false;
                 match result {
                     Ok(_) => {
-                        for tab in &tabs {
-                            tab.update(cx, |tab, cx| tab.committed(cx));
+                        for source in &sources {
+                            source.committed(window, cx);
                         }
-                        let tables = match tabs.len() {
-                            1 => String::new(),
-                            n => format!(" in {n} tables"),
-                        };
-                        window.push_toast(
-                            Toast::success(format!("Committed {count} change{}{tables}", plural(count))),
-                            cx,
-                        );
+                        this.tables_committed(&marked, window, cx);
+                        if structure {
+                            this.load_tables(cx);
+                        }
+                        window.push_toast(Toast::success(format!("Committed {count} change{}", plural(count))), cx);
                     }
                     Err(err) => window.push_toast(
                         Toast::error(format!("Commit failed: {}", super::error_text(&err))),
@@ -2204,6 +2197,27 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    /// Tables a commit emptied or dropped: their tabs loaded again or
+    /// closed, and their marks gone.
+    fn tables_committed(&mut self, ops: &[TableOp], window: &mut Window, cx: &mut Context<Self>) {
+        for op in ops {
+            let open = self.tabs.iter().position(|t| matches!(t, TabItem::Table(tab) if tab.read(cx).table == op.table));
+            match (open, op.drop) {
+                (Some(ix), true) => self.close_tab(ix, window, cx),
+                (Some(ix), false) => {
+                    if let Some(TabItem::Table(tab)) = self.tabs.get(ix) {
+                        tab.update(cx, |tab, cx| tab.reload(window, cx));
+                    }
+                }
+                (None, _) => {}
+            }
+        }
+        self.table_ops.update(cx, |marked, cx| {
+            marked.ops.retain(|o| !ops.iter().any(|op| op.table == o.table && op.drop == o.drop));
+            cx.notify();
+        });
     }
 
     fn open_query(
@@ -2479,12 +2493,11 @@ impl Workspace {
     fn render_pending(&self, pending: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let committing = self.committing;
         let tables: Vec<(String, usize)> = self
-            .table_tabs()
+            .edits(cx)
             .iter()
-            .filter_map(|tab| {
-                let tab = tab.read(cx);
-                let count = tab.data_changes(cx);
-                (count > 0).then(|| (tab.table.display_name(), count))
+            .filter_map(|source| {
+                let count = source.count(cx);
+                (count > 0).then(|| (source.name(cx), count))
             })
             .collect();
         let one_by_one = !self.db.edits_are_atomic();
@@ -2921,6 +2934,9 @@ impl Workspace {
         let writable = self.db.can_edit();
         let diagram = table.kind == TableKind::Table && self.config.driver.has_foreign_keys();
         let views = writable && tm_schema::makes_views(self.db.dialect());
+        // Marked to drop: struck through; to empty: in amber.
+        let marked = self.table_ops.read(cx).pending(&table);
+        let (danger, warning) = (cx.theme().danger, cx.theme().warning);
         h_flex()
             .id(("table", ix))
             .w_full()
@@ -2950,6 +2966,8 @@ impl Workspace {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
+                    .when(marked == Some(true), |d| d.line_through().text_color(danger))
+                    .when(marked == Some(false), |d| d.text_color(warning))
                     .child(table.name.clone()),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -2963,7 +2981,7 @@ impl Workspace {
                 }
             }))
             .context_menu(move |menu, _, _| {
-                Self::table_menu(weak.clone(), menu_table.clone(), editable, writable, diagram, views, menu)
+                Self::table_menu(weak.clone(), menu_table.clone(), editable, writable, diagram, views, marked, menu)
             })
             .into_any_element()
     }
@@ -3572,8 +3590,10 @@ impl Workspace {
                 else {
                     return;
                 };
-                if let Some(TabItem::Table(tab)) = self.tabs.get(self.active) {
-                    tab.update(cx, |tab, cx| tab.set_text(row, col, text.to_string(), cx));
+                match self.tabs.get(self.active) {
+                    Some(TabItem::Table(tab)) => tab.update(cx, |tab, cx| tab.set_text(row, col, text.to_string(), cx)),
+                    Some(TabItem::Query(tab)) => tab.update(cx, |tab, cx| tab.set_text(row, col, text.to_string(), cx)),
+                    _ => {}
                 }
             }
             // `paste:TEXT`: ⌘V of TEXT, with `\t` and `\n` for tabs and
@@ -3636,6 +3656,18 @@ impl Workspace {
             }
             "restore" => self.restore_from(Some(arg.into()), window, cx),
             "newtable" => self.new_table(window, cx),
+            // `mark:drop,NAME` or `mark:empty,NAME`: the sidebar's Drop
+            // Table or Truncate on table NAME.
+            "mark" => {
+                let (how, name) = arg.split_once(',').unwrap_or(("", arg));
+                if let Some(table) = self.tables.iter().find(|t| t.name == name).cloned() {
+                    self.destroy(table, how == "drop", window, cx);
+                }
+            }
+            // The toolbar's Preview, Discard and Commit.
+            "preview-all" => self.preview_all(window, cx),
+            "discard-all" => self.discard_all(window, cx),
+            "commit-all" => self.commit_all(window, cx),
             "sort" => {
                 if let (Some(TabItem::Table(tab)), Ok(col)) = (self.tabs.get(self.active), arg.parse()) {
                     tab.update(cx, |tab, cx| tab.sort(Some((col, false)), window, cx));
