@@ -42,6 +42,7 @@ use super::{
     diagram::{DiagramEvent, DiagramTab},
     export,
     guard::{self, Guard},
+    metrics::MetricsTab,
     migrate::{MigrateEvent, MigrateTab},
     processes::ProcessesTab,
     users::UsersTab,
@@ -72,6 +73,7 @@ enum TabItem {
     Query(Entity<QueryTab>),
     Diagram(Entity<DiagramTab>),
     Migrate(Entity<MigrateTab>),
+    Metrics(Entity<MetricsTab>),
     Processes(Entity<ProcessesTab>),
     Users(Entity<UsersTab>),
 }
@@ -83,6 +85,7 @@ impl TabItem {
             TabItem::Query(tab) => tab.read(cx).title.clone(),
             TabItem::Diagram(_) => "ER Diagram".into(),
             TabItem::Migrate(_) => "Migrate to PostgreSQL".into(),
+            TabItem::Metrics(_) => "Metrics".into(),
             TabItem::Processes(_) => "Process List".into(),
             TabItem::Users(_) => "Users".into(),
         }
@@ -96,6 +99,7 @@ impl TabItem {
             TabItem::Query(_) => IconName::SquareTerminal,
             TabItem::Diagram(_) => IconName::Network,
             TabItem::Migrate(_) => IconName::ArrowRightLeft,
+            TabItem::Metrics(_) => IconName::ChartPie,
             TabItem::Processes(_) => IconName::Activity,
             TabItem::Users(_) => IconName::Users,
         }
@@ -107,6 +111,7 @@ impl TabItem {
             TabItem::Query(tab) => tab.read(cx).editor.read(cx).focus_handle(cx),
             TabItem::Diagram(tab) => tab.read(cx).focus_handle(cx),
             TabItem::Migrate(tab) => tab.read(cx).focus_handle(cx),
+            TabItem::Metrics(tab) => tab.read(cx).focus_handle(cx),
             TabItem::Processes(tab) => tab.read(cx).focus_handle(cx),
             TabItem::Users(tab) => tab.read(cx).focus_handle(cx),
         }
@@ -592,7 +597,7 @@ impl Workspace {
                     }
                 }
                 TabItem::Diagram(_) => SavedTab::Diagram,
-                TabItem::Migrate(_) | TabItem::Processes(_) | TabItem::Users(_) => continue,
+                TabItem::Migrate(_) | TabItem::Metrics(_) | TabItem::Processes(_) | TabItem::Users(_) => continue,
             };
             if ix <= self.active {
                 active = tabs.len();
@@ -1915,6 +1920,20 @@ impl Workspace {
     }
 
     /// The tab that copies this MySQL database into PostgreSQL.
+    /// The Metrics Board: this connection's boards, in a tab of their own.
+    fn open_metrics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = match self.tabs.iter().position(|tab| matches!(tab, TabItem::Metrics(_))) {
+            Some(ix) => ix,
+            None => {
+                let (db, config) = (self.db.clone(), self.config.clone());
+                let tab = cx.new(|cx| MetricsTab::new(db, config, window, cx));
+                self.tabs.push(TabItem::Metrics(tab));
+                self.tabs.len() - 1
+            }
+        };
+        self.activate(ix, window, cx);
+    }
+
     fn open_migrate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.config.driver != Driver::Mysql {
             let name = self.config.driver.label();
@@ -2003,6 +2022,7 @@ impl Workspace {
                 TabItem::Query(_)
                 | TabItem::Diagram(_)
                 | TabItem::Migrate(_)
+                | TabItem::Metrics(_)
                 | TabItem::Processes(_)
                 | TabItem::Users(_) => None,
             })
@@ -2408,6 +2428,7 @@ impl Workspace {
             }
             Some(TabItem::Processes(tab)) => tab.update(cx, |tab, cx| tab.load(cx)),
             Some(TabItem::Users(tab)) => tab.update(cx, |tab, cx| tab.load(None, window, cx)),
+            Some(TabItem::Metrics(tab)) => tab.update(cx, |tab, cx| tab.refresh_all(cx)),
             _ => {}
         }
     }
@@ -2607,6 +2628,13 @@ impl Workspace {
                                 .on_click(cx.listener(|this, _, window, cx| this.open_diagram(None, window, cx))),
                         )
                     })
+                    .child(
+                        Button::new("metrics")
+                            .ghost()
+                            .icon(IconName::ChartPie)
+                            .tooltip_with_action("Metrics board", &ShowMetrics, Some("Workspace"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_metrics(window, cx))),
+                    )
                     .child(
                         Button::new("reload")
                             .ghost()
@@ -3226,7 +3254,7 @@ impl Workspace {
             Some(TabItem::Table(tab)) => tab.update(cx, |tab, cx| tab.render_inspector(window, cx)),
             Some(TabItem::Query(tab)) => tab.update(cx, |tab, cx| tab.render_inspector(window, cx)),
             Some(TabItem::Diagram(tab)) => tab.read(cx).render_inspector(cx),
-            Some(TabItem::Migrate(_)) | Some(TabItem::Processes(_)) | Some(TabItem::Users(_)) | None => div()
+            Some(TabItem::Migrate(_)) | Some(TabItem::Metrics(_)) | Some(TabItem::Processes(_)) | Some(TabItem::Users(_)) | None => div()
                 .pt_8()
                 .text_sm()
                 .text_center()
@@ -3339,6 +3367,7 @@ impl Workspace {
             TabItem::Query(tab) => tab.clone().into_any_element(),
             TabItem::Diagram(tab) => tab.clone().into_any_element(),
             TabItem::Migrate(tab) => tab.clone().into_any_element(),
+            TabItem::Metrics(tab) => tab.clone().into_any_element(),
             TabItem::Processes(tab) => tab.clone().into_any_element(),
             TabItem::Users(tab) => tab.clone().into_any_element(),
         };
@@ -3440,6 +3469,26 @@ impl Workspace {
             "export-tables-to" => {
                 let tables = self.tables.clone();
                 export::export_tables_to(self.db.clone(), tables, tm_export::Format::Csv, arg.into(), window, cx);
+            }
+            // `metrics`; `metrics-add:KIND|SQL` adds an object (KIND as
+            // Add names it: table, scoreboard, bar, line, pie, input…);
+            // `metrics-link:FROM,TO` links two by id.
+            "metrics" => self.open_metrics(window, cx),
+            "metrics-add" | "metrics-link" => {
+                if let Some(TabItem::Metrics(tab)) = self.tabs.get(self.active) {
+                    tab.update(cx, |tab, cx| match verb {
+                        "metrics-add" => {
+                            let (kind, sql) = arg.split_once('|').unwrap_or((arg, ""));
+                            tab.dev_add(kind, sql, window, cx);
+                        }
+                        _ => {
+                            let mut ids = arg.split(',').filter_map(|n| n.trim().parse().ok());
+                            if let (Some(from), Some(to)) = (ids.next(), ids.next()) {
+                                tab.dev_link(from, to, cx);
+                            }
+                        }
+                    });
+                }
             }
             "migrate" => {
                 self.open_migrate(window, cx);
@@ -3618,6 +3667,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| this.toggle_details(cx)))
             .on_action(cx.listener(|this, _: &ToggleAssistant, window, cx| this.toggle_assistant(window, cx)))
             .on_action(cx.listener(|this, _: &ShowDiagram, window, cx| this.open_diagram(None, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowMetrics, window, cx| this.open_metrics(window, cx)))
             .on_action(cx.listener(|this, _: &MigrateToPostgres, window, cx| this.open_migrate(window, cx)))
             .on_action(cx.listener(|this, _: &CompareStructure, window, cx| {
                 this.compare_structure(window, cx);

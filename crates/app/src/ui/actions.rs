@@ -27,6 +27,8 @@ actions!(
         ToggleAssistant,
         /// The tables as cards, linked by their foreign keys.
         ShowDiagram,
+        /// Charts, scoreboards and tables fed by queries, on a canvas.
+        ShowMetrics,
         NewTable,
         /// Dump the database to an SQL file.
         BackupDatabase,
@@ -220,6 +222,7 @@ pub static SHORTCUTS: &[Shortcut] = &[
     shortcut!(NAVIGATE, "Details panel", ToggleInspector, ["cmd-shift-d"], [WORKSPACE]),
     shortcut!(NAVIGATE, "Assistant", ToggleAssistant, ["cmd-shift-a"], [WORKSPACE]),
     shortcut!(NAVIGATE, "ER diagram", ShowDiagram, ["cmd-shift-r"], [WORKSPACE]),
+    shortcut!(NAVIGATE, "Metrics board", ShowMetrics, ["cmd-alt-m"], [WORKSPACE]),
     shortcut!(NAVIGATE, "New table", NewTable, ["cmd-shift-n"], [WORKSPACE]),
     shortcut!(NAVIGATE, "Open SQL file", OpenSqlFile, ["cmd-o"], [WORKSPACE]),
     shortcut!(NAVIGATE, "New window", NewWindow, ["cmd-n"], [None]),

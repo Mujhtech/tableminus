@@ -1,6 +1,7 @@
 mod agents;
 mod assets;
 mod disposable;
+mod metrics;
 mod notify;
 mod state;
 mod themes;
@@ -227,6 +228,7 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Toggle Details Panel", ToggleInspector),
                 MenuItem::action("Toggle Assistant", ToggleAssistant),
                 MenuItem::action("ER Diagram", ShowDiagram),
+                MenuItem::action("Metrics Board", ShowMetrics),
                 MenuItem::action("Toggle Console", ToggleConsole),
                 MenuItem::action("Agent Activity", ShowAgents),
                 MenuItem::separator(),

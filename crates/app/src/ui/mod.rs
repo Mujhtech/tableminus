@@ -27,6 +27,7 @@ mod name_dialog;
 mod inspector;
 mod json_text;
 mod lookup;
+mod metrics;
 mod new_table;
 mod params_dialog;
 pub mod picker;

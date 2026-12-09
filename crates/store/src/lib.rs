@@ -27,6 +27,7 @@ const UI: &str = "ui.json";
 /// A folder of migration checkpoints, one file each.
 const MIGRATIONS: &str = "migrations";
 const CHATS: &str = "chats";
+const METRICS: &str = "metrics";
 /// Chats kept for each connection.
 pub const CHAT_LIMIT: usize = 20;
 /// History is trimmed back to this many entries when it grows past twice that.
@@ -509,7 +510,7 @@ impl DataFolder {
     fn names(self) -> &'static [&'static str] {
         match self {
             DataFolder::Queries => &[HISTORY, FAVORITES],
-            DataFolder::Data => &[CONNECTIONS, UI, MIGRATIONS, CHATS],
+            DataFolder::Data => &[CONNECTIONS, UI, MIGRATIONS, CHATS, METRICS],
         }
     }
 }
@@ -1018,6 +1019,17 @@ impl Store {
     pub fn delete_chat(&self, key: &str, id: u64) -> Result<()> {
         let chats = self.chats(key).into_iter().filter(|c| c.id != id).collect();
         self.write_chats(key, chats)
+    }
+
+    /// A connection's metrics boards (by its [`chat`](Self::chats) key), in
+    /// whatever shape the app gives them; empty when there are none.
+    pub fn metrics_boards<T: for<'de> Deserialize<'de> + Default>(&self, key: &str) -> T {
+        self.read_json(&keyed_file(METRICS, key))
+    }
+
+    pub fn save_metrics_boards<T: Serialize>(&self, key: &str, boards: &T) -> Result<()> {
+        fs::create_dir_all(self.path(METRICS))?;
+        self.write_json(&keyed_file(METRICS, key), boards)
     }
 
     fn write_chats(&self, key: &str, mut chats: Vec<Chat>) -> Result<()> {
