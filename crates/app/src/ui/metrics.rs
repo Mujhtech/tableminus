@@ -28,7 +28,11 @@ use gpui_kit::{
 };
 use tm_core::{Ask, ConnectionConfig, Database, QueryResult, Value};
 
-use super::{grid::ResultGrid, guard::Guard};
+use super::{
+    grid::ResultGrid,
+    guard::Guard,
+    toast::{Toast, ToastExt as _},
+};
 use crate::{
     metrics::{self, Board, Boards, Frame, Kind, Object, Refresh, Submit},
     state::AppState,
@@ -412,6 +416,57 @@ impl MetricsTab {
         }, window, cx);
     }
 
+    /// Save board `ix` to a JSON file, to import on another connection or
+    /// Mac.
+    fn export_board(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let board = self.boards[ix].clone();
+        let name = format!("{}.json", board.name);
+        let path = cx.prompt_for_new_path(&super::export::dirs_downloads(), Some(&name));
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(path))) = path.await else { return };
+            let written = serde_json::to_string_pretty(&board)
+                .map_err(|err| err.to_string())
+                .and_then(|text| std::fs::write(&path, text).map_err(|err| err.to_string()));
+            cx.update(|window, cx| match written {
+                Ok(()) => window.push_toast(Toast::success(format!("Exported {}", path.display())), cx),
+                Err(err) => window.push_toast(Toast::error(format!("Couldn't export the board: {err}")), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Add a board from a file [`Self::export_board`] wrote.
+    fn import_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            this.update_in(cx, |this, window, cx| this.import_from(&path, window, cx)).ok();
+        })
+        .detach();
+    }
+
+    pub fn import_from(&mut self, path: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
+        let read = std::fs::read_to_string(path)
+            .map_err(|err| err.to_string())
+            .and_then(|text| serde_json::from_str::<Board>(&text).map_err(|err| err.to_string()));
+        match read {
+            Ok(mut board) => {
+                board.id = tm_store::new_id();
+                self.boards.push(board);
+                self.save(cx);
+                self.show_board(self.boards.len() - 1, window, cx);
+            }
+            Err(err) => window.push_toast(Toast::error(format!("Couldn't import the board: {err}")), cx),
+        }
+    }
+
     /// Lay the objects out in a row or a column, in their order.
     fn arrange(&mut self, across: bool, cx: &mut Context<Self>) {
         let mut at = 20.;
@@ -698,6 +753,9 @@ impl MetricsTab {
                         menu.item(item("New…", |this, _, window, cx| this.new_board(window, cx)))
                             .item(item("Rename…", |this, ix, window, cx| this.rename_board(ix, window, cx)))
                             .item(item("Duplicate", |this, ix, window, cx| this.duplicate_board(ix, window, cx)))
+                            .separator()
+                            .item(item("Import Metrics Board…", |this, _, window, cx| this.import_board(window, cx)))
+                            .item(item("Export Metrics Board…", |this, ix, window, cx| this.export_board(ix, window, cx)))
                             .separator()
                             .item(item("Delete", |this, ix, window, cx| this.delete_board(ix, window, cx)))
                     })

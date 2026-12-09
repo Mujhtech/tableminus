@@ -3472,15 +3472,17 @@ impl Workspace {
             }
             // `metrics`; `metrics-add:KIND|SQL` adds an object (KIND as
             // Add names it: table, scoreboard, bar, line, pie, input…);
-            // `metrics-link:FROM,TO` links two by id.
+            // `metrics-link:FROM,TO` links two by id; `metrics-import:PATH`
+            // adds the board in the file.
             "metrics" => self.open_metrics(window, cx),
-            "metrics-add" | "metrics-link" => {
+            "metrics-add" | "metrics-link" | "metrics-import" => {
                 if let Some(TabItem::Metrics(tab)) = self.tabs.get(self.active) {
                     tab.update(cx, |tab, cx| match verb {
                         "metrics-add" => {
                             let (kind, sql) = arg.split_once('|').unwrap_or((arg, ""));
                             tab.dev_add(kind, sql, window, cx);
                         }
+                        "metrics-import" => tab.import_from(std::path::Path::new(arg), window, cx),
                         _ => {
                             let mut ids = arg.split(',').filter_map(|n| n.trim().parse().ok());
                             if let (Some(from), Some(to)) = (ids.next(), ids.next()) {
