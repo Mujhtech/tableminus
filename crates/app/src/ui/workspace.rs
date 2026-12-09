@@ -70,6 +70,7 @@ pub enum WorkspaceEvent {
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
 
+#[derive(Clone)]
 enum TabItem {
     Table(Entity<TableTab>),
     Query(Entity<QueryTab>),
@@ -81,6 +82,31 @@ enum TabItem {
 }
 
 impl TabItem {
+    /// Changes pending in the tab: a table's rows and structure, a
+    /// query's result.
+    fn changes(&self, cx: &App) -> usize {
+        match self {
+            TabItem::Table(tab) => {
+                let tab = tab.read(cx);
+                tab.data_changes(cx) + tab.structure_view().read(cx).change_count(cx)
+            }
+            TabItem::Query(tab) => tab.read(cx).data_changes(cx),
+            _ => 0,
+        }
+    }
+
+    fn entity_id(&self) -> EntityId {
+        match self {
+            TabItem::Table(tab) => tab.entity_id(),
+            TabItem::Query(tab) => tab.entity_id(),
+            TabItem::Diagram(tab) => tab.entity_id(),
+            TabItem::Migrate(tab) => tab.entity_id(),
+            TabItem::Metrics(tab) => tab.entity_id(),
+            TabItem::Processes(tab) => tab.entity_id(),
+            TabItem::Users(tab) => tab.entity_id(),
+        }
+    }
+
     fn title(&self, cx: &App) -> SharedString {
         match self {
             TabItem::Table(tab) => tab.read(cx).table.display_name().into(),
@@ -955,8 +981,35 @@ impl Workspace {
         });
     }
 
+    /// Show database `name`, after asking when changes are pending: its
+    /// tabs take the place of these.
     fn switch_database(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         if name == self.config.current_database() || self.switching {
+            return;
+        }
+        let pending = self.pending_changes(cx);
+        if pending == 0 {
+            return self.connect_database(name, window, cx);
+        }
+        let weak = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (weak, to) = (weak.clone(), name.clone());
+            alert
+                .confirm()
+                .title(format!("Switch to {name}?"))
+                .description(format!("{pending} pending change{} will be lost.", plural(pending)))
+                .ok_text("Switch")
+                .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    let to = to.clone();
+                    weak.update(cx, |this, cx| this.connect_database(to, window, cx)).ok();
+                    true
+                })
+        });
+    }
+
+    fn connect_database(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.switching {
             return;
         }
         let config = self.config.with_database(&name);
@@ -1720,7 +1773,7 @@ impl Workspace {
             return;
         }
         let replace = self.preview_ix(cx).filter(|&ix| match &self.tabs[ix] {
-            TabItem::Table(tab) => !tab.read(cx).has_changes(cx),
+            tab @ TabItem::Table(_) => tab.changes(cx) == 0,
             _ => false,
         });
         let ix = self.add_table_tab(table, true, window, cx);
@@ -1742,8 +1795,8 @@ impl Workspace {
     /// Where the preview tab is, if one is open and still a preview.
     fn preview_ix(&self, cx: &App) -> Option<usize> {
         let preview = self.preview.as_ref()?;
-        self.tabs.iter().position(|tab| match tab {
-            TabItem::Table(tab) => tab == preview && !tab.read(cx).has_changes(cx),
+        self.tabs.iter().position(|item| match item {
+            TabItem::Table(tab) => tab == preview && item.changes(cx) == 0,
             _ => false,
         })
     }
@@ -2309,7 +2362,7 @@ impl Workspace {
                     }
                     this.update(cx, |this, cx| {
                         if let Some(ix) = this.tabs.iter().position(|t| matches!(t, TabItem::Query(q) if *q == tab)) {
-                            this.remove_tab(ix, window, cx);
+                            this.drop_tab(ix, window, cx);
                         }
                     })
                     .ok();
@@ -2406,7 +2459,44 @@ impl Workspace {
             self.ask_to_save(tab, window, cx);
             return;
         }
+        self.drop_tab(ix, window, cx);
+    }
+
+    /// Close tab `ix`. Changes pending in it go with it, at once rather
+    /// than after a question: the toast offers the tab back, changes and
+    /// all.
+    fn drop_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.tabs.get(ix).cloned() else {
+            return;
+        };
+        let pending = item.changes(cx);
         self.remove_tab(ix, window, cx);
+        if pending == 0 {
+            return;
+        }
+        let name = item.title(cx);
+        let database = self.config.current_database().to_string();
+        let weak = cx.entity().downgrade();
+        let undo = move |window: &mut Window, cx: &mut App| {
+            let (item, database) = (item.clone(), database.clone());
+            weak.update(cx, |this, cx| this.reopen_tab(ix, item, &database, window, cx)).ok();
+        };
+        let message = format!("Closed {name} and its {pending} pending change{}", plural(pending));
+        window.push_toast(Toast::info(message).action("Undo", undo), cx);
+    }
+
+    /// Put back, where it was, a tab [`Self::drop_tab`] closed: not twice,
+    /// nor once another database is shown.
+    fn reopen_tab(&mut self, ix: usize, item: TabItem, database: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let id = item.entity_id();
+        if self.config.current_database() != database || self.tabs.iter().any(|tab| tab.entity_id() == id) {
+            return;
+        }
+        let ix = ix.min(self.tabs.len());
+        self.tabs.insert(ix, item);
+        self.tabs_changed(cx);
+        self.activate(ix, window, cx);
+        cx.notify();
     }
 
     fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -3319,11 +3409,7 @@ impl Workspace {
         let preview = self.preview_ix(cx);
         let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
             let group = SharedString::from(format!("tab-{ix}"));
-            let dirty = match tab {
-                TabItem::Table(t) => t.read(cx).has_changes(cx),
-                TabItem::Query(q) => q.read(cx).unsaved(),
-                _ => false,
-            };
+            let dirty = tab.changes(cx) > 0 || matches!(tab, TabItem::Query(q) if q.read(cx).unsaved());
             let shown = ix == self.active && !dirty;
             let close = Button::new(("close-tab", ix))
                 .ghost()

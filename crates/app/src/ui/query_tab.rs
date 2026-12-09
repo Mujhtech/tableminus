@@ -538,6 +538,33 @@ impl QueryTab {
     /// connection's safe mode allows: at once, after a confirmation or its
     /// password, or (read only) not at all for statements that write.
     fn run_sql(&mut self, sql: String, limit: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        // New rows take the place of a result with pending edits: those
+        // go, once agreed to.
+        let pending = self.data_changes(cx);
+        if pending > 0 {
+            let weak = cx.entity().downgrade();
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let (weak, sql) = (weak.clone(), sql.clone());
+                alert
+                    .confirm()
+                    .title("Discard changes?")
+                    .description(format!(
+                        "{} to the result will be lost when the query runs again.",
+                        count(pending, "pending change")
+                    ))
+                    .ok_text("Discard and Run")
+                    .on_ok(move |_, window, cx| {
+                        let sql = sql.clone();
+                        weak.update(cx, |tab, cx| {
+                            tab.take_changes(cx);
+                            tab.run_sql(sql, limit, window, cx);
+                        })
+                        .ok();
+                        true
+                    })
+            });
+            return;
+        }
         let dialect = self.db.dialect();
         let guard = Guard::new(&self.config);
         let writes = !tm_sql::is_read_only(&sql, dialect);
