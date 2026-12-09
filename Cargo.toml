@@ -24,12 +24,14 @@ sqlformat = "0.5.1"
 tempfile = "3"
 
 tm-ai = { path = "crates/ai" }
+tm-aws = { path = "crates/aws" }
 tm-connect = { path = "crates/connect" }
 tm-core = { path = "crates/core" }
 tm-driver-bigquery = { path = "crates/driver-bigquery" }
 tm-driver-cassandra = { path = "crates/driver-cassandra" }
 tm-driver-clickhouse = { path = "crates/driver-clickhouse" }
 tm-driver-d1 = { path = "crates/driver-d1" }
+tm-driver-dynamodb = { path = "crates/driver-dynamodb" }
 tm-driver-libsql = { path = "crates/driver-libsql" }
 tm-driver-duckdb = { path = "crates/driver-duckdb" }
 tm-driver-elasticsearch = { path = "crates/driver-elasticsearch" }

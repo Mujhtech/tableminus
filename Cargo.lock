@@ -9432,6 +9432,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tm-aws"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dirs 7.0.0",
+ "hmac 0.12.1",
+ "jiff",
+ "serde_json",
+ "sha2 0.10.9",
+ "tm-core",
+ "tm-http",
+]
+
+[[package]]
 name = "tm-connect"
 version = "0.1.0"
 dependencies = [
@@ -9442,6 +9456,7 @@ dependencies = [
  "tm-driver-clickhouse",
  "tm-driver-d1",
  "tm-driver-duckdb",
+ "tm-driver-dynamodb",
  "tm-driver-elasticsearch",
  "tm-driver-influxdb",
  "tm-driver-libsql",
@@ -9541,6 +9556,20 @@ dependencies = [
  "anyhow",
  "duckdb",
  "tm-core",
+ "tm-sql",
+]
+
+[[package]]
+name = "tm-driver-dynamodb"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "jiff",
+ "serde_json",
+ "tm-aws",
+ "tm-core",
+ "tm-http",
  "tm-sql",
 ]
 

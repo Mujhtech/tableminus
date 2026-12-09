@@ -36,6 +36,8 @@ pub enum Driver {
     Elasticsearch,
     /// InfluxDB 3, over its HTTP query API.
     InfluxDb,
+    /// Amazon DynamoDB, over its JSON API with PartiQL.
+    DynamoDb,
 }
 
 /// Where a connection setting is kept in [`ConnectionConfig`].
@@ -131,7 +133,7 @@ const MYSQL_SSL: &[(&str, &str)] =
 const ENCRYPT: &[(&str, &str)] = &[("on", "On"), ("off", "Off"), ("required", "Required")];
 
 impl Driver {
-    pub const ALL: [Driver; 21] = [
+    pub const ALL: [Driver; 22] = [
         Driver::Sqlite,
         Driver::Postgres,
         Driver::Mysql,
@@ -149,6 +151,7 @@ impl Driver {
         Driver::Redis,
         Driver::Valkey,
         Driver::Mongo,
+        Driver::DynamoDb,
         Driver::Elasticsearch,
         Driver::InfluxDb,
         Driver::SqlServer,
@@ -178,6 +181,7 @@ impl Driver {
             Driver::Libsql => "libSQL",
             Driver::Elasticsearch => "Elasticsearch",
             Driver::InfluxDb => "InfluxDB",
+            Driver::DynamoDb => "DynamoDB",
         }
     }
 
@@ -205,12 +209,13 @@ impl Driver {
             Driver::Libsql => "LS",
             Driver::Elasticsearch => "ES",
             Driver::InfluxDb => "IX",
+            Driver::DynamoDb => "DY",
         }
     }
 
     pub fn default_port(self) -> u16 {
         match self {
-            Driver::Sqlite | Driver::DuckDb | Driver::BigQuery | Driver::D1 | Driver::Libsql => 0,
+            Driver::Sqlite | Driver::DuckDb | Driver::BigQuery | Driver::D1 | Driver::Libsql | Driver::DynamoDb => 0,
             Driver::Snowflake => 443,
             Driver::Postgres | Driver::Greenplum => 5432,
             Driver::Redshift => 5439,
@@ -262,26 +267,27 @@ impl Driver {
                 | Driver::SingleStore
                 | Driver::Elasticsearch
                 | Driver::InfluxDb
+                | Driver::DynamoDb
         )
     }
 
     /// Whether the server lists its sessions as its dialect's engine does,
     /// for the Processes tab: Redshift's catalog doesn't, nor do the SQL
-    /// layers of Elasticsearch and InfluxDB.
+    /// layers of Elasticsearch, InfluxDB and DynamoDB.
     pub fn lists_processes(self) -> bool {
-        !matches!(self, Driver::Redshift | Driver::Elasticsearch | Driver::InfluxDb)
+        !matches!(self, Driver::Redshift | Driver::Elasticsearch | Driver::InfluxDb | Driver::DynamoDb)
     }
 
     /// Whether a backup in SQL (and a restore from one) works here: not
     /// where SQL only reads.
     pub fn backs_up_in_sql(self) -> bool {
-        !matches!(self, Driver::Elasticsearch | Driver::InfluxDb)
+        !matches!(self, Driver::Elasticsearch | Driver::InfluxDb | Driver::DynamoDb)
     }
 
     /// Engines reached over HTTPS APIs rather than a host and port (so no
     /// SSH tunnel).
     pub fn is_cloud_api(self) -> bool {
-        matches!(self, Driver::BigQuery | Driver::Snowflake | Driver::D1 | Driver::Libsql)
+        matches!(self, Driver::BigQuery | Driver::Snowflake | Driver::D1 | Driver::Libsql | Driver::DynamoDb)
     }
 
     pub fn dialect(self) -> Dialect {
@@ -294,7 +300,9 @@ impl Driver {
             | Driver::Redshift
             | Driver::Greenplum
             | Driver::Elasticsearch
-            | Driver::InfluxDb => Dialect::Postgres,
+            | Driver::InfluxDb
+            // And PartiQL.
+            | Driver::DynamoDb => Dialect::Postgres,
             Driver::Mysql | Driver::SingleStore => Dialect::Mysql,
             Driver::DuckDb => Dialect::DuckDb,
             Driver::ClickHouse => Dialect::ClickHouse,
@@ -435,6 +443,13 @@ impl Driver {
                 spec(Flag("tls"), "Use HTTPS", ""),
                 ca("Optional CA certificate (.crt), such as http_ca.crt"),
                 spec(Flag("trust_cert"), "Trust server certificate", "").advanced(),
+            ],
+            Driver::DynamoDb => vec![
+                spec(Option("region"), "Region", "us-east-1 (empty: the profile's)"),
+                spec(User, "Access key ID", "Empty: a profile in ~/.aws, or the environment"),
+                spec(Password, "Secret key", ""),
+                spec(Option("profile"), "Profile", "default"),
+                spec(Option("endpoint"), "Endpoint", "http://localhost:8000 for DynamoDB Local").advanced(),
             ],
             Driver::InfluxDb => vec![
                 spec(Host, "Host", "127.0.0.1 or https://…"),
@@ -611,6 +626,7 @@ impl ConnectionConfig {
             }
             Driver::D1 => return format!("D1 {}", self.database),
             Driver::Libsql => return self.host.clone(),
+            Driver::DynamoDb => return aws_place(self),
             Driver::Mongo if !self.option("uri").is_empty() => {
                 return split_uri_credentials(self.option("uri")).0;
             }
@@ -770,6 +786,19 @@ fn is_redshift_host(rest: &str) -> bool {
     let host = authority.rsplit('@').next().unwrap_or_default();
     let host = host.rsplit_once(':').map_or(host, |(host, _)| host).to_ascii_lowercase();
     host.ends_with(".redshift.amazonaws.com") || host.ends_with(".redshift-serverless.amazonaws.com")
+}
+
+/// Where an AWS connection goes, its endpoint or region, and the profile
+/// it signs in with when it's given no key.
+fn aws_place(config: &ConnectionConfig) -> String {
+    let place = [config.option("endpoint"), config.option("region")]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or(config.driver.label());
+    match config.user.is_empty() {
+        true => format!("{place}, profile {}", Some(config.option("profile")).filter(|p| !p.is_empty()).unwrap_or("default")),
+        false => place.to_string(),
+    }
 }
 
 /// `scheme://user:pw@hosts/db?x` → (`scheme://hosts/db?x`, `Some("user:pw")`).

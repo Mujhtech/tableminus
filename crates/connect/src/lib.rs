@@ -215,6 +215,7 @@ fn open(config: &ConnectionConfig) -> Result<Arc<dyn Database>> {
             driver!("elasticsearch", tm_driver_elasticsearch::Elasticsearch::connect(config))
         }
         Driver::InfluxDb => driver!("influxdb", tm_driver_influxdb::InfluxDb::connect(config)),
+        Driver::DynamoDb => driver!("dynamodb", tm_driver_dynamodb::DynamoDb::connect(config)),
         Driver::BigQuery => driver!("bigquery", tm_driver_bigquery::BigQuery::connect(config)),
         Driver::Snowflake => driver!("snowflake", tm_driver_snowflake::Snowflake::connect(config)),
         Driver::SqlServer => driver!("sqlserver", tm_driver_sqlserver::SqlServer::connect(config)),
