@@ -251,7 +251,7 @@ fn run(
         host.allow_change(call, config)?;
         *start = Instant::now();
     }
-    let db = host.open(config).map_err(|err| format!("Couldn't connect to {}: {err:#}", config.name))?;
+    let db = host.open(config).map_err(|err| format!("Couldn't connect to {}: {}", config.name, tm_core::error_text(&err)))?;
     match call.tool.as_str() {
         "list_tables" => list_tables(&*db, args),
         "describe_table" => describe_table(&*db, args),
@@ -354,7 +354,7 @@ fn rfc3339(at: SystemTime) -> String {
 /// Every table and view with its columns, a line each, as far as
 /// [`SCHEMA_BUDGET`] goes.
 fn read_schema(db: &dyn Database, config: &ConnectionConfig) -> Result<Answer, String> {
-    let tables = db.tables().map_err(|err| format!("{err:#}"))?;
+    let tables = db.tables().map_err(|err| tm_core::error_text(&err))?;
     let mut text = format!("-- {} ({}): each line is a table or view and its columns.\n", config.name, config.driver.label());
     let mut shown = 0;
     for table in &tables {
@@ -391,7 +391,7 @@ fn read_schema(db: &dyn Database, config: &ConnectionConfig) -> Result<Answer, S
 
 fn list_tables(db: &dyn Database, args: &Value) -> Result<Answer, String> {
     let schema = args.get("schema").and_then(Value::as_str);
-    let tables = db.tables().map_err(|err| format!("{err:#}"))?;
+    let tables = db.tables().map_err(|err| tm_core::error_text(&err))?;
     let list: Vec<Value> = tables
         .iter()
         .filter(|t| schema.is_none_or(|s| t.schema.as_deref() == Some(s)))
@@ -409,12 +409,12 @@ fn list_tables(db: &dyn Database, args: &Value) -> Result<Answer, String> {
 fn describe_table(db: &dyn Database, args: &Value) -> Result<Answer, String> {
     let name = args.get("table").and_then(Value::as_str).ok_or("Name the table to describe.")?;
     let schema = args.get("schema").and_then(Value::as_str);
-    let tables = db.tables().map_err(|err| format!("{err:#}"))?;
+    let tables = db.tables().map_err(|err| tm_core::error_text(&err))?;
     let table = find_table(&tables, name, schema).ok_or_else(|| {
         let place = schema.map(|s| format!(" in schema {s}")).unwrap_or_default();
         format!("No table is named \"{name}\"{place}; list_tables gives them.")
     })?;
-    let structure = db.structure(table).map_err(|err| format!("{err:#}"))?;
+    let structure = db.structure(table).map_err(|err| tm_core::error_text(&err))?;
     let columns: Vec<Value> = structure
         .columns
         .iter()
@@ -482,7 +482,7 @@ fn describe_table(db: &dyn Database, args: &Value) -> Result<Answer, String> {
 
 fn run_query(db: &dyn Database, sql: &str, args: &Value) -> Result<Answer, String> {
     let max_rows = args.get("max_rows").and_then(Value::as_u64).map_or(DEFAULT_ROWS, |n| n as usize).clamp(1, MAX_ROWS);
-    let result = db.execute(sql).map_err(|err| format!("{err:#}"))?;
+    let result = db.execute(sql).map_err(|err| tm_core::error_text(&err))?;
     let elapsed_ms = result.elapsed.as_millis() as u64;
     if !result.has_rows() {
         let summary = match result.affected {

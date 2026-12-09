@@ -123,7 +123,8 @@ impl ErrorReport {
                 server = Some(said);
                 break;
             }
-            let text = cause.to_string();
+            // Some drivers write their own errors oddly: "DriverError { … }".
+            let text = tm_connect::plain_error(cause).unwrap_or_else(|| cause.to_string());
             if !parts.last().is_some_and(|last| last.contains(&text)) {
                 parts.push(text);
             }
@@ -789,6 +790,22 @@ mod tests {
         assert_eq!(error_text(&wrapped), "connecting: Connection refused (os error 61)");
         let plain = anyhow::anyhow!("no such table").context("loading orders");
         assert_eq!(error_text(&plain), "loading orders: no such table");
+    }
+
+    /// A driver's own error reads plainly: MySQL's crate would say
+    /// "DriverError { Could not connect to address `127.0.0.1:1': … }".
+    #[test]
+    fn a_drivers_wrapping_is_left_out() {
+        let config = tm_core::ConnectionConfig {
+            driver: tm_core::Driver::Mysql,
+            host: "127.0.0.1".into(),
+            port: 1,
+            ..Default::default()
+        };
+        let Err(err) = tm_connect::connect(&config) else { panic!("nothing listens on port 1") };
+        let text = error_text(&err);
+        assert!(text.starts_with("connecting to MySQL: Couldn't reach 127.0.0.1:1: "), "{text}");
+        assert!(!text.contains("DriverError") && !text.contains('{'), "{text}");
     }
 
     #[test]

@@ -24,7 +24,7 @@ pub use dialect::Dialect;
 pub use logged::{Console, ConsoleEntry, Logged, redact_passwords};
 pub use param_style::ParamStyle;
 pub use safe_mode::{Ask, SafeMode};
-pub use server_error::ServerError;
+pub use server_error::{ServerError, error_text, set_error_text};
 pub use swappable::Swappable;
 pub use value::{SortKey, Value};
 

@@ -113,7 +113,7 @@ type Result<T> = std::result::Result<T, SchemaError>;
 
 /// `sql`'s rows, its error in this crate's terms.
 fn run(db: &dyn Database, sql: &str) -> Result<QueryResult> {
-    db.execute(sql).map_err(|err| SchemaError(format!("{err:#}")))
+    db.execute(sql).map_err(|err| SchemaError(tm_core::error_text(&err)))
 }
 
 fn text(value: &Value) -> String {

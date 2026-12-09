@@ -195,7 +195,7 @@ pub struct Logged {
 
 impl Logged {
     pub fn new(db: Arc<dyn Database>, console: Console) -> Self {
-        Self { db, console, describe: |err| format!("{err:#}") }
+        Self { db, console, describe: crate::error_text }
     }
 
     /// Errors logged as `describe` puts them, not as their chain's `{:#}`

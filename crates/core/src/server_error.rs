@@ -100,6 +100,24 @@ impl fmt::Display for ServerError {
 
 impl std::error::Error for ServerError {}
 
+static ERROR_TEXT: std::sync::OnceLock<fn(&anyhow::Error) -> String> = std::sync::OnceLock::new();
+
+/// How errors read to a person, as the app words them: [`error_text`]
+/// uses it. Crates that can't see the drivers word errors through it.
+pub fn set_error_text(describe: fn(&anyhow::Error) -> String) {
+    ERROR_TEXT.set(describe).ok();
+}
+
+/// `err` and its causes on one line, as the app has them read (a driver's
+/// "DriverError { … }" in plain words); as `{:#}` writes them until the
+/// app says how.
+pub fn error_text(err: &anyhow::Error) -> String {
+    match ERROR_TEXT.get() {
+        Some(describe) => describe(err),
+        None => format!("{err:#}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

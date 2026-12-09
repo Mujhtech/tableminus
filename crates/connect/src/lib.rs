@@ -245,8 +245,23 @@ pub fn server_error(err: &(dyn std::error::Error + 'static)) -> Option<tm_core::
         tm_driver_sqlserver::server_error,
         #[cfg(feature = "redis")]
         tm_driver_redis::server_error,
+        #[cfg(feature = "mongo")]
+        tm_driver_mongo::server_error,
     ];
     readers.iter().find_map(|read| read(err)).map(tm_core::ServerError::trimmed)
+}
+
+/// What went wrong, in plain words, where `err` is a driver's own error
+/// that writes itself oddly: MySQL's "DriverError { … }", MongoDB's
+/// "Kind: …, labels: {}". `None` for any other error, which says itself.
+pub fn plain_error(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let readers: &[fn(&(dyn std::error::Error + 'static)) -> Option<String>] = &[
+        #[cfg(feature = "mysql")]
+        tm_driver_mysql::plain_error,
+        #[cfg(feature = "mongo")]
+        tm_driver_mongo::plain_error,
+    ];
+    readers.iter().find_map(|read| read(err))
 }
 
 fn remote_host(config: &ConnectionConfig) -> &str {

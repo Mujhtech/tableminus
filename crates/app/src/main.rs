@@ -13,6 +13,8 @@ use ui::actions::*;
 actions!(tableminus, [Quit, About]);
 
 fn main() {
+    // Crates that can't see the drivers word errors as the app does.
+    tm_core::set_error_text(ui::error_text);
     gpui_kit::application()
         .with_assets(assets::Assets)
         .run(|cx| {

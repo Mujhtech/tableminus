@@ -10,6 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, anyhow, bail};
 use mongodb::{
     bson::{Bson, Document, doc},
+    error::{ErrorKind, WriteFailure},
     results::CollectionType,
     sync::{Client, Collection, Database as MongoDatabase},
 };
@@ -837,6 +838,7 @@ impl Database for Mongo {
             let fail = |reason: String| {
                 anyhow!("{statement}: {reason} ({ix} of {} changes had already been saved)", statements.len())
             };
+            let said = |err: mongodb::error::Error| fail(said(&err));
             let (target, calls) = parse_statement(statement).map_err(|e| fail(e.to_string()))?;
             let (Target::Collection(name), [call]) = (target, calls.as_slice()) else {
                 return Err(fail("not a single collection call".into()));
@@ -846,19 +848,19 @@ impl Database for Mongo {
                 "updateOne" => {
                     let filter = required_doc(call, 0)?;
                     let update = required_doc(call, 1)?;
-                    let result = coll.update_one(filter, update).run().map_err(|e| fail(e.to_string()))?;
+                    let result = coll.update_one(filter, update).run().map_err(said)?;
                     if result.matched_count == 0 {
                         return Err(fail("the document is no longer there".into()));
                     }
                 }
                 "deleteOne" => {
-                    let result = coll.delete_one(required_doc(call, 0)?).run().map_err(|e| fail(e.to_string()))?;
+                    let result = coll.delete_one(required_doc(call, 0)?).run().map_err(said)?;
                     if result.deleted_count == 0 {
                         return Err(fail("the document is no longer there".into()));
                     }
                 }
                 "insertOne" => {
-                    coll.insert_one(required_doc(call, 0)?).run().map_err(|e| fail(e.to_string()))?;
+                    coll.insert_one(required_doc(call, 0)?).run().map_err(said)?;
                 }
                 other => return Err(fail(format!("{other} isn't a grid edit"))),
             }
@@ -981,10 +983,75 @@ impl Database for Mongo {
     }
 }
 
+/// What the server said, where `err` is a command or write it refused:
+/// its words, and its code and code name.
+pub fn server_error(err: &(dyn std::error::Error + 'static)) -> Option<tm_core::ServerError> {
+    let err = err.downcast_ref::<mongodb::error::Error>()?;
+    let (code, name, message) = match err.kind.as_ref() {
+        ErrorKind::Command(said) => (said.code, said.code_name.clone(), &said.message),
+        ErrorKind::Write(WriteFailure::WriteError(said)) => (said.code, said.code_name.clone().unwrap_or_default(), &said.message),
+        ErrorKind::Write(WriteFailure::WriteConcernError(said)) => (said.code, said.code_name.clone(), &said.message),
+        _ => return None,
+    };
+    let code = if name.is_empty() { code.to_string() } else { format!("{code} {name}") };
+    Some(tm_core::ServerError { code: Some(code), ..tm_core::ServerError::new(message.clone()) })
+}
+
+/// What went wrong, in plain words, where `err` is the driver's own error:
+/// not its "Kind: …, labels: {}, source: None, server response: None".
+pub fn plain_error(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let err = err.downcast_ref::<mongodb::error::Error>()?;
+    Some(match err.kind.as_ref() {
+        ErrorKind::Io(err) => err.to_string(),
+        ErrorKind::ServerSelection { message, .. } => unreachable_servers(message),
+        ErrorKind::Authentication { message, .. } => format!("Couldn't sign in: {message}"),
+        kind => kind.to_string(),
+    })
+}
+
+/// A driver error, said plainly: the server's words where it refused.
+fn said(err: &mongodb::error::Error) -> String {
+    server_error(err).map(|said| said.full_text()).or_else(|| plain_error(err)).unwrap_or_else(|| err.to_string())
+}
+
+/// Why no server could be picked, from the driver's account of the
+/// topology: "Couldn't reach localhost:27017: Connection refused (os error
+/// 61)", not the topology it describes.
+fn unreachable_servers(message: &str) -> String {
+    let reasons: Vec<String> = message
+        .split("Address: ")
+        .skip(1)
+        .filter_map(|server| {
+            let address = server.split(',').next()?.trim();
+            let (_, error) = server.split_once("Error: Kind: ")?;
+            let error = error.split(", labels:").next()?.trim();
+            Some(format!("{address}: {}", error.trim_start_matches("I/O error: ")))
+        })
+        .collect();
+    if reasons.is_empty() {
+        message.split(". Topology:").next().unwrap_or(message).to_string()
+    } else {
+        format!("Couldn't reach {}", reasons.join("; "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use mongodb::bson::oid::ObjectId;
+
+    #[test]
+    fn unreachable_servers_say_why() {
+        let message = "Server selection timeout: No available servers. Topology: { Type: Unknown, Set Name: None, \
+            Max Set Version: None, Max Election ID: None, Servers: [ { Address: localhost:27017, Type: Unknown, \
+            Error: Kind: I/O error: Connection refused (os error 61), labels: {} } ] }";
+        assert_eq!(unreachable_servers(message), "Couldn't reach localhost:27017: Connection refused (os error 61)");
+        let plain = "Server selection timeout: None of the available servers suitable for criteria. Topology: { }";
+        assert_eq!(unreachable_servers(plain), "Server selection timeout: None of the available servers suitable for criteria");
+        let io = mongodb::error::Error::from(ErrorKind::Io(std::sync::Arc::new(std::io::Error::other("Connection reset"))));
+        assert!(io.to_string().starts_with("Kind: I/O error"), "{io}");
+        assert_eq!(plain_error(&io).as_deref(), Some("Connection reset"));
+    }
 
     #[test]
     fn parses_shell_calls() {

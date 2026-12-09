@@ -252,7 +252,7 @@ pub fn run(run: &Run, checkpoint: &mut Checkpoint, save: &mut dyn FnMut(&Checkpo
             if let Some(sql) = &table.sequence
                 && let Err(err) = run.target.execute(sql)
             {
-                run.fail(format!("The identity of {} wasn't moved past the copied rows: {err:#}", table.name));
+                run.fail(format!("The identity of {} wasn't moved past the copied rows: {err}", table.name, err = tm_core::error_text(&err)));
                 run.status.lock().unwrap().manual.push(Manual {
                     table: Some(table.name.clone()),
                     reason: format!("{}'s identity must start past the copied rows.", table.name),
@@ -541,7 +541,7 @@ fn copy_table(run: &Run, table: &TablePlan, checkpoint: &mut Checkpoint, save: &
         Ok(outcome) => outcome,
         Err(err) => {
             run.table(name, |t| t.state = TableState::Failed);
-            run.fail(format!("{err:#}"));
+            run.fail(tm_core::error_text(&err));
             return Err(err);
         }
     };
@@ -571,7 +571,7 @@ fn copy_table(run: &Run, table: &TablePlan, checkpoint: &mut Checkpoint, save: &
     // It reads a sample, so a big table takes seconds at most.
     run.step(&format!("Analyzing {name}"));
     if let Err(err) = run.target.execute(&format!("ANALYZE {target}")) {
-        run.fail(format!("{name} wasn't analyzed: {err:#}"));
+        run.fail(format!("{name} wasn't analyzed: {err}", err = tm_core::error_text(&err)));
     }
     Ok(Outcome::Finished)
 }
@@ -681,8 +681,8 @@ fn finish_structure(run: &Run) -> Result<()> {
             match run.target.execute(sql) {
                 Ok(_) => made += 1,
                 Err(err) => {
-                    run.fail(format!("An index on {} failed: {err:#}", table.name));
-                    set_aside(&table.name, format!("This index on {} failed: {err:#}", table.name), format!("{sql};"));
+                    run.fail(format!("An index on {} failed: {err}", table.name, err = tm_core::error_text(&err)));
+                    set_aside(&table.name, format!("This index on {} failed: {err}", table.name, err = tm_core::error_text(&err)), format!("{sql};"));
                 }
             }
         }
@@ -706,10 +706,10 @@ fn finish_structure(run: &Run) -> Result<()> {
             match run.target.execute(&fk.sql) {
                 Ok(_) => added += 1,
                 Err(err) => {
-                    run.fail(format!("The foreign key {}.{} failed: {err:#}", table.name, fk.name));
+                    run.fail(format!("The foreign key {}.{} failed: {err}", table.name, fk.name, err = tm_core::error_text(&err)));
                     set_aside(
                         &table.name,
-                        format!("The foreign key {} failed: {err:#}. Rows it would refuse: {};", fk.name, fk.orphans),
+                        format!("The foreign key {} failed: {err}. Rows it would refuse: {};", fk.name, fk.orphans, err = tm_core::error_text(&err)),
                         format!("{};", fk.sql),
                     );
                 }
@@ -724,7 +724,7 @@ fn finish_structure(run: &Run) -> Result<()> {
     for table in &plan.tables {
         for sql in &table.comments {
             if let Err(err) = run.target.execute(sql) {
-                run.fail(format!("A comment on {} failed: {err:#}", table.name));
+                run.fail(format!("A comment on {} failed: {err}", table.name, err = tm_core::error_text(&err)));
             }
         }
     }
@@ -753,10 +753,10 @@ fn make_objects(run: &Run) {
         }
         if failed.is_empty() || failed.len() == before || run.stopped() {
             for (object, err) in failed {
-                run.fail(format!("The {} {} failed: {err:#}", object.kind, object.name));
+                run.fail(format!("The {} {} failed: {err}", object.kind, object.name, err = tm_core::error_text(&err)));
                 run.status.lock().unwrap().manual.push(Manual {
                     table: object.table.clone(),
-                    reason: format!("The {} {} was translated, but PostgreSQL refused it: {err:#}", object.kind, object.name),
+                    reason: format!("The {} {} was translated, but PostgreSQL refused it: {err}", object.kind, object.name, err = tm_core::error_text(&err)),
                     sql: object.script().trim_end().to_string(),
                 });
             }

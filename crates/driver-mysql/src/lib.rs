@@ -644,9 +644,56 @@ pub fn server_error(err: &(dyn std::error::Error + 'static)) -> Option<tm_core::
     })
 }
 
+/// What went wrong, in plain words, where `err` is the driver's own error
+/// and not a refusal from the server: "Couldn't reach db:3306: Connection
+/// refused", not "DriverError { Could not connect to address `db:3306': … }".
+pub fn plain_error(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    use mysql::{DriverError, Error};
+    fn driver(err: &DriverError) -> String {
+        match err {
+            DriverError::ConnectTimeout | DriverError::Timeout => "The server didn't answer in time".into(),
+            DriverError::CouldNotConnect(Some((address, said, _))) => format!("Couldn't reach {address}: {said}"),
+            DriverError::CouldNotConnect(None) => "There's no address to connect to".into(),
+            DriverError::TlsNotSupported => "The server doesn't offer TLS (SSL), which this connection requires".into(),
+            DriverError::PacketOutOfSync | DriverError::UnexpectedPacket => {
+                format!("The connection to the server broke off ({})", err.to_string().to_lowercase())
+            }
+            other => other.to_string(),
+        }
+    }
+    if let Some(err) = err.downcast_ref::<DriverError>() {
+        return Some(driver(err));
+    }
+    Some(match err.downcast_ref::<Error>()? {
+        Error::IoError(err) => err.to_string(),
+        Error::CodecError(err) => err.to_string(),
+        Error::MySqlError(said) => said.message.clone(),
+        Error::DriverError(err) => driver(err),
+        Error::UrlError(err) => err.to_string(),
+        Error::TlsError(err) => format!("TLS: {err}"),
+        Error::FromValueError(_) | Error::FromRowError(_) => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_drivers_own_errors_lose_their_wrapping() {
+        let refused = mysql::Error::DriverError(mysql::DriverError::CouldNotConnect(Some((
+            "db:3306".into(),
+            "Connection refused (os error 61)".into(),
+            std::io::ErrorKind::ConnectionRefused,
+        ))));
+        assert_eq!(refused.to_string(), "DriverError { Could not connect to address `db:3306': Connection refused (os error 61) }");
+        assert_eq!(plain_error(&refused).as_deref(), Some("Couldn't reach db:3306: Connection refused (os error 61)"));
+        let gone = mysql::Error::IoError(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "server disconnected"));
+        assert_eq!(plain_error(&gone).as_deref(), Some("server disconnected"));
+        let timeout = mysql::DriverError::ConnectTimeout;
+        assert_eq!(plain_error(&timeout).as_deref(), Some("The server didn't answer in time"));
+        assert_eq!(plain_error(&std::io::Error::other("other")), None);
+    }
 
     #[test]
     fn a_servers_error_loses_the_drivers_wrapping() {
