@@ -11,7 +11,8 @@
 //! request with one JSON response. Requests from web pages are turned away:
 //! the `Host` must be the loopback address and an `Origin`, when there is
 //! one, must be too. Each agent gets a session, and everything it does is
-//! reported to the app as an [`Event`].
+//! reported to the app as an [`Event`]. A token, when the app sets one,
+//! keeps out every client it wasn't given to ([`new_token`]).
 //!
 //! It can listen on this machine's Tailscale address too ([`Tailnet`],
 //! [`tailnet`]), for agents on the user's other machines: each request's
@@ -29,7 +30,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Result;
 use tm_core::{ConnectionConfig, Database, Driver, Tag};
 
-pub use http::{Server, Tailnet};
+pub use http::{Server, Tailnet, new_token};
 
 /// The protocol versions the server speaks, newest first.
 pub const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];

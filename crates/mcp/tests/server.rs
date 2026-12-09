@@ -70,6 +70,10 @@ fn start(allow: bool) -> (Server, Arc<TestHost>) {
 }
 
 fn start_on(allow: bool, tailnet: Option<Tailnet>) -> (Server, Arc<TestHost>) {
+    start_with(allow, tailnet, None)
+}
+
+fn start_with(allow: bool, tailnet: Option<Tailnet>, token: Option<&str>) -> (Server, Arc<TestHost>) {
     let db = tm_driver_sqlite::Sqlite::in_memory().unwrap();
     db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, total REAL NOT NULL CHECK (total >= 0), note TEXT)").unwrap();
     db.execute("INSERT INTO orders (total, note) VALUES (9.5, 'gift'), (20, NULL), (3, 'express')").unwrap();
@@ -82,7 +86,7 @@ fn start_on(allow: bool, tailnet: Option<Tailnet>) -> (Server, Arc<TestHost>) {
         made: Mutex::default(),
         dropped: Mutex::default(),
     });
-    (Server::start_on(0, host.clone(), tailnet).unwrap(), host)
+    (Server::start_on(0, host.clone(), tailnet, token.map(String::from)).unwrap(), host)
 }
 
 struct Response {
@@ -477,4 +481,54 @@ fn agents_elsewhere_are_let_in_only_as_the_app_says() {
     let why = "Forbidden: alex@example.com on alex-laptop isn't let in";
     assert_eq!((refused.status, refused.body.as_str()), (403, why));
     assert!(host.events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn with_a_token_only_requests_carrying_it_get_in() {
+    let hello = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "cursor" } },
+    });
+    let token = "tm_0123456789abcdef";
+    let (server, host) = start_with(false, Some(tailnet(|_| Ok("on homebox".into()))), Some(token));
+    let port = server.port();
+    let json = ("Content-Type", "application/json");
+    let send = |extra: &[(&str, &str)], message: &Value| {
+        let mut headers = vec![json];
+        headers.extend_from_slice(extra);
+        request(port, "POST", &headers, &message.to_string())
+    };
+
+    // Without it, or with another, nothing happens.
+    for refused in [
+        send(&[], &hello),
+        send(&[("Authorization", "Bearer tm_wrong")], &hello),
+        send(&[("Authorization", "Basic dG06dG0=")], &hello),
+        post_far(port, None, &[], hello.clone()),
+    ] {
+        assert_eq!(refused.status, 401, "{}", refused.body);
+        assert_eq!(refused.header("WWW-Authenticate"), Some("Bearer realm=\"TableMinus\""));
+    }
+    assert!(host.events.lock().unwrap().is_empty());
+
+    // With it, here and from the tailnet.
+    let bearer = format!("Bearer {token}");
+    let auth = ("Authorization", bearer.as_str());
+    let response = send(&[auth], &hello);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let session = response.header("Mcp-Session-Id").unwrap().to_string();
+    let far = post_far(port, None, &[auth], hello.clone());
+    assert_eq!(far.status, 200, "{}", far.body);
+
+    // A session is no way around it.
+    let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
+    let without = send(&[("Mcp-Session-Id", &session)], &list);
+    assert_eq!(without.status, 401);
+    let with = send(&[("Mcp-Session-Id", &session), auth], &list);
+    assert_eq!(with.status, 200, "{}", with.body);
+    assert!(with.json()["result"]["tools"].is_array());
+
+    // Without a token, as before, none is asked for.
+    let (open, _) = start(false);
+    initialize(open.port());
 }

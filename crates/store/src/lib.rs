@@ -337,11 +337,33 @@ pub struct AgentSettings {
     /// Tailscale logins let in from the tailnet besides the user's own
     /// machines.
     pub tailnet_logins: Vec<String>,
+    /// Whether agents must send [`token`](Self::token) with each request.
+    pub require_token: bool,
+    /// The token, kept while it isn't required so that turning it back on
+    /// doesn't undo the agents set up with it. Agents keep it in their own
+    /// settings files in the clear, so it is kept here too, not in the
+    /// keychain.
+    pub token: String,
+}
+
+impl AgentSettings {
+    /// The token agents must send, when one is required.
+    pub fn required_token(&self) -> Option<&str> {
+        Some(self.token.trim()).filter(|token| self.require_token && !token.is_empty())
+    }
 }
 
 impl Default for AgentSettings {
     fn default() -> Self {
-        Self { enabled: false, port: 7420, changes: AgentChanges::Ask, tailnet: false, tailnet_logins: Vec::new() }
+        Self {
+            enabled: false,
+            port: 7420,
+            changes: AgentChanges::Ask,
+            tailnet: false,
+            tailnet_logins: Vec::new(),
+            require_token: false,
+            token: String::new(),
+        }
     }
 }
 
@@ -1180,6 +1202,16 @@ mod tests {
         // A file from an older version, missing fields.
         std::fs::write(dir.path().join(SETTINGS), r#"{"page_size": 50}"#).unwrap();
         assert_eq!(store.settings(), Settings { page_size: 50, ..Settings::default() });
+    }
+
+    #[test]
+    fn an_agents_token_counts_only_while_required() {
+        let mut agents = AgentSettings { token: " tm_1 ".into(), ..AgentSettings::default() };
+        assert_eq!(agents.required_token(), None, "kept, not asked for");
+        agents.require_token = true;
+        assert_eq!(agents.required_token(), Some("tm_1"));
+        agents.token.clear();
+        assert_eq!(agents.required_token(), None);
     }
 
     #[test]

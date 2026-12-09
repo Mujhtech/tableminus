@@ -1,7 +1,7 @@
 //! The agents on this Mac and whether TableMinus is among their MCP
 //! servers, each with a button that adds it to the agent's own settings,
-//! points it at the current address, or takes it out again. Shown in Agent
-//! Activity and in Preferences → Agents.
+//! points it at the current address and token, or takes it out again.
+//! Shown in Agent Activity and in Preferences → Agents.
 
 use std::path::PathBuf;
 
@@ -31,7 +31,7 @@ pub struct AgentSetup {
 
 enum Change {
     Add,
-    /// Point its entry at the current address.
+    /// Point its entry at the current address, with the current token.
     Update,
     Remove,
 }
@@ -71,8 +71,13 @@ impl AgentSetup {
         activity.unwrap_or_else(|| format!("http://127.0.0.1:{}/mcp", AppState::settings(cx).agents.port))
     }
 
+    /// The token agents must send, when the server asks for one.
+    fn token(cx: &App) -> Option<String> {
+        AppState::settings(cx).agents.required_token().map(String::from)
+    }
+
     fn change(&mut self, client: Client, change: Change, window: &mut Window, cx: &mut Context<Self>) {
-        let (home, url) = (self.home.clone(), Self::url(cx));
+        let (home, url, token) = (self.home.clone(), Self::url(cx), Self::token(cx));
         self.busy = Some(client);
         cx.notify();
         let done = match change {
@@ -82,7 +87,7 @@ impl AgentSetup {
         };
         let write = cx.background_spawn(async move {
             match change {
-                Change::Add | Change::Update => client.add(&home, &url),
+                Change::Add | Change::Update => client.add(&home, &url, token.as_deref()),
                 Change::Remove => client.remove(&home),
             }
             .map(|_| client.status(&home))
@@ -130,7 +135,11 @@ fn icon(client: Client) -> IconName {
 
 impl Render for AgentSetup {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let url = Self::url(cx);
+        let (url, token) = (Self::url(cx), Self::token(cx));
+        // Where an entry stands: at this address, and sending the token
+        // when one is asked for (one it sends without being asked is
+        // harmless).
+        let current = |added: &str, sent: &Option<String>| added == url && (token.is_none() || *sent == token);
         let theme = cx.theme();
         let (muted, border, fill) = (theme.muted_foreground, theme.border, theme.foreground.opacity(0.025));
         let (foreground, tile) = (theme.foreground, theme.secondary);
@@ -142,7 +151,13 @@ impl Render for AgentSetup {
             let (text, color): (SharedString, Hsla) = match &status {
                 Status::NotInstalled => ("Not on this Mac".into(), muted),
                 Status::Missing => (path.clone().into(), muted),
-                Status::Added { url: added } if *added == url => (format!("Added · {path}").into(), success),
+                Status::Added { url: added, token: sent } if current(added, sent) => {
+                    (format!("Added · {path}").into(), success)
+                }
+                // At this address, so the token is what's off.
+                Status::Added { url: added, .. } if *added == url => {
+                    ("Added without the current token: update it".into(), warning)
+                }
                 Status::Added { .. } => ("Added for another address: update it".into(), warning),
                 Status::Unreadable(why) => (why.clone().into(), danger),
             };
@@ -154,7 +169,7 @@ impl Render for AgentSetup {
                 Status::Missing => Some(button("agent-add", "Add").on_click(
                     cx.listener(move |this, _, window, cx| this.change(client, Change::Add, window, cx)),
                 )),
-                Status::Added { url: added } if *added == url => Some(button("agent-remove", "Remove").ghost().on_click(
+                Status::Added { url: added, token: sent } if current(added, sent) => Some(button("agent-remove", "Remove").ghost().on_click(
                     cx.listener(move |this, _, window, cx| this.change(client, Change::Remove, window, cx)),
                 )),
                 Status::Added { .. } => Some(button("agent-update", "Update").on_click(
@@ -162,7 +177,7 @@ impl Render for AgentSetup {
                 )),
                 // Its file stays as it is: the lines to add by hand.
                 Status::Unreadable(_) => {
-                    let snippet = client.snippet(&url);
+                    let snippet = client.snippet(&url, token.as_deref());
                     Some(button("agent-copy", "Copy Settings").on_click(move |_, window, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(snippet.clone()));
                         window.push_toast(Toast::success("Copied: add it to the agent's settings"), cx);

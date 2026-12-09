@@ -227,7 +227,10 @@ is sometimes skipped, so start with `wait`.
   ask, and where safe mode says otherwise. Agents can also read the
   connections, a connection's schema and a table's structure as
   `tableminus://` resources, and pick prompts that set them to work
-  (explore_database, answer_question, optimize_query)
+  (explore_database, answer_question, optimize_query). **Require a token**
+  turns away every request without `Authorization: Bearer TOKEN`, on
+  127.0.0.1 and the tailnet alike; Add (or Update) writes it into each
+  agent's settings, and New Token makes another
 - **Console** of everything sent to the server (⌘⇧L), passwords starred out;
   **Preferences** (⌘,):
   General (appearance, theme (TableMinus, One, GitHub, Solarized, Gruvbox,

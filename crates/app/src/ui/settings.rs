@@ -558,6 +558,16 @@ impl Row {
 }
 
 /// Rows in a rounded group, a hairline apart, under an optional heading.
+/// A token as shown: its prefix and last four characters, enough to tell
+/// it from another without showing it.
+fn masked(token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    match chars.len() > 10 {
+        true => format!("{}…{}", chars[..3].iter().collect::<String>(), chars[chars.len() - 4..].iter().collect::<String>()),
+        false => "…".into(),
+    }
+}
+
 fn section(heading: Option<&'static str>, rows: Vec<Row>, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let (muted, border) = (theme.muted_foreground, theme.border);
@@ -1306,6 +1316,59 @@ impl SettingsView {
             (None, Some(error)) => server.status(format!("Not running: {error}"), cx.theme().danger),
             (None, None) => server.description("Claude Code, Cursor and other agents on this Mac connect over MCP. Passwords stay here."),
         };
+        let token = Row::new("Require a token").control(
+            Switch::new("agents-token")
+                .checked(settings.agents.require_token)
+                .disabled(!settings.agents.enabled)
+                .on_click(cx.listener(|this, on: &bool, window, cx| {
+                    let on = *on;
+                    // Made the first time, and kept: agents set up with it
+                    // go on working when it is turned on again.
+                    let token = AppState::settings(cx).agents.token;
+                    let token = match token.trim().is_empty() && on {
+                        true => match tm_mcp::new_token() {
+                            Some(token) => token,
+                            None => {
+                                window.push_toast(Toast::error("Could not make a token: no randomness to make it from"), cx);
+                                return;
+                            }
+                        },
+                        false => token,
+                    };
+                    this.change(|s| (s.agents.require_token, s.agents.token) = (on, token), window, cx);
+                })),
+        );
+        let token = match settings.agents.required_token() {
+            Some(required) => {
+                let copied = required.to_string();
+                token.detail(
+                    h_flex()
+                        .gap_2()
+                        .child(div().font_family(cx.theme().mono_font_family.clone()).child(masked(required)))
+                        .child(Button::new("agents-token-copy").xsmall().link().label("Copy").on_click(
+                            move |_, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                                window.push_toast(Toast::success("Copied the token"), cx);
+                            },
+                        ))
+                        .child(Button::new("agents-token-new").xsmall().link().label("New Token").on_click(
+                            cx.listener(|this, _, window, cx| {
+                                let Some(token) = tm_mcp::new_token() else {
+                                    return;
+                                };
+                                this.change(|s| s.agents.token = token, window, cx);
+                                window.push_toast(
+                                    Toast::success("New token: update the agents below, or they can't connect"),
+                                    cx,
+                                );
+                            }),
+                        )),
+                )
+            }
+            None => token.description(
+                "Agents send it with each request, and are turned away without it. Add, below, gives it to them.",
+            ),
+        };
         let tailnet = Row::new("Let agents on your tailnet in").control(
             Switch::new("agents-tailnet")
                 .checked(settings.agents.tailnet)
@@ -1368,6 +1431,7 @@ impl SettingsView {
                             true => "On 127.0.0.1, and on this Mac's tailnet address for the machines let in below",
                         })
                         .control(div().w(px(96.)).child(Input::new(&self.agents_port).small())),
+                    token,
                 ],
                 cx,
             ),

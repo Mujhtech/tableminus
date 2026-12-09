@@ -1,6 +1,7 @@
 //! Adding the server to agents' own settings: where each agent on this Mac
 //! keeps its MCP servers, and adding, updating or removing TableMinus
-//! there. Everything else in those files stays as it was, in its order.
+//! there, with the server's token when it asks for one. Everything else in
+//! those files stays as it was, in its order.
 
 use std::{
     fs,
@@ -34,8 +35,9 @@ pub enum Status {
     /// Installed, without TableMinus among its servers.
     Missing,
     /// TableMinus is among its servers, at `url` (empty when the entry has
-    /// none: one written by hand some other way).
-    Added { url: String },
+    /// none: one written by hand some other way), sending `token` when its
+    /// entry has an `Authorization: Bearer` header.
+    Added { url: String, token: Option<String> },
     /// Its settings can't be read or changed here: why.
     Unreadable(String),
 }
@@ -100,7 +102,7 @@ impl Client {
     }
 
     /// The key of its servers in a JSON settings file, and the field of an
-    /// entry that holds the URL.
+    /// entry that holds the URL. Each of these takes `headers` beside it.
     fn json_keys(self) -> Option<(&'static str, &'static str)> {
         match self {
             Client::ClaudeCode | Client::Cursor | Client::Copilot => Some(("mcpServers", "url")),
@@ -111,7 +113,7 @@ impl Client {
         }
     }
 
-    /// Its entry for a server at `url`.
+    /// Its entry for a server at `url`, without headers.
     fn json_entry(self, url: &str) -> Value {
         match self {
             Client::ClaudeCode | Client::Copilot => json!({ "type": "http", "url": url }),
@@ -124,13 +126,22 @@ impl Client {
     }
 
     /// What to add to its settings by hand.
-    pub fn snippet(self, url: &str) -> String {
+    pub fn snippet(self, url: &str, token: Option<&str>) -> String {
         match self.json_keys() {
             Some((key, _)) => {
-                let snippet = json!({ key: { NAME: self.json_entry(url) } });
+                let mut entry = self.json_entry(url);
+                if let Some(token) = token {
+                    entry["headers"] = json!({ AUTHORIZATION: format!("Bearer {token}") });
+                }
+                let snippet = json!({ key: { NAME: entry } });
                 serde_json::to_string_pretty(&snippet).unwrap_or_default()
             }
-            None => format!("[mcp_servers.{NAME}]\nurl = \"{url}\"\n"),
+            None => {
+                let headers = token
+                    .map(|token| format!("http_headers = {{ \"{AUTHORIZATION}\" = \"Bearer {token}\" }}\n"))
+                    .unwrap_or_default();
+                format!("[mcp_servers.{NAME}]\nurl = \"{url}\"\n{headers}")
+            }
         }
     }
 
@@ -141,35 +152,47 @@ impl Client {
             Err(err) if err.kind() == ErrorKind::NotFound => return missing(),
             Err(err) => return Status::Unreadable(err.to_string()),
         };
-        match self.read_url(&text) {
-            Ok(Some(url)) => Status::Added { url },
+        match self.read_entry(&text) {
+            Ok(Some((url, token))) => Status::Added { url, token },
             Ok(None) => missing(),
             // The reason alone, without the parser's position.
             Err(err) => Status::Unreadable(err.to_string()),
         }
     }
 
-    /// TableMinus's URL in settings `text`, if it is there.
-    fn read_url(self, text: &str) -> Result<Option<String>> {
+    /// TableMinus's URL in settings `text`, and the token its entry sends,
+    /// if it is there.
+    fn read_entry(self, text: &str) -> Result<Option<(String, Option<String>)>> {
         let url = |entry: Option<&str>| entry.unwrap_or_default().to_string();
         match self.json_keys() {
             Some((key, field)) => {
                 let settings = parse_json(text)?;
                 Ok(settings.get(key).and_then(|servers| servers.get(NAME)).map(|entry| {
-                    url(entry.get(field).and_then(Value::as_str))
+                    let headers = entry.get("headers").and_then(Value::as_object);
+                    let authorization = headers
+                        .and_then(|headers| headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(AUTHORIZATION)))
+                        .and_then(|(_, value)| value.as_str());
+                    (url(entry.get(field).and_then(Value::as_str)), authorization.and_then(bearer_token))
                 }))
             }
             None => {
                 let settings = parse_toml(text)?;
                 let entry = settings.get("mcp_servers").and_then(|servers| servers.get(NAME));
-                Ok(entry.map(|entry| url(entry.get("url").and_then(|url| url.as_str()))))
+                Ok(entry.map(|entry| {
+                    let headers = entry.get("http_headers").and_then(|headers| headers.as_table_like());
+                    let authorization = headers
+                        .and_then(|headers| headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(AUTHORIZATION)))
+                        .and_then(|(_, value)| value.as_str());
+                    (url(entry.get("url").and_then(|url| url.as_str())), authorization.and_then(bearer_token))
+                }))
             }
         }
     }
 
-    /// Add TableMinus at `url` to its servers, or point its entry there.
-    /// The entry's other fields stay.
-    pub fn add(self, home: &Path, url: &str) -> Result<()> {
+    /// Add TableMinus at `url` to its servers, or point its entry there,
+    /// sending `token` (or no longer sending one). The entry's other fields
+    /// and headers stay.
+    pub fn add(self, home: &Path, url: &str, token: Option<&str>) -> Result<()> {
         self.edit(home, |text| match self.json_keys() {
             Some((key, _)) => {
                 let mut settings = parse_json(text)?;
@@ -182,6 +205,18 @@ impl Client {
                 match entry.as_object_mut() {
                     Some(entry) => entry.extend(fields),
                     None => *entry = Value::Object(fields),
+                }
+                let entry = entry.as_object_mut().expect("an object");
+                let mut headers = match entry.shift_remove("headers") {
+                    Some(Value::Object(headers)) => headers,
+                    _ => serde_json::Map::new(),
+                };
+                headers.retain(|name, _| !name.eq_ignore_ascii_case(AUTHORIZATION));
+                if let Some(token) = token {
+                    headers.insert(AUTHORIZATION.into(), format!("Bearer {token}").into());
+                }
+                if !headers.is_empty() {
+                    entry.insert("headers".into(), Value::Object(headers));
                 }
                 write_json(&settings)
             }
@@ -205,6 +240,25 @@ impl Client {
                 });
                 let entry = entry.as_table_mut().context("its tableminus entry isn't a table")?;
                 entry.insert("url", toml_edit::value(url));
+                let mut headers = match entry.remove("http_headers") {
+                    Some(item) => item.into_value().ok().and_then(|value| value.as_inline_table().cloned()),
+                    None => None,
+                }
+                .unwrap_or_default();
+                let named: Vec<String> = headers
+                    .iter()
+                    .map(|(name, _)| name.to_string())
+                    .filter(|name| name.eq_ignore_ascii_case(AUTHORIZATION))
+                    .collect();
+                for name in named {
+                    headers.remove(&name);
+                }
+                if let Some(token) = token {
+                    headers.insert(AUTHORIZATION, format!("Bearer {token}").into());
+                }
+                if !headers.is_empty() {
+                    entry.insert("http_headers", toml_edit::value(headers));
+                }
                 Ok(settings.to_string())
             }
         })
@@ -242,6 +296,15 @@ impl Client {
         let text = change(&text)?;
         write_replacing(&path, &text).with_context(|| format!("writing {}", path.display()))
     }
+}
+
+/// The header an entry sends its token in.
+const AUTHORIZATION: &str = "Authorization";
+
+/// The token of an `Authorization` header's `Bearer TOKEN`.
+fn bearer_token(authorization: &str) -> Option<String> {
+    let (scheme, token) = authorization.trim().split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim().to_string()).filter(|token| !token.is_empty())
 }
 
 fn parse_json(text: &str) -> Result<Value> {
@@ -295,8 +358,8 @@ mod tests {
     fn each_agent_gets_its_own_shape_of_entry() {
         let home = home("shapes");
         for client in Client::ALL {
-            client.add(&home, URL).unwrap();
-            assert_eq!(client.status(&home), Status::Added { url: URL.into() }, "{client:?}");
+            client.add(&home, URL, None).unwrap();
+            assert_eq!(client.status(&home), Status::Added { url: URL.into(), token: None }, "{client:?}");
         }
         let read = |client: Client| fs::read_to_string(client.config_path(&home)).unwrap();
         let json = |client: Client| serde_json::from_str::<Value>(&read(client)).unwrap();
@@ -315,7 +378,7 @@ mod tests {
         let path = Client::ClaudeCode.config_path(&home);
         let before = r#"{"numStartups": 7, "mcpServers": {"other": {"command": "x"}}, "projects": {"/a": {}}}"#;
         fs::write(&path, before).unwrap();
-        Client::ClaudeCode.add(&home, URL).unwrap();
+        Client::ClaudeCode.add(&home, URL, None).unwrap();
         let after: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let keys: Vec<&String> = after.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["numStartups", "mcpServers", "projects"]);
@@ -326,7 +389,7 @@ mod tests {
         let mut edited = after.clone();
         edited["mcpServers"][NAME]["headers"] = json!({ "X": "1" });
         fs::write(&path, edited.to_string()).unwrap();
-        Client::ClaudeCode.add(&home, "http://127.0.0.1:1/mcp").unwrap();
+        Client::ClaudeCode.add(&home, "http://127.0.0.1:1/mcp", None).unwrap();
         let after: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(after["mcpServers"][NAME]["url"], "http://127.0.0.1:1/mcp");
         assert_eq!(after["mcpServers"][NAME]["headers"], json!({ "X": "1" }));
@@ -339,13 +402,45 @@ mod tests {
     }
 
     #[test]
+    fn a_token_goes_in_each_agents_headers_and_out_again() {
+        let home = home("token");
+        let token = "tm_0123abcd";
+        for client in Client::ALL {
+            client.add(&home, URL, Some(token)).unwrap();
+            let added = Status::Added { url: URL.into(), token: Some(token.into()) };
+            assert_eq!(client.status(&home), added, "{client:?}");
+        }
+        let read = |client: Client| fs::read_to_string(client.config_path(&home)).unwrap();
+        let json = |client: Client| serde_json::from_str::<Value>(&read(client)).unwrap();
+        let headers = json!({ "Authorization": format!("Bearer {token}") });
+        assert_eq!(json(Client::ClaudeCode)["mcpServers"][NAME], json!({ "type": "http", "url": URL, "headers": headers }));
+        assert_eq!(json(Client::Windsurf)["mcpServers"][NAME], json!({ "serverUrl": URL, "headers": headers }));
+        assert_eq!(json(Client::Gemini)["mcpServers"][NAME], json!({ "httpUrl": URL, "headers": headers }));
+        let codex = format!("[mcp_servers.{NAME}]\nurl = \"{URL}\"\nhttp_headers = {{ Authorization = \"Bearer {token}\" }}\n");
+        assert_eq!(read(Client::Codex), codex);
+        assert_eq!(Client::Codex.snippet(URL, Some(token)).replace("\"Authorization\"", "Authorization"), codex);
+
+        // A header of its own stays; the token goes once there is none.
+        let path = Client::Cursor.config_path(&home);
+        let mut edited = json(Client::Cursor);
+        edited["mcpServers"][NAME]["headers"]["X-Team"] = json!("db");
+        fs::write(&path, edited.to_string()).unwrap();
+        Client::Cursor.add(&home, URL, None).unwrap();
+        assert_eq!(json(Client::Cursor)["mcpServers"][NAME], json!({ "url": URL, "headers": { "X-Team": "db" } }));
+        assert_eq!(Client::Cursor.status(&home), Status::Added { url: URL.into(), token: None });
+        Client::Codex.add(&home, URL, None).unwrap();
+        assert_eq!(read(Client::Codex), format!("[mcp_servers.{NAME}]\nurl = \"{URL}\"\n"));
+        fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
     fn a_toml_file_keeps_its_comments_and_tables() {
         let home = home("toml");
         let path = Client::Codex.config_path(&home);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let before = "# mine\nmodel = \"o4\"\n\n[mcp_servers.other]\ncommand = \"x\"\n";
         fs::write(&path, before).unwrap();
-        Client::Codex.add(&home, URL).unwrap();
+        Client::Codex.add(&home, URL, None).unwrap();
         let after = fs::read_to_string(&path).unwrap();
         assert!(after.starts_with(before), "{after}");
         assert!(after.ends_with(&format!("[mcp_servers.{NAME}]\nurl = \"{URL}\"\n")), "{after}");
@@ -362,7 +457,7 @@ mod tests {
         let before = "{\n  // mine\n  \"theme\": \"x\"\n}\n";
         fs::write(&path, before).unwrap();
         assert!(matches!(Client::Gemini.status(&home), Status::Unreadable(_)));
-        assert!(Client::Gemini.add(&home, URL).is_err());
+        assert!(Client::Gemini.add(&home, URL, None).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
         fs::remove_dir_all(&home).ok();
     }

@@ -4,7 +4,8 @@
 //!
 //! It listens on 127.0.0.1, and, when asked, on this machine's tailnet
 //! address too ([`Tailnet`]), where each request's sender is looked up and
-//! turned away unless the app lets them in.
+//! turned away unless the app lets them in. With a token, every request on
+//! either must carry it as `Authorization: Bearer TOKEN`.
 
 use std::{
     collections::HashMap,
@@ -78,6 +79,8 @@ pub(crate) struct State {
     port: u16,
     /// Who was at each tailnet address, and when that was asked.
     seen: Mutex<HashMap<IpAddr, (Instant, Result<String, String>)>>,
+    /// The token every request must carry, when there is one.
+    token: Option<String>,
 }
 
 impl State {
@@ -115,12 +118,14 @@ impl Server {
     /// Listen on 127.0.0.1:`port` (0: any free port). Each request is
     /// answered on a thread of its own, so a slow query holds up no one.
     pub fn start(port: u16, host: Arc<dyn Host>) -> Result<Server> {
-        Server::start_on(port, host, None)
+        Server::start_on(port, host, None, None)
     }
 
     /// [`start`](Self::start), and listen on `tailnet`'s address too, on
-    /// the same port, for agents on the user's other machines.
-    pub fn start_on(port: u16, host: Arc<dyn Host>, tailnet: Option<Tailnet>) -> Result<Server> {
+    /// the same port, for agents on the user's other machines. With a
+    /// `token` (see [`new_token`]), a request without it is turned away
+    /// (401), on either address.
+    pub fn start_on(port: u16, host: Arc<dyn Host>, tailnet: Option<Tailnet>, token: Option<String>) -> Result<Server> {
         let http = bind("127.0.0.1".parse().expect("an address"), port)?;
         let port = http.server_addr().to_ip().map(|addr| addr.port()).unwrap_or(port);
         let far = match &tailnet {
@@ -134,6 +139,7 @@ impl Server {
             next_call: AtomicU64::new(1),
             port,
             seen: Mutex::default(),
+            token: token.filter(|token| !token.is_empty()),
         });
         let far_name = tailnet.as_ref().map(|t| t.names.first().cloned().unwrap_or_else(|| t.address.to_string()));
         let far = match (far, tailnet) {
@@ -264,6 +270,13 @@ fn reply_to(state: &State, request: &mut tiny_http::Request, door: &Door) -> Rep
             }
         }
     };
+    // Whoever may connect, with a token only the agents given it may.
+    if let Some(token) = &state.token
+        && !header("authorization").and_then(bearer).is_some_and(|given| same(given, token))
+    {
+        return Reply::text(401, "Unauthorized: send TableMinus's token as Authorization: Bearer TOKEN")
+            .header("WWW-Authenticate", "Bearer realm=\"TableMinus\"");
+    }
     let path = request.url().split('?').next().unwrap_or_default();
     if path.trim_end_matches('/') != PATH {
         return Reply::text(404, "Not found: the MCP endpoint is /mcp");
@@ -420,6 +433,25 @@ fn session_id() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A token for [`Server::start_on`]: `tm_` and 256 random bits as hex.
+/// `None` when the system has no randomness to give.
+pub fn new_token() -> Option<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(format!("tm_{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+}
+
+/// The credentials of an `Authorization: Bearer …` header.
+fn bearer(authorization: &str) -> Option<&str> {
+    let (scheme, token) = authorization.trim().split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+}
+
+/// Whether two tokens are the same, taking as long whichever byte differs.
+fn same(given: &str, token: &str) -> bool {
+    given.len() == token.len() && given.bytes().zip(token.bytes()).fold(0, |differ, (a, b)| differ | (a ^ b)) == 0
+}
+
 /// Split `name:port`, minding `[::1]:port`.
 fn split_port(authority: &str) -> (&str, Option<&str>) {
     if authority.starts_with('[') {
@@ -484,6 +516,20 @@ mod tests {
         assert!(!local_origin("null"));
         assert!(!local_origin("https://evil.example"));
         assert!(!local_origin("http://localhost.evil.example"));
+    }
+
+    #[test]
+    fn a_token_is_read_from_a_bearer_header() {
+        assert_eq!(bearer("Bearer tm_abc"), Some("tm_abc"));
+        assert_eq!(bearer("bearer  tm_abc "), Some("tm_abc"));
+        assert_eq!(bearer("Basic dXNlcjpwdw=="), None);
+        assert_eq!(bearer("tm_abc"), None);
+        assert!(same("tm_abc", "tm_abc"));
+        assert!(!same("tm_abd", "tm_abc"));
+        assert!(!same("tm_ab", "tm_abc"));
+        let token = new_token().unwrap();
+        assert!(token.starts_with("tm_") && token.len() == 67);
+        assert_ne!(new_token().unwrap(), token);
     }
 
     #[test]

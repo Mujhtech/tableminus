@@ -507,10 +507,11 @@ fn start(wanted: AgentSettings, tailnet: Option<Result<tm_mcp::Tailnet, String>>
     }
     agents.server = None;
     let (port, host) = (wanted.port, agents.host.clone());
+    let token = wanted.required_token().map(String::from);
     let (mut error, mut tailnet_error) = (None, None);
     let started = match tailnet {
-        Some(Ok(tailnet)) => tm_mcp::Server::start_on(port, host.clone(), Some(tailnet)).or_else(|err| {
-            let fallback = tm_mcp::Server::start(port, host);
+        Some(Ok(tailnet)) => tm_mcp::Server::start_on(port, host.clone(), Some(tailnet), token.clone()).or_else(|err| {
+            let fallback = tm_mcp::Server::start_on(port, host, None, token);
             if fallback.is_ok() {
                 tailnet_error = Some(format!("{err:#}"));
             }
@@ -518,9 +519,9 @@ fn start(wanted: AgentSettings, tailnet: Option<Result<tm_mcp::Tailnet, String>>
         }),
         Some(Err(err)) => {
             tailnet_error = Some(err);
-            tm_mcp::Server::start(port, host)
+            tm_mcp::Server::start_on(port, host, None, token)
         }
-        None => tm_mcp::Server::start(port, host),
+        None => tm_mcp::Server::start_on(port, host, None, token),
     };
     match started {
         // Kept as asked only when all of it listens: the next change tries
