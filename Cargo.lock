@@ -9442,6 +9442,7 @@ dependencies = [
  "tm-driver-clickhouse",
  "tm-driver-d1",
  "tm-driver-duckdb",
+ "tm-driver-elasticsearch",
  "tm-driver-libsql",
  "tm-driver-mongo",
  "tm-driver-mysql",
@@ -9539,6 +9540,18 @@ dependencies = [
  "anyhow",
  "duckdb",
  "tm-core",
+ "tm-sql",
+]
+
+[[package]]
+name = "tm-driver-elasticsearch"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "serde_json",
+ "tm-core",
+ "tm-http",
  "tm-sql",
 ]
 

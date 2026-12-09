@@ -63,13 +63,66 @@ impl Default for Http {
 
 impl Http {
     pub fn new() -> Self {
+        Self::with_tls(None, true).expect("the default TLS setup")
+    }
+
+    /// A client that trusts the certificate authority in `root_pem` (a
+    /// server's own, such as Elasticsearch's self-signed one) instead of the
+    /// usual ones, or, without `verify`, any certificate at all.
+    pub fn with_tls(root_pem: Option<&[u8]>, verify: bool) -> Result<Self> {
+        let mut tls = ureq::tls::TlsConfig::builder().disable_verification(!verify);
+        if let Some(pem) = root_pem {
+            let root = ureq::tls::Certificate::from_pem(pem).context("reading the CA file")?;
+            tls = tls.root_certs(ureq::tls::RootCerts::new_with_certs(&[root]));
+        }
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(600)))
             .user_agent("TableMinus")
+            .tls_config(tls.build())
             .build()
             .into();
-        Self { agent }
+        Ok(Self { agent })
+    }
+
+    /// A request of any `method`, with `body` (JSON unless `headers` say
+    /// otherwise) when there is one. A GET with a body, which some APIs
+    /// take, goes out with it.
+    pub fn send(&self, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>) -> Result<Response> {
+        let what = || format!("{method} {}", host(url));
+        let typed = headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+        macro_rules! go {
+            ($request:expr) => {{
+                let mut request = $request;
+                for (name, value) in headers {
+                    request = request.header(*name, *value);
+                }
+                if body.is_some() && !typed {
+                    request = request.header("Content-Type", "application/json");
+                }
+                read(request.send(body.unwrap_or_default()).with_context(what)?)
+            }};
+        }
+        macro_rules! bare {
+            ($request:expr) => {{
+                let mut request = $request;
+                for (name, value) in headers {
+                    request = request.header(*name, *value);
+                }
+                read(request.call().with_context(what)?)
+            }};
+        }
+        match (method.to_ascii_uppercase().as_str(), body) {
+            ("POST", _) => go!(self.agent.post(url)),
+            ("PUT", _) => go!(self.agent.put(url)),
+            ("PATCH", _) => go!(self.agent.patch(url)),
+            ("GET", Some(_)) => go!(self.agent.get(url).force_send_body()),
+            ("DELETE", Some(_)) => go!(self.agent.delete(url).force_send_body()),
+            ("GET", None) => bare!(self.agent.get(url)),
+            ("DELETE", None) => bare!(self.agent.delete(url)),
+            ("HEAD", _) => bare!(self.agent.head(url)),
+            (other, _) => anyhow::bail!("unknown HTTP method {other}"),
+        }
     }
 
     pub fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<Response> {
@@ -193,6 +246,26 @@ mod tests {
         let requests = server.requests();
         assert_eq!((requests[0].method.as_str(), requests[0].url.as_str()), ("POST", "/x?a=1"));
         assert_eq!(encode("a b/é"), "a%20b%2F%C3%A9");
+    }
+
+    #[test]
+    fn sends_any_method_with_or_without_a_body() {
+        let server = mock::Server::start(|request| (200, format!("{{\"got\": {:?}}}", request.body)));
+        let http = Http::new();
+        let url = format!("{}/idx/_search", server.url());
+        assert!(http.send("get", &url, &[], Some("{\"size\": 1}")).unwrap().ok());
+        http.send("PUT", &url, &[("Content-Type", "application/x-ndjson")], Some("{}\n")).unwrap();
+        http.send("DELETE", &url, &[], None).unwrap();
+        assert!(http.send("BREW", &url, &[], None).is_err());
+        let seen: Vec<_> = server
+            .requests()
+            .iter()
+            .map(|r| (r.method.clone(), r.body.clone(), r.header("content-type").map(String::from)))
+            .collect();
+        assert_eq!(seen[0], ("GET".into(), "{\"size\": 1}".into(), Some("application/json".into())));
+        assert_eq!(seen[1], ("PUT".into(), "{}\n".into(), Some("application/x-ndjson".into())));
+        assert_eq!(seen[2], ("DELETE".into(), String::new(), None));
+        assert!(Http::with_tls(Some(b"not a certificate"), true).is_err());
     }
 
     #[test]

@@ -61,6 +61,7 @@ pub fn driver_color(driver: Driver, _: &App) -> Hsla {
         Driver::Greenplum => 0x2e7d43,
         Driver::SingleStore => 0x8a1fd1,
         Driver::Libsql => 0x14857a,
+        Driver::Elasticsearch => 0x00799d,
     })
     .into()
 }
@@ -236,6 +237,7 @@ fn engine_aliases(driver: Driver) -> &'static str {
         Driver::Greenplum => "gp cloudberry",
         Driver::SingleStore => "memsql",
         Driver::Libsql => "turso sqld",
+        Driver::Elasticsearch => "opensearch elastic kibana search",
         Driver::SqlServer => "mssql azure",
         Driver::Mongo => "atlas",
         Driver::BigQuery => "google gcp",
@@ -1744,6 +1746,9 @@ impl ConnectionsView {
                 Some("A cluster's or Serverless workgroup's endpoint, on port 5439, as a database user.")
             }
             Driver::Libsql => Some("Turso's database URL with a token, or a local `turso dev` (no token)."),
+            Driver::Elasticsearch => Some(
+                "Query tabs run SQL, or requests as in Dev Tools: GET /orders/_search, its JSON body below.",
+            ),
             _ => None,
         };
 

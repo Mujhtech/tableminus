@@ -32,6 +32,8 @@ pub enum Driver {
     SingleStore,
     /// libSQL: Turso, or a `sqld` server, over HTTP.
     Libsql,
+    /// Elasticsearch or OpenSearch, over its REST API.
+    Elasticsearch,
 }
 
 /// Where a connection setting is kept in [`ConnectionConfig`].
@@ -127,7 +129,7 @@ const MYSQL_SSL: &[(&str, &str)] =
 const ENCRYPT: &[(&str, &str)] = &[("on", "On"), ("off", "Off"), ("required", "Required")];
 
 impl Driver {
-    pub const ALL: [Driver; 19] = [
+    pub const ALL: [Driver; 20] = [
         Driver::Sqlite,
         Driver::Postgres,
         Driver::Mysql,
@@ -145,6 +147,7 @@ impl Driver {
         Driver::Redis,
         Driver::Valkey,
         Driver::Mongo,
+        Driver::Elasticsearch,
         Driver::SqlServer,
         Driver::Oracle,
     ];
@@ -170,6 +173,7 @@ impl Driver {
             Driver::Greenplum => "Greenplum",
             Driver::SingleStore => "SingleStore",
             Driver::Libsql => "libSQL",
+            Driver::Elasticsearch => "Elasticsearch",
         }
     }
 
@@ -195,6 +199,7 @@ impl Driver {
             Driver::Greenplum => "GP",
             Driver::SingleStore => "S2",
             Driver::Libsql => "LS",
+            Driver::Elasticsearch => "ES",
         }
     }
 
@@ -212,6 +217,7 @@ impl Driver {
             Driver::Mongo => 27017,
             Driver::SqlServer => 1433,
             Driver::Oracle => 1521,
+            Driver::Elasticsearch => 9200,
         }
     }
 
@@ -221,6 +227,7 @@ impl Driver {
             Driver::Mysql | Driver::Cockroach | Driver::SingleStore => "root",
             Driver::Redshift => "awsuser",
             Driver::Greenplum => "gpadmin",
+            Driver::Elasticsearch => "elastic",
             Driver::ClickHouse => "default",
             Driver::SqlServer => "sa",
             Driver::Oracle => "system",
@@ -247,7 +254,21 @@ impl Driver {
                 | Driver::Mongo
                 | Driver::Redshift
                 | Driver::SingleStore
+                | Driver::Elasticsearch
         )
+    }
+
+    /// Whether the server lists its sessions as its dialect's engine does,
+    /// for the Processes tab: Redshift's catalog and Elasticsearch's SQL
+    /// don't.
+    pub fn lists_processes(self) -> bool {
+        !matches!(self, Driver::Redshift | Driver::Elasticsearch)
+    }
+
+    /// Whether a backup in SQL (and a restore from one) works here: not
+    /// where SQL only reads.
+    pub fn backs_up_in_sql(self) -> bool {
+        !matches!(self, Driver::Elasticsearch)
     }
 
     /// Engines reached over HTTPS APIs rather than a host and port (so no
@@ -259,7 +280,10 @@ impl Driver {
     pub fn dialect(self) -> Dialect {
         match self {
             Driver::Sqlite | Driver::D1 | Driver::Libsql => Dialect::Sqlite,
-            Driver::Postgres | Driver::Cockroach | Driver::Redshift | Driver::Greenplum => Dialect::Postgres,
+            // Elasticsearch's SQL quotes as PostgreSQL does.
+            Driver::Postgres | Driver::Cockroach | Driver::Redshift | Driver::Greenplum | Driver::Elasticsearch => {
+                Dialect::Postgres
+            }
             Driver::Mysql | Driver::SingleStore => Dialect::Mysql,
             Driver::DuckDb => Dialect::DuckDb,
             Driver::ClickHouse => Dialect::ClickHouse,
@@ -391,6 +415,15 @@ impl Driver {
                 spec(Option("account_id"), "Account ID", "Cloudflare account ID"),
                 spec(Database, "Database ID", "D1 database UUID"),
                 spec(Password, "API token", "Token with D1 read/write permission"),
+            ],
+            Driver::Elasticsearch => vec![
+                spec(Host, "Host", "127.0.0.1 or https://… (Elastic Cloud)"),
+                spec(Port, "Port", ""),
+                spec(User, "User", "elastic (empty: an API key below)"),
+                spec(Password, "Password", "Password, or an API key"),
+                spec(Flag("tls"), "Use HTTPS", ""),
+                ca("Optional CA certificate (.crt), such as http_ca.crt"),
+                spec(Flag("trust_cert"), "Trust server certificate", "").advanced(),
             ],
             Driver::Libsql => vec![
                 spec(Host, "URL", "libsql://db-org.turso.io or http://127.0.0.1:8080"),
@@ -608,6 +641,7 @@ impl ConnectionConfig {
             "mysql" | "mariadb" => Driver::Mysql,
             "singlestore" | "memsql" => Driver::SingleStore,
             "libsql" => Driver::Libsql,
+            "elasticsearch" | "opensearch" | "es" => Driver::Elasticsearch,
             "sqlite" | "sqlite3" | "file" => Driver::Sqlite,
             "duckdb" => Driver::DuckDb,
             "clickhouse" | "clickhouses" => Driver::ClickHouse,

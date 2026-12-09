@@ -1450,6 +1450,11 @@ impl Workspace {
     }
 
     fn backup(&mut self, tables: Option<Vec<TableInfo>>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.config.driver.backs_up_in_sql() {
+            let name = self.config.driver.label();
+            window.push_toast(Toast::info(format!("{name} isn't backed up as SQL: use its own snapshots")), cx);
+            return;
+        }
         let tables = tables.unwrap_or_else(|| self.tables.clone());
         backup::open_backup(self.config.clone(), self.db.clone(), tables, window, cx);
     }
@@ -1460,6 +1465,11 @@ impl Workspace {
 
     /// Restore from `path`, or from a file the user picks.
     fn restore_from(&mut self, path: Option<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.config.driver.backs_up_in_sql() {
+            let name = self.config.driver.label();
+            window.push_toast(Toast::info(format!("{name} isn't restored from SQL: use its own snapshots")), cx);
+            return;
+        }
         // A restore writes: safe mode's password comes before it.
         let guard = Guard::new(&self.config);
         match guard.ask(true, cx) {
@@ -1872,7 +1882,7 @@ impl Workspace {
 
     /// The server's process list, in one tab.
     fn open_processes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if tm_schema::process_list(self.db.dialect()).is_none() {
+        if tm_schema::process_list(self.db.dialect()).is_none() || !self.config.driver.lists_processes() {
             let name = self.config.driver.label();
             window.push_toast(Toast::info(format!("{name} has no process list to show")), cx);
             return;

@@ -8,7 +8,7 @@ license.workspace = true
 # One feature per driver, all on by default. Turning one off (for a faster
 # build without DuckDB's C++, say) makes connecting with it an error.
 [features]
-default = ["sqlite", "postgres", "mysql", "duckdb", "clickhouse", "cassandra", "redis", "mongo", "d1", "libsql", "bigquery", "snowflake", "sqlserver", "oracle"]
+default = ["sqlite", "postgres", "mysql", "duckdb", "clickhouse", "cassandra", "redis", "mongo", "d1", "libsql", "elasticsearch", "bigquery", "snowflake", "sqlserver", "oracle"]
 sqlite = ["dep:tm-driver-sqlite"]
 postgres = ["dep:tm-driver-postgres"]
 mysql = ["dep:tm-driver-mysql"]
@@ -19,6 +19,7 @@ redis = ["dep:tm-driver-redis"]
 mongo = ["dep:tm-driver-mongo"]
 d1 = ["dep:tm-driver-d1"]
 libsql = ["dep:tm-driver-libsql"]
+elasticsearch = ["dep:tm-driver-elasticsearch"]
 bigquery = ["dep:tm-driver-bigquery"]
 snowflake = ["dep:tm-driver-snowflake"]
 sqlserver = ["dep:tm-driver-sqlserver"]
@@ -32,6 +33,7 @@ tm-driver-cassandra = { workspace = true, optional = true }
 tm-driver-clickhouse = { workspace = true, optional = true }
 tm-driver-d1 = { workspace = true, optional = true }
 tm-driver-duckdb = { workspace = true, optional = true }
+tm-driver-elasticsearch = { workspace = true, optional = true }
 tm-driver-libsql = { workspace = true, optional = true }
 tm-driver-mongo = { workspace = true, optional = true }
 tm-driver-mysql = { workspace = true, optional = true }
