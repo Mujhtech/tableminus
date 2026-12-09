@@ -701,7 +701,15 @@ impl ConnectionsView {
     }
 
     fn save_form(&mut self, cx: &mut Context<Self>) -> Option<ConnectionConfig> {
-        let config = self.form_config(cx)?;
+        let mut config = self.form_config(cx)?;
+        // A new connection: an id of its own, or it takes the place of the
+        // last one saved without.
+        if config.id == 0 {
+            config.id = tm_store::new_id();
+            while self.connections.iter().any(|c| c.id == config.id) {
+                config.id += 1;
+            }
+        }
         match self.connections.iter_mut().find(|c| c.id == config.id) {
             Some(existing) => *existing = config.clone(),
             None => self.connections.push(config.clone()),

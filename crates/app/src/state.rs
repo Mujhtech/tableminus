@@ -25,6 +25,9 @@ impl Global for AppState {}
 impl AppState {
     pub fn init(cx: &mut App) {
         let store = Arc::new(Store::open_default());
+        if let Err(err) = store.repair_connection_ids() {
+            eprintln!("could not give saved connections their own ids: {err:#}");
+        }
         let settings = store.settings();
         apply_connections(&settings);
         cx.set_global(AppState { store, settings, connections: 0 });

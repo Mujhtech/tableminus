@@ -743,6 +743,73 @@ impl Store {
         write_json_at(&file, &on_disk)
     }
 
+    /// Give each of this Mac's connections an id of its own. The connection
+    /// form once saved new ones without an id (0), so a second new one took
+    /// the first's place, and lists keep one connection per id. Their
+    /// passwords move to their new ids. Returns how many got one.
+    pub fn repair_connection_ids(&self) -> Result<usize> {
+        let mut seen = HashSet::new();
+        let on_disk: Vec<ConnectionConfig> = read_json_at(&self.connections_file(None));
+        if on_disk.iter().all(|c| c.id != 0 && seen.insert(c.id)) {
+            return Ok(0);
+        }
+        let mut connections = self.connections_in(None);
+        let mut taken: HashSet<u64> = self.connection_list().iter().map(|c| c.id).collect();
+        let mut seen = HashSet::new();
+        let mut repaired = 0;
+        // Where the one connection without an id had its history, its
+        // favorites and its chats: they're its own.
+        let without: Vec<String> = connections.iter().filter(|c| c.id == 0).map(|c| format!("file:{}", c.path)).collect();
+        let mut moved_to = None;
+        for connection in &mut connections {
+            if connection.id != 0 && seen.insert(connection.id) {
+                continue;
+            }
+            let was_without = connection.id == 0;
+            let mut id = new_id();
+            while taken.contains(&id) || id == 0 {
+                id += 1;
+            }
+            taken.insert(id);
+            seen.insert(id);
+            connection.id = id;
+            repaired += 1;
+            if was_without && without.len() == 1 {
+                moved_to = Some(id);
+            }
+        }
+        self.save_connections_in(None, &connections)?;
+        if let (Some(id), Some(chat_key)) = (moved_to, without.first()) {
+            self.move_connection_data(0, chat_key, id)?;
+        }
+        Ok(repaired)
+    }
+
+    /// Move the history, favorites and chats kept for connection `from`
+    /// (its chats under `from_chat_key`) to connection `to`.
+    fn move_connection_data(&self, from: u64, from_chat_key: &str, to: u64) -> Result<()> {
+        let mut history = self.all_history();
+        if history.iter().any(|entry| entry.connection_id == from) {
+            for entry in history.iter_mut().filter(|entry| entry.connection_id == from) {
+                entry.connection_id = to;
+            }
+            self.rewrite_history(&history)?;
+        }
+        let mut favorites: Vec<Favorite> = self.read_json(FAVORITES);
+        if favorites.iter().any(|f| f.connection_id == Some(from)) {
+            for favorite in favorites.iter_mut().filter(|f| f.connection_id == Some(from)) {
+                favorite.connection_id = Some(to);
+            }
+            self.write_json(FAVORITES, &favorites)?;
+        }
+        let chats = self.chats(from_chat_key);
+        if !chats.is_empty() {
+            self.write_chats(&to.to_string(), chats)?;
+            fs::remove_file(self.path(&keyed_file(CHATS, from_chat_key))).ok();
+        }
+        Ok(())
+    }
+
     /// Forget this Mac's saved connections `ids`, and their passwords.
     pub fn remove_connections(&self, ids: &[u64]) -> Result<()> {
         let file = self.connections_file(None);
@@ -1080,6 +1147,53 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::at(dir.path(), Box::new(MemorySecrets::default()));
         (dir, store)
+    }
+
+    #[test]
+    fn connections_saved_without_an_id_of_their_own_get_one() {
+        let (dir, store) = store();
+        let saved = |id, name: &str, password: &str| ConnectionConfig {
+            id,
+            name: name.into(),
+            password: password.into(),
+            ..Default::default()
+        };
+        store.save_connections(&[saved(7, "staging", "s1"), saved(0, "prod", "p1")]).unwrap();
+        // Written as the old form did: a second id 0, and a shared id.
+        let mut file: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(CONNECTIONS)).unwrap()).unwrap();
+        file.push(serde_json::json!({ "id": 0, "name": "sandbox", "driver": "Postgres" }));
+        file.push(serde_json::json!({ "id": 7, "name": "staging copy", "driver": "Postgres" }));
+        std::fs::write(dir.path().join(CONNECTIONS), serde_json::to_string(&file).unwrap()).unwrap();
+        assert_eq!(store.connection_list().len(), 2, "one per id");
+
+        assert_eq!(store.repair_connection_ids().unwrap(), 3);
+        let list = store.connection_list();
+        let names: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["staging", "prod", "sandbox", "staging copy"]);
+        assert!(list.iter().all(|c| c.id != 0));
+        let prod = list.iter().find(|c| c.name == "prod").unwrap().id;
+        assert_eq!(store.connection(prod).unwrap().password, "p1", "the password moved with it");
+        assert_eq!(store.connection(7).unwrap().password, "s1", "the first of an id keeps it");
+        assert_eq!(store.repair_connection_ids().unwrap(), 0, "nothing left to repair");
+    }
+
+    #[test]
+    fn the_one_connection_without_an_id_keeps_its_history_and_favorites() {
+        let (_dir, store) = store();
+        store.save_connections(&[ConnectionConfig { id: 0, name: "prod".into(), ..Default::default() }]).unwrap();
+        store.record_history(&HistoryEntry::now(0, "SELECT 1", 3, true)).unwrap();
+        store.record_history(&HistoryEntry::now(5, "SELECT 2", 3, true)).unwrap();
+        let favorite = |id, connection_id| Favorite { id, name: "f".into(), sql: "SELECT 3".into(), connection_id };
+        store.save_favorite(favorite(1, Some(0))).unwrap();
+        store.save_favorite(favorite(2, None)).unwrap();
+
+        assert_eq!(store.repair_connection_ids().unwrap(), 1);
+        let id = store.connection_list()[0].id;
+        let history: Vec<String> = store.history(id, 10).into_iter().map(|h| h.sql).collect();
+        assert_eq!(history, ["SELECT 1"]);
+        assert_eq!(store.history(0, 10).len(), 0);
+        assert_eq!(store.favorites(id).len(), 2, "its own and the global one");
     }
 
     #[test]
