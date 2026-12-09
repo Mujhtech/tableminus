@@ -45,7 +45,7 @@ export TM_TEST_SSH_TARGET=127.0.0.1:22                              # to an addr
 The same variables drive live tests of structure editing (`tm-schema`) and of
 dump-and-restore (`tm-dump`, Postgres and MySQL).
 
-The D1, BigQuery and Snowflake drivers are tested against a local mock of
+The D1, libSQL, BigQuery and Snowflake drivers are tested against a local mock of
 their APIs.
 
 Debug builds take a script in `TM_DEV`, to reach a screen for a screenshot
@@ -117,8 +117,8 @@ is sometimes skipped, so start with `wait`.
 
 - **Engines**: SQLite, PostgreSQL, MySQL/MariaDB, CockroachDB, Amazon
   Redshift, Greenplum, SingleStore, DuckDB, ClickHouse, Cassandra/ScyllaDB,
-  Redis, Valkey, MongoDB, Cloudflare D1, BigQuery, Snowflake, SQL Server,
-  Oracle. Redis query tabs run commands (one
+  Redis, Valkey, MongoDB, Cloudflare D1, libSQL/Turso, BigQuery, Snowflake,
+  SQL Server, Oracle. Redis query tabs run commands (one
   per line); MongoDB ones run `db.users.find({ age: { $gt: 30 } })`-style calls
 - **Connections**: tags with colours, groups, SSH tunnels (key, agent or
   password), TLS options, a Unix socket for PostgreSQL, MySQL and Redis,
@@ -263,7 +263,7 @@ crates/
   mcp/              the local MCP server agents use the connections through
   driver-sqlite/    driver-postgres/    driver-mysql/    driver-duckdb/
   driver-clickhouse/  driver-cassandra/  driver-redis/   driver-mongo/
-  driver-d1/        driver-bigquery/    driver-snowflake/
+  driver-d1/        driver-libsql/      driver-bigquery/  driver-snowflake/
   driver-sqlserver/ driver-oracle/
   connect/          tunnel + pick the driver
 ```

@@ -30,6 +30,8 @@ pub enum Driver {
     Greenplum,
     /// SingleStore, over the MySQL protocol.
     SingleStore,
+    /// libSQL: Turso, or a `sqld` server, over HTTP.
+    Libsql,
 }
 
 /// Where a connection setting is kept in [`ConnectionConfig`].
@@ -125,7 +127,7 @@ const MYSQL_SSL: &[(&str, &str)] =
 const ENCRYPT: &[(&str, &str)] = &[("on", "On"), ("off", "Off"), ("required", "Required")];
 
 impl Driver {
-    pub const ALL: [Driver; 18] = [
+    pub const ALL: [Driver; 19] = [
         Driver::Sqlite,
         Driver::Postgres,
         Driver::Mysql,
@@ -139,6 +141,7 @@ impl Driver {
         Driver::BigQuery,
         Driver::Snowflake,
         Driver::D1,
+        Driver::Libsql,
         Driver::Redis,
         Driver::Valkey,
         Driver::Mongo,
@@ -166,6 +169,7 @@ impl Driver {
             Driver::Redshift => "Redshift",
             Driver::Greenplum => "Greenplum",
             Driver::SingleStore => "SingleStore",
+            Driver::Libsql => "libSQL",
         }
     }
 
@@ -190,12 +194,13 @@ impl Driver {
             Driver::Redshift => "RS",
             Driver::Greenplum => "GP",
             Driver::SingleStore => "S2",
+            Driver::Libsql => "LS",
         }
     }
 
     pub fn default_port(self) -> u16 {
         match self {
-            Driver::Sqlite | Driver::DuckDb | Driver::BigQuery | Driver::D1 => 0,
+            Driver::Sqlite | Driver::DuckDb | Driver::BigQuery | Driver::D1 | Driver::Libsql => 0,
             Driver::Snowflake => 443,
             Driver::Postgres | Driver::Greenplum => 5432,
             Driver::Redshift => 5439,
@@ -248,12 +253,12 @@ impl Driver {
     /// Engines reached over HTTPS APIs rather than a host and port (so no
     /// SSH tunnel).
     pub fn is_cloud_api(self) -> bool {
-        matches!(self, Driver::BigQuery | Driver::Snowflake | Driver::D1)
+        matches!(self, Driver::BigQuery | Driver::Snowflake | Driver::D1 | Driver::Libsql)
     }
 
     pub fn dialect(self) -> Dialect {
         match self {
-            Driver::Sqlite | Driver::D1 => Dialect::Sqlite,
+            Driver::Sqlite | Driver::D1 | Driver::Libsql => Dialect::Sqlite,
             Driver::Postgres | Driver::Cockroach | Driver::Redshift | Driver::Greenplum => Dialect::Postgres,
             Driver::Mysql | Driver::SingleStore => Dialect::Mysql,
             Driver::DuckDb => Dialect::DuckDb,
@@ -386,6 +391,10 @@ impl Driver {
                 spec(Option("account_id"), "Account ID", "Cloudflare account ID"),
                 spec(Database, "Database ID", "D1 database UUID"),
                 spec(Password, "API token", "Token with D1 read/write permission"),
+            ],
+            Driver::Libsql => vec![
+                spec(Host, "URL", "libsql://db-org.turso.io or http://127.0.0.1:8080"),
+                spec(Password, "Auth token", "From `turso db tokens create` (empty: none)"),
             ],
         }
     }
@@ -550,6 +559,7 @@ impl ConnectionConfig {
                 return format!("{}@{}/{}", self.user, self.host, self.database);
             }
             Driver::D1 => return format!("D1 {}", self.database),
+            Driver::Libsql => return self.host.clone(),
             Driver::Mongo if !self.option("uri").is_empty() => {
                 return split_uri_credentials(self.option("uri")).0;
             }
@@ -597,6 +607,7 @@ impl ConnectionConfig {
             "greenplum" | "cloudberry" => Driver::Greenplum,
             "mysql" | "mariadb" => Driver::Mysql,
             "singlestore" | "memsql" => Driver::SingleStore,
+            "libsql" => Driver::Libsql,
             "sqlite" | "sqlite3" | "file" => Driver::Sqlite,
             "duckdb" => Driver::DuckDb,
             "clickhouse" | "clickhouses" => Driver::ClickHouse,
@@ -617,6 +628,16 @@ impl ConnectionConfig {
                 .next()
                 .unwrap_or(driver.label())
                 .to_string();
+            return Some(config);
+        }
+        if driver == Driver::Libsql {
+            // The URL is the address; a token in it goes to the keychain.
+            let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
+            let address = address.trim_end_matches('/');
+            config.host = format!("libsql://{address}");
+            config.name = address.split(['.', ':']).next().unwrap_or(address).to_string();
+            let token = query.split('&').find_map(|pair| pair.strip_prefix("authToken="));
+            config.password = token.map(percent_decode).unwrap_or_default();
             return Some(config);
         }
         if matches!(scheme.as_str(), "rediss" | "valkeys" | "clickhouses") {
@@ -835,6 +856,10 @@ mod tests {
 
         let gp = ConnectionConfig::from_url("greenplum://gpadmin@mdw/warehouse").unwrap();
         assert_eq!((gp.driver, gp.port, gp.driver.dialect()), (Driver::Greenplum, 5432, Dialect::Postgres));
+        let turso = ConnectionConfig::from_url("libsql://shop-acme.turso.io?authToken=ey.J9").unwrap();
+        assert_eq!((turso.driver, turso.host.as_str(), turso.name.as_str()), (Driver::Libsql, "libsql://shop-acme.turso.io", "shop-acme"));
+        assert_eq!((turso.password.as_str(), turso.subtitle()), ("ey.J9", "libsql://shop-acme.turso.io".to_string()));
+
         let s2 = ConnectionConfig::from_url("singlestore://admin:pw@svc-1.aws-virginia-6.svc.singlestore.com/db").unwrap();
         assert_eq!((s2.driver, s2.port, s2.driver.dialect()), (Driver::SingleStore, 3306, Dialect::Mysql));
     }

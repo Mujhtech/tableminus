@@ -60,6 +60,7 @@ pub fn driver_color(driver: Driver, _: &App) -> Hsla {
         Driver::Redshift => 0x6a3fd0,
         Driver::Greenplum => 0x2e7d43,
         Driver::SingleStore => 0x8a1fd1,
+        Driver::Libsql => 0x14857a,
     })
     .into()
 }
@@ -234,6 +235,7 @@ fn engine_aliases(driver: Driver) -> &'static str {
         Driver::Redshift => "aws amazon",
         Driver::Greenplum => "gp cloudberry",
         Driver::SingleStore => "memsql",
+        Driver::Libsql => "turso sqld",
         Driver::SqlServer => "mssql azure",
         Driver::Mongo => "atlas",
         Driver::BigQuery => "google gcp",
@@ -1741,6 +1743,7 @@ impl ConnectionsView {
             Driver::Redshift => {
                 Some("A cluster's or Serverless workgroup's endpoint, on port 5439, as a database user.")
             }
+            Driver::Libsql => Some("Turso's database URL with a token, or a local `turso dev` (no token)."),
             _ => None,
         };
 

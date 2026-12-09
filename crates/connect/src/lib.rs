@@ -210,6 +210,7 @@ fn open(config: &ConnectionConfig) -> Result<Arc<dyn Database>> {
         Driver::Redis | Driver::Valkey => driver!("redis", tm_driver_redis::Redis::connect(config)),
         Driver::Mongo => driver!("mongo", tm_driver_mongo::Mongo::connect(config)),
         Driver::D1 => driver!("d1", tm_driver_d1::D1::connect(config)),
+        Driver::Libsql => driver!("libsql", tm_driver_libsql::Libsql::connect(config)),
         Driver::BigQuery => driver!("bigquery", tm_driver_bigquery::BigQuery::connect(config)),
         Driver::Snowflake => driver!("snowflake", tm_driver_snowflake::Snowflake::connect(config)),
         Driver::SqlServer => driver!("sqlserver", tm_driver_sqlserver::SqlServer::connect(config)),
