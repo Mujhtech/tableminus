@@ -24,6 +24,8 @@ const COMMENT: usize = 5;
 
 pub struct ColumnEditor {
     pub grid: Entity<TableState<ResultGrid>>,
+    /// The grid drawn on its own (see [`super::grid::cached`]).
+    view: Entity<super::grid::GridView>,
     /// The columns as loaded, in grid order.
     original: Vec<ColumnDef>,
     /// Whether the engine keeps column comments, so the grid shows them.
@@ -101,6 +103,7 @@ impl ColumnEditor {
         Self {
             // A value picked from a menu is a change the owner shows.
             _subscriptions: vec![subscription, cx.observe(&grid, |_, _, cx| cx.notify())],
+            view: super::grid::GridView::new(grid.clone(), window, cx),
             grid,
             original: vec![],
             comments: tm_schema::has_column_comments(dialect),
@@ -140,13 +143,17 @@ impl ColumnEditor {
             grid.set_width(NULLABLE, 96.);
             grid.set_width(PRIMARY_KEY, 112.);
             state.refresh(cx);
+            cx.notify();
         });
         cx.notify();
     }
 
     /// Leave new rows untinted, where every row is new.
     pub fn quiet_new_rows(&mut self, cx: &mut Context<Self>) {
-        self.grid.update(cx, |state, _| state.delegate_mut().quiet_inserts = true);
+        self.grid.update(cx, |state, cx| {
+            state.delegate_mut().quiet_inserts = true;
+            cx.notify();
+        });
     }
 
     pub fn has_changes(&self, cx: &App) -> bool {
@@ -161,6 +168,7 @@ impl ColumnEditor {
                 changes.clear();
             }
             state.refresh(cx);
+            cx.notify();
         });
         cx.notify();
     }
@@ -202,6 +210,7 @@ impl ColumnEditor {
                 changes.insert_values(cells);
             }
             state.refresh(cx);
+            cx.notify();
         });
         cx.notify();
     }
@@ -214,6 +223,7 @@ impl ColumnEditor {
                 changes.delete(row);
             }
             state.refresh(cx);
+            cx.notify();
         });
         cx.notify();
     }
@@ -221,7 +231,10 @@ impl ColumnEditor {
     /// Every row as it was and as it is now.
     pub fn edits(&self, cx: &mut Context<Self>) -> Vec<ColumnEdit> {
         // Keep what is being typed.
-        self.grid.update(cx, |state, cx| state.delegate_mut().commit_edit(cx));
+        self.grid.update(cx, |state, cx| {
+            state.delegate_mut().commit_edit(cx);
+            cx.notify();
+        });
         let grid = self.grid.read(cx).delegate();
         let Some(changes) = &grid.changes else {
             return vec![];
@@ -255,8 +268,8 @@ impl ColumnEditor {
 }
 
 impl Render for ColumnEditor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        super::grid::data_table(&self.grid, cx)
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        super::grid::cached(self.view.clone())
     }
 }
 

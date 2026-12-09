@@ -32,6 +32,8 @@ pub struct ProcessesTab {
     focus_handle: FocusHandle,
     db: Arc<dyn Database>,
     grid: Entity<TableState<ResultGrid>>,
+    /// The grid drawn on its own (see [`super::grid::cached`]).
+    view: Entity<super::grid::GridView>,
     sessions: usize,
     error: Option<String>,
     loading: bool,
@@ -80,6 +82,7 @@ impl ProcessesTab {
         let mut tab = Self {
             focus_handle: cx.focus_handle(),
             db,
+            view: super::grid::GridView::new(grid.clone(), window, cx),
             grid,
             sessions: 0,
             error: None,
@@ -127,6 +130,7 @@ impl ProcessesTab {
             } else {
                 state.delegate_mut().set_result(result, false);
                 state.refresh(cx);
+                cx.notify();
             }
             let row = selected.and_then(|id| {
                 state.delegate().rows.iter().position(|row| row.first().and_then(id_text).as_ref() == Some(&id))
@@ -208,7 +212,7 @@ impl Render for ProcessesTab {
             .id("processes")
             .track_focus(&self.focus_handle)
             .size_full()
-            .child(div().flex_1().overflow_hidden().child(super::grid::data_table(&self.grid, cx)))
+            .child(div().flex_1().overflow_hidden().child(super::grid::cached(self.view.clone())))
             .child(
                 h_flex()
                     .h(px(super::chrome::STRIP_HEIGHT))

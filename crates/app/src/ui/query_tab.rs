@@ -62,6 +62,8 @@ struct ResultView {
     /// The statement had more rows than the limit let it keep.
     more: bool,
     grid: Entity<TableState<ResultGrid>>,
+    /// The grid drawn on its own, so typing in the editor doesn't draw it.
+    view: Entity<super::grid::GridView>,
 }
 
 /// A statement of a run, and its result and whether rows past the limit
@@ -640,11 +642,13 @@ impl QueryTab {
                         let state = super::grid::follow_row_numbers(state, cx);
                         super::grid::pick_rows(state, cx)
                     });
+                    let view = super::grid::GridView::new(grid.clone(), window, cx);
                     results.push(ResultView {
                         title: format!("{} · {}", first_words(&statement), rows_text(rows, more)).into(),
                         rows,
                         more,
                         grid,
+                        view,
                     });
                 }
                 Ok((result, _)) => affected += result.affected.unwrap_or(0),
@@ -1047,8 +1051,8 @@ impl QueryTab {
                     .overflow_hidden()
                     .children(failure)
                     .children(hint)
-                    .when_some(self.active_grid(), |d, grid| {
-                        d.child(div().flex_1().overflow_hidden().child(super::grid::data_table(grid, cx)))
+                    .when_some(self.results.get(self.active_result), |d, result| {
+                        d.child(div().flex_1().overflow_hidden().child(super::grid::cached(result.view.clone())))
                     }),
             )
             .child(

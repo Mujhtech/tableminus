@@ -68,6 +68,8 @@ pub struct TableTab {
     focus_handle: FocusHandle,
     mode: Mode,
     data: Entity<TableState<ResultGrid>>,
+    /// The grid drawn on its own, so typing a filter doesn't draw it.
+    data_view: Entity<super::grid::GridView>,
     structure: Entity<StructureView>,
     columns: Vec<ColumnInfo>,
     foreign_keys: Vec<ForeignKey>,
@@ -201,6 +203,7 @@ impl TableTab {
             table,
             focus_handle: cx.focus_handle(),
             mode: Mode::Data,
+            data_view: super::grid::GridView::new(data.clone(), window, cx),
             data,
             structure,
             columns: vec![],
@@ -293,7 +296,10 @@ impl TableTab {
         self.confirm_discard(window, cx, move |this, _, cx| {
             let columns = &this.data.read(cx).delegate().columns;
             this.order = order.and_then(|(col, asc)| Some((columns.get(col)?.clone(), asc)));
-            this.data.update(cx, |state, _| state.delegate_mut().sort = order);
+            this.data.update(cx, |state, cx| {
+                state.delegate_mut().sort = order;
+                cx.notify();
+            });
             this.page = 0;
             this.load(false, cx);
         });
@@ -639,16 +645,20 @@ impl TableTab {
 
     /// End the cell being typed in, so what's typed counts.
     pub(super) fn finish_edit(&mut self, cx: &mut Context<Self>) {
-        self.data.update(cx, |state, cx| state.delegate_mut().commit_edit(cx));
+        self.data.update(cx, |state, cx| {
+            state.delegate_mut().commit_edit(cx);
+            cx.notify();
+        });
     }
 
     /// Changes committed with others (the toolbar's Commit): drop them and
     /// show the table as it now is.
     pub(super) fn committed(&mut self, cx: &mut Context<Self>) {
-        self.data.update(cx, |state, _| {
+        self.data.update(cx, |state, cx| {
             if let Some(changes) = &mut state.delegate_mut().changes {
                 changes.clear();
             }
+            cx.notify();
         });
         self.error = None;
         self.total_for = None;
@@ -718,6 +728,7 @@ impl TableTab {
             let taken = changes.clone();
             changes.clear();
             state.refresh(cx);
+            cx.notify();
             Some((page, taken))
         });
         cx.notify();
@@ -735,6 +746,7 @@ impl TableTab {
             }
             grid.changes = Some(changes);
             state.refresh(cx);
+            cx.notify();
             true
         });
         cx.notify();
@@ -1370,7 +1382,7 @@ impl Render for TableTab {
                     .child(div().flex_1().h_full().overflow_hidden().map(|d| {
                         match self.mode {
                             Mode::Data => {
-                                d.child(super::grid::data_table(&self.data, cx))
+                                d.child(super::grid::cached(self.data_view.clone()))
                             }
                             Mode::Structure => d.child(self.structure.clone()),
                         }

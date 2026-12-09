@@ -68,6 +68,8 @@ pub struct StructureView {
     structure: TableStructure,
     columns: Entity<ColumnEditor>,
     grid: Entity<TableState<ResultGrid>>,
+    /// The grid drawn on its own (see [`super::grid::cached`]).
+    grid_view: Entity<super::grid::GridView>,
     ddl: Entity<EditorState>,
     triggers: Entity<EditorState>,
     /// Text to put in the editors at the next render, which has a window.
@@ -131,6 +133,7 @@ impl StructureView {
             section: Section::Columns,
             structure: TableStructure::default(),
             columns,
+            grid_view: super::grid::GridView::new(grid.clone(), window, cx),
             grid,
             ddl,
             triggers,
@@ -299,6 +302,7 @@ impl StructureView {
         self.grid.update(cx, |state, cx| {
             state.delegate_mut().set_result(result, false);
             state.refresh(cx);
+            cx.notify();
         });
         cx.notify();
     }
@@ -1188,7 +1192,7 @@ impl Render for StructureView {
                 Section::Ddl => Editor::new(&self.ddl).bordered(false).h_full().into_any_element(),
                 Section::Triggers => Editor::new(&self.triggers).bordered(false).h_full().into_any_element(),
                 Section::Info => self.render_info(cx),
-                _ => super::grid::data_table(&self.grid, cx).into_any_element(),
+                _ => super::grid::cached(self.grid_view.clone()),
             }))
     }
 }

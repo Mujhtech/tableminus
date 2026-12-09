@@ -1453,6 +1453,34 @@ pub fn data_table(state: &Entity<TableState<ResultGrid>>, cx: &App) -> impl Into
     )
 }
 
+/// A grid as a view of its own, drawn with [`cached`]: typing in the
+/// editor or filter above it, or anything else around it, then redraws
+/// without its cells, and scrolling it without what is around it.
+pub struct GridView {
+    state: Entity<TableState<ResultGrid>>,
+}
+
+impl GridView {
+    pub fn new(state: Entity<TableState<ResultGrid>>, _: &mut Window, cx: &mut App) -> Entity<Self> {
+        cx.new(|_| Self { state })
+    }
+}
+
+impl Render for GridView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        data_table(&self.state, cx)
+    }
+}
+
+/// `view`, filling its parent, drawn again only when it or a view inside
+/// it says it changed (or Preferences change, which redraw everything):
+/// otherwise GPUI reuses what it drew last frame. A cached view that does
+/// redraw draws everything inside it, caches too, so cache what is costly
+/// to draw (a grid, the console), never a view holding one.
+pub fn cached(view: impl Into<AnyView>) -> AnyElement {
+    view.into().cached(StyleRefinement::default().size_full()).into_any_element()
+}
+
 /// Pasted text as rows of cells (see [`ResultGrid::paste`]). The line
 /// ending a copy closes with is not an empty last row.
 fn paste_block(text: &str) -> Vec<Vec<String>> {

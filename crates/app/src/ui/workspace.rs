@@ -3632,7 +3632,7 @@ impl Render for Workspace {
                                         .size_range(px(80.)..px(600.))
                                         .fixed()
                                         .visible(self.show_console)
-                                        .child(self.console_panel.clone()),
+                                        .child(super::grid::cached(self.console_panel.clone())),
                                 ),
                         ))
                         .child(
