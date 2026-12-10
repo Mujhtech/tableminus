@@ -651,6 +651,15 @@ impl TableTab {
         });
     }
 
+    /// Hold the pending changes as they are while a commit runs them.
+    pub(super) fn freeze(&mut self, frozen: bool, cx: &mut Context<Self>) {
+        self.data.update(cx, |state, _| {
+            if let Some(changes) = &mut state.delegate_mut().changes {
+                changes.freeze(frozen);
+            }
+        });
+    }
+
     /// Changes committed with others (the toolbar's Commit): drop them and
     /// show the table as it now is.
     pub(super) fn committed(&mut self, cx: &mut Context<Self>) {
@@ -775,7 +784,7 @@ impl TableTab {
             .position(|c| !primary_key.contains(c))
             .unwrap_or(0);
         let row = self.data.update(cx, |state, cx| {
-            let row = state.delegate_mut().changes.as_mut()?.insert_row();
+            let row = state.delegate_mut().changes.as_mut()?.insert_row()?;
             state.refresh(cx);
             state.scroll_to_row(row, cx);
             state.select_data_cell(row, col, cx);
@@ -814,7 +823,7 @@ impl TableTab {
                 let Some(changes) = &mut grid.changes else {
                     return;
                 };
-                new_row = Some(changes.insert_values(cells));
+                new_row = changes.insert_values(cells);
             }
             let Some(new_row) = new_row else {
                 return;

@@ -160,6 +160,15 @@ impl ColumnEditor {
         self.grid.read(cx).delegate().has_changes()
     }
 
+    /// Hold the pending changes as they are while a commit runs them.
+    pub fn freeze(&mut self, frozen: bool, cx: &mut Context<Self>) {
+        self.grid.update(cx, |state, _| {
+            if let Some(changes) = &mut state.delegate_mut().changes {
+                changes.freeze(frozen);
+            }
+        });
+    }
+
     pub fn discard(&mut self, cx: &mut Context<Self>) {
         self.grid.update(cx, |state, cx| {
             let grid = state.delegate_mut();
@@ -182,7 +191,7 @@ impl ColumnEditor {
         let cells = self.cells(&blank).into_iter().map(Cell::Value).collect();
         let row = self.grid.update(cx, |state, cx| {
             let changes = state.delegate_mut().changes.as_mut()?;
-            let row = changes.insert_values(cells);
+            let row = changes.insert_values(cells)?;
             state.refresh(cx);
             state.scroll_to_row(row, cx);
             state.set_selected_cell(row, NAME, cx);

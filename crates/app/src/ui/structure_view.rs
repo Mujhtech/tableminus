@@ -121,6 +121,8 @@ pub struct StructureView {
     stats_spin: super::Spin,
     /// Changes to indexes, keys, checks and triggers, in the order made.
     queued: Vec<Queued>,
+    /// A commit runs the changes: none are made or left out till it ends.
+    frozen: bool,
     /// The right panel's view of the selected column, index or key.
     inspector: Inspector,
     /// The structure is read when first shown, not with the table's rows,
@@ -184,6 +186,7 @@ impl StructureView {
             stats: None,
             stats_spin: Default::default(),
             queued: vec![],
+            frozen: false,
             inspector: Inspector::default(),
             stale: true,
             loaded: false,
@@ -459,6 +462,9 @@ impl StructureView {
 
     /// Leave one change out of the commit.
     pub fn revert(&mut self, change: Change, cx: &mut Context<Self>) {
+        if self.frozen {
+            return;
+        }
         match change {
             Change::Row(change) => self.columns.update(cx, |editor, cx| editor.revert(change, cx)),
             Change::Op(ix) if ix < self.queued.len() => {
@@ -468,6 +474,12 @@ impl StructureView {
             Change::Op(_) => {}
         }
         cx.notify();
+    }
+
+    /// Hold the pending changes as they are while a commit runs them.
+    pub fn freeze(&mut self, frozen: bool, cx: &mut Context<Self>) {
+        self.frozen = frozen;
+        self.columns.update(cx, |editor, cx| editor.freeze(frozen, cx));
     }
 
     /// Committed with the rest: read the structure again, as it now is.
@@ -560,7 +572,7 @@ impl StructureView {
     /// for a change to its keys or checks, from the table as it is: that
     /// one waits alone.
     fn queue(&mut self, queued: Queued, window: &mut Window, cx: &mut Context<Self>) {
-        if self.queued.iter().any(|q| q.statements == queued.statements) {
+        if self.frozen || self.queued.iter().any(|q| q.statements == queued.statements) {
             return;
         }
         let others = !self.queued.is_empty() || self.columns.read(cx).has_changes(cx);
@@ -586,8 +598,12 @@ impl StructureView {
 
     /// Row `at` of a section `loaded` rows long, when a change to it is
     /// pending: the change is undone (a drop kept, an addition left out)
-    /// rather than another made. Whether one was.
+    /// rather than another made. Whether there's nothing more to do: one
+    /// was undone, or a commit runs and nothing changes till it ends.
     fn undo_pending(&mut self, at: usize, loaded: usize, cx: &mut Context<Self>) -> bool {
+        if self.frozen {
+            return true;
+        }
         let section = self.section;
         let mine = self.queued.iter().enumerate().filter(|(_, q)| q.section == section);
         let found = match at.checked_sub(loaded) {

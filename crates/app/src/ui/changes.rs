@@ -267,6 +267,18 @@ impl Edits {
         }
     }
 
+    /// Hold the changes as they are while a commit runs them: it clears
+    /// them once done, and an edit made meanwhile would go with them.
+    pub fn freeze(&self, frozen: bool, cx: &mut App) {
+        match self {
+            Edits::Table(tab) => tab.update(cx, |tab, cx| tab.freeze(frozen, cx)),
+            Edits::Query(tab) => tab.update(cx, |tab, cx| tab.freeze(frozen, cx)),
+            Edits::Structure(view) => view.update(cx, |view, cx| view.freeze(frozen, cx)),
+            // Tables marked while it runs wait for the next commit.
+            Edits::Tables(_) => {}
+        }
+    }
+
     /// Committed: drop the changes, and show what they changed as it now is.
     pub fn committed(&self, window: &mut Window, cx: &mut App) {
         match self {

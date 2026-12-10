@@ -328,7 +328,7 @@ mod tests {
         changes.set(0, 2, Cell::Value("1815-12-11T00:00:00Z".into()), Some(&rows[0][2]));
         changes.set(0, 3, Cell::Default, Some(&rows[0][3]));
         changes.delete(1);
-        let new = changes.insert_row();
+        let new = changes.insert_row().unwrap();
         changes.set(new, 1, Cell::Value("Cy".into()), None);
         changes.set(new, 3, Cell::Value("[1, 2]".into()), None);
         let statements = changes.statements(&mongo_target(&table, &columns, &rows, &types)).unwrap();
@@ -374,7 +374,7 @@ mod tests {
         changes.set(0, 2, Cell::Value(Value::Int(30)), Some(&rows[0][2]));
         changes.set(1, 4, Cell::Value("{\"a\": \"2\", \"b\": 3}".into()), Some(&rows[1][4]));
         changes.delete(2);
-        let new = changes.insert_row();
+        let new = changes.insert_row().unwrap();
         changes.set(new, 0, Cell::Value("fresh".into()), None);
         changes.set(new, 4, Cell::Value("v".into()), None);
         let statements = changes.statements(&redis_target(&table, &columns, &rows)).unwrap();

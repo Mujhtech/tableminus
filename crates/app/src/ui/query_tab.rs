@@ -964,6 +964,15 @@ impl QueryTab {
         });
     }
 
+    /// Hold the pending edits as they are while a commit runs them.
+    pub(super) fn freeze(&mut self, frozen: bool, cx: &mut Context<Self>) {
+        self.update_edited(cx, |grid| {
+            if let Some(changes) = &mut grid.changes {
+                changes.freeze(frozen);
+            }
+        });
+    }
+
     /// Committed with the rest (the toolbar's Commit): drop the edits and
     /// load the rows again, as they now are.
     pub(super) fn committed(&mut self, window: &mut Window, cx: &mut Context<Self>) {

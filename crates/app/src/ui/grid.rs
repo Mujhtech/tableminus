@@ -707,7 +707,12 @@ impl ResultGrid {
         self.editing = None;
         self.struck_rows.clear();
         self.added_from = None;
+        // Read again while a commit runs: still nothing changes till it ends.
+        let frozen = self.changes.as_ref().is_some_and(ChangeSet::is_frozen);
         self.changes = editable.then(|| ChangeSet::new(self.rows.len(), self.columns.len()));
+        if let Some(changes) = &mut self.changes {
+            changes.freeze(frozen);
+        }
         // Room for the chevrons of columns with a menu of values.
         if let Some(choices) = self.choices.clone().filter(|_| editable) {
             for col in 0..self.columns.len() {
@@ -800,7 +805,8 @@ impl ResultGrid {
         let Some(changes) = &self.changes else {
             return;
         };
-        if changes.is_deleted(row) || col >= self.columns.len() {
+        // Frozen while a commit runs: what's typed couldn't be kept.
+        if changes.is_frozen() || changes.is_deleted(row) || col >= self.columns.len() {
             return;
         }
         let text = match self.current(row, col) {
@@ -881,6 +887,9 @@ impl ResultGrid {
     /// writes `42`, not `'42'`. Empty text keeps NULL as NULL and DEFAULT as
     /// DEFAULT, rather than turning either into ''.
     pub fn set_text(&mut self, row: usize, col: usize, text: String) -> bool {
+        if self.changes.as_ref().is_some_and(ChangeSet::is_frozen) {
+            return false;
+        }
         let unchanged = match self.current(row, col) {
             None | Some(Value::Null) => text.is_empty(),
             Some(value) => value.to_string() == text,

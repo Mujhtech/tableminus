@@ -47,6 +47,8 @@ pub struct ChangeSet {
     updates: BTreeMap<usize, BTreeMap<usize, Cell>>,
     deletes: BTreeSet<usize>,
     inserts: Vec<Vec<Cell>>,
+    /// Held as they are while a commit runs them (see [`Self::freeze`]).
+    frozen: bool,
 }
 
 /// The table the changes apply to and the rows they were made against.
@@ -138,6 +140,9 @@ impl ChangeSet {
     /// Change a cell. Setting a loaded cell back to its original value drops
     /// the pending change.
     pub fn set(&mut self, row: usize, col: usize, cell: Cell, original: Option<&Value>) {
+        if self.frozen {
+            return;
+        }
         // Past the grid's edge there is nothing to change: an update there
         // would point at a row the page never had.
         if row >= self.row_count() || col >= self.columns {
@@ -164,22 +169,29 @@ impl ChangeSet {
         }
     }
 
-    /// Add an empty row (every column `DEFAULT`); returns its grid index.
-    pub fn insert_row(&mut self) -> usize {
-        self.inserts.push(vec![Cell::Default; self.columns]);
-        self.row_count() - 1
+    /// Add an empty row (every column `DEFAULT`); returns its grid index,
+    /// or `None` while frozen.
+    pub fn insert_row(&mut self) -> Option<usize> {
+        self.insert_values(vec![Cell::Default; self.columns])
     }
 
-    /// Add a row with the given values; returns its grid index.
-    pub fn insert_values(&mut self, values: Vec<Cell>) -> usize {
+    /// Add a row with the given values; returns its grid index, or `None`
+    /// while frozen.
+    pub fn insert_values(&mut self, values: Vec<Cell>) -> Option<usize> {
         debug_assert_eq!(values.len(), self.columns);
+        if self.frozen {
+            return None;
+        }
         self.inserts.push(values);
-        self.row_count() - 1
+        Some(self.row_count() - 1)
     }
 
     /// Delete a row. A loaded row is marked (its edits are dropped); an
     /// inserted row simply goes away, moving later inserted rows up by one.
     pub fn delete(&mut self, row: usize) {
+        if self.frozen {
+            return;
+        }
         if self.is_inserted(row) {
             let ix = row - self.loaded_rows;
             if ix < self.inserts.len() {
@@ -192,13 +204,27 @@ impl ChangeSet {
     }
 
     pub fn undelete(&mut self, row: usize) {
-        self.deletes.remove(&row);
+        if !self.frozen {
+            self.deletes.remove(&row);
+        }
     }
 
     pub fn clear(&mut self) {
         self.updates.clear();
         self.deletes.clear();
         self.inserts.clear();
+    }
+
+    /// Hold the changes as they are, or let them change again. A commit
+    /// running them clears them once it's done, and an edit made meanwhile
+    /// would go with them: while frozen, nothing is set, added, deleted or
+    /// reverted. Clearing still works.
+    pub fn freeze(&mut self, frozen: bool) {
+        self.frozen = frozen;
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.frozen
     }
 
     /// Every pending change, in the order [`Self::statements`] runs them.
@@ -230,6 +256,9 @@ impl ChangeSet {
     /// Leave a change out: a row's edits are undone, a deleted row comes
     /// back, an added row goes away (moving later added rows up by one).
     pub fn revert(&mut self, change: Pending) {
+        if self.frozen {
+            return;
+        }
         match change {
             Pending::Update(row) => {
                 self.updates.remove(&row);
@@ -391,6 +420,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frozen_changes_stay_as_they_are() {
+        let mut changes = ChangeSet::new(2, 2);
+        changes.set(0, 1, Cell::Value(Value::from("pear")), None);
+        changes.delete(1);
+        changes.freeze(true);
+        changes.set(0, 1, Cell::Value(Value::from("kiwi")), None);
+        changes.set(0, 0, Cell::Value(Value::Int(9)), None);
+        changes.delete(0);
+        changes.undelete(1);
+        changes.revert(Pending::Update(0));
+        assert_eq!(changes.insert_row(), None);
+        assert_eq!(changes.cell(0, 1), Some(&Cell::Value(Value::from("pear"))));
+        assert_eq!(changes.pending(), vec![Pending::Update(0), Pending::Delete(1)]);
+
+        changes.freeze(false);
+        assert_eq!(changes.insert_row(), Some(2));
+        changes.clear();
+        assert!(changes.is_empty());
+    }
+
+    #[test]
     fn edits_past_the_grid_change_nothing() {
         let mut empty = ChangeSet::new(0, 2);
         empty.set(0, 1, Cell::Value(Value::from("urgent")), None);
@@ -459,7 +509,7 @@ mod tests {
         let mut changes = ChangeSet::new(rows.len(), columns.len());
         changes.set(1, 1, Cell::Value("ignored".into()), Some(&rows[1][1]));
         changes.delete(1);
-        let new_row = changes.insert_row();
+        let new_row = changes.insert_row().unwrap();
         assert_eq!(new_row, 2);
         changes.set(new_row, 1, Cell::Value("Linus".into()), None);
         changes.insert_row();
@@ -486,8 +536,8 @@ mod tests {
     #[test]
     fn deleting_an_inserted_row_removes_it() {
         let mut changes = ChangeSet::new(2, 3);
-        let a = changes.insert_row();
-        let b = changes.insert_row();
+        let a = changes.insert_row().unwrap();
+        let b = changes.insert_row().unwrap();
         changes.set(b, 0, Cell::Value(Value::Int(9)), None);
         changes.delete(a);
         assert_eq!(changes.row_count(), 3);
@@ -588,7 +638,7 @@ mod tests {
     fn rows_past_the_end_are_not_inserted() {
         let mut changes = ChangeSet::new(2, 1);
         assert!(!changes.is_inserted(2));
-        let row = changes.insert_row();
+        let row = changes.insert_row().unwrap();
         assert_eq!(row, 2);
         assert!(changes.is_inserted(2));
         // Grid filler rows below the data must not look inserted.

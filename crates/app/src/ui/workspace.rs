@@ -2095,6 +2095,9 @@ impl Workspace {
 
     /// Every pending change, each of which can be left out.
     fn preview_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.committing {
+            return;
+        }
         let weak = cx.entity().downgrade();
         let on_commit: super::changes::CommitHandler = Rc::new(move |window, cx| {
             weak.update(cx, |this, cx| this.commit_all(window, cx)).ok();
@@ -2225,6 +2228,9 @@ impl Workspace {
 
     fn run_commit_all(&mut self, plan: CommitPlan, window: &mut Window, cx: &mut Context<Self>) {
         self.committing = true;
+        for source in &plan.sources {
+            source.freeze(true, cx);
+        }
         cx.notify();
         let db = self.db.clone();
         let mut plan = plan;
@@ -2243,6 +2249,9 @@ impl Workspace {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
                 this.committing = false;
+                for source in &plan.sources {
+                    source.freeze(false, cx);
+                }
                 match result {
                     Ok(_) => {
                         for source in &plan.sources {
