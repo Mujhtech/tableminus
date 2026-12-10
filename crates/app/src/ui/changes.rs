@@ -228,7 +228,7 @@ impl Edits {
 
     /// The statements committing runs, with when they run, or why it can't.
     pub fn batches(&self, cx: &App) -> Result<Vec<Batch>, String> {
-        let rows = |statements: Vec<String>| vec![Batch { phase: Phase::Rows, statements }];
+        let rows = |statements: Vec<String>| vec![Batch { phase: Phase::Rows, statements, op: None }];
         match self {
             Edits::Table(tab) => tab.read(cx).pending_statements(cx).map(rows),
             Edits::Query(tab) => tab.read(cx).pending_statements(cx).map(rows),
@@ -237,9 +237,11 @@ impl Edits {
                 .read(cx)
                 .ops
                 .iter()
-                .map(|op| Batch {
+                .enumerate()
+                .map(|(ix, op)| Batch {
                     phase: if op.drop { Phase::DropTables } else { Phase::Empty },
                     statements: vec![op.statement.clone()],
+                    op: Some(ix),
                 })
                 .collect()),
         }

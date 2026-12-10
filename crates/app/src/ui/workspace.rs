@@ -55,7 +55,7 @@ use super::{
 };
 use super::changes::{Edits, TableOp, TableOps};
 use super::plural;
-use super::sql_dialog::Batch;
+use super::sql_dialog::{Batch, Stopped};
 use crate::state::AppState;
 
 pub enum WorkspaceEvent {
@@ -155,7 +155,19 @@ enum SidebarMode {
 
 /// The colour TablePlus gives a connection's environment.
 /// The toolbar count's tooltip: the changes per table, and how they'll go.
-fn pending_summary(tables: &[(String, usize)], one_by_one: bool, cx: &App) -> impl IntoElement + use<> {
+/// What the toolbar's Commit runs: the places with changes, and their
+/// statements in the order they run.
+#[derive(Clone)]
+struct CommitPlan {
+    sources: Vec<Edits>,
+    batches: Vec<Batch>,
+    /// Each batch's place in `sources`.
+    from: Vec<usize>,
+    /// It runs as one transaction.
+    together: bool,
+}
+
+fn pending_summary(tables: &[(String, usize)], how: Option<&'static str>, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let (muted, warning) = (theme.muted_foreground, theme.warning);
     v_flex()
@@ -169,9 +181,7 @@ fn pending_summary(tables: &[(String, usize)], one_by_one: bool, cx: &App) -> im
                 .child(name.clone())
                 .child(div().text_color(muted).child(format!("{count} change{}", plural(*count))))
         }))
-        .when(one_by_one, |d| {
-            d.child(div().mt_1().text_color(warning).child("This engine applies them one at a time"))
-        })
+        .when_some(how, |d, how| d.child(div().mt_1().text_color(warning).child(how)))
         .child(div().mt_1().text_color(muted).child("Click to preview the SQL"))
 }
 
@@ -2145,7 +2155,7 @@ impl Workspace {
                 continue;
             }
             match source.batches(cx) {
-                Ok(more) => batches.extend(more),
+                Ok(more) => batches.extend(more.into_iter().map(|batch| (sources.len(), batch))),
                 Err(err) => {
                     let name = source.name(cx);
                     window.push_toast(Toast::error(format!("{name}: {err}")), cx);
@@ -2155,75 +2165,79 @@ impl Workspace {
             drops |= source.drops_something(cx);
             sources.push(source);
         }
-        batches.retain(|batch| !batch.statements.is_empty());
+        batches.retain(|(_, batch)| !batch.statements.is_empty());
         if batches.is_empty() {
             return;
         }
-        batches.sort_by_key(|batch| batch.phase);
+        batches.sort_by_key(|(_, batch)| batch.phase);
+        let (from, batches): (Vec<usize>, Vec<Batch>) = batches.into_iter().unzip();
         let statements: Vec<String> = batches.iter().flat_map(|batch| batch.statements.clone()).collect();
         let dialect = self.db.dialect();
         let atomic = self.db.edits_are_atomic();
         let together = atomic && sql_dialog::runs_together(dialect, &batches);
+        let plan = CommitPlan { sources, batches, from, together };
         let guard = Guard::new(&self.config);
         match guard.ask(true, cx) {
             Ask::Refuse => return guard::refuse(window, cx),
             Ask::Password => {
                 let weak = cx.entity().downgrade();
                 guard.unlock(Some((&statements, dialect)), "Commit", window, cx, move |window, cx| {
-                    let (sources, batches) = (sources.clone(), batches.clone());
-                    weak.update(cx, |this, cx| this.run_commit_all(sources, batches, window, cx)).ok();
+                    let plan = plan.clone();
+                    weak.update(cx, |this, cx| this.run_commit_all(plan, window, cx)).ok();
                 });
                 return;
             }
-            Ask::Nothing if together && !drops => return self.run_commit_all(sources, batches, window, cx),
+            Ask::Nothing if together && !drops => return self.run_commit_all(plan, window, cx),
             _ => {}
         }
         let guarded = self.config.tag.is_guarded();
         let title = if guarded { "Commit to production?" } else { "Commit changes?" };
-        let mut notes = Vec::new();
+        // What's lost in red; how it runs in amber.
+        let mut notes: Vec<(SharedString, bool)> = Vec::new();
         if drops {
-            notes.push("Some of these drop or empty what can't be brought back.");
+            notes.push(("Some of these drop or empty what can't be brought back.".into(), true));
         }
         if !atomic {
-            notes.push(
-                "This engine applies these one at a time, not as a transaction: \
-                 if one fails, the ones before it stay applied.",
-            );
+            let note = "This engine applies these one at a time, not as a transaction: \
+                        if one fails, the ones before it stay applied.";
+            notes.push((note.into(), false));
         } else if !together {
-            notes.push(
-                "This engine can't roll back changes to structure: the rows' changes commit together, \
-                 then the rest one at a time; if one fails, the ones before it stay applied.",
-            );
+            let note = "Changes to structure run one at a time, after the rows' changes commit together: \
+                        if one fails, the ones before it stay applied.";
+            notes.push((note.into(), false));
         }
-        let note = (!notes.is_empty()).then(|| SharedString::from(notes.join(" ")));
         let weak = cx.entity().downgrade();
-        sql_dialog::confirm(
+        sql_dialog::confirm_noted(
             window,
             cx,
             title,
-            note,
+            notes,
             &statements,
             dialect,
             "Commit",
             guarded || drops,
             move |window, cx| {
-                let (sources, batches) = (sources.clone(), batches.clone());
-                weak.update(cx, |this, cx| this.run_commit_all(sources, batches, window, cx)).ok();
+                let plan = plan.clone();
+                weak.update(cx, |this, cx| this.run_commit_all(plan, window, cx)).ok();
             },
         );
     }
 
-    fn run_commit_all(&mut self, sources: Vec<Edits>, batches: Vec<Batch>, window: &mut Window, cx: &mut Context<Self>) {
+    fn run_commit_all(&mut self, plan: CommitPlan, window: &mut Window, cx: &mut Context<Self>) {
         self.committing = true;
         cx.notify();
         let db = self.db.clone();
-        let count: usize = sources.iter().map(|source| source.count(cx)).sum();
+        let mut plan = plan;
+        let batches = std::mem::take(&mut plan.batches);
+        let parts: Vec<Option<usize>> = batches.iter().map(|batch| batch.op).collect();
+        let count: usize = plan.sources.iter().map(|source| source.count(cx)).sum();
         // The tables marked as it started: any marked while it runs wait.
-        let marked = match sources.iter().any(|source| matches!(source, Edits::Tables(_))) {
+        let marked = match plan.sources.iter().any(|source| matches!(source, Edits::Tables(_))) {
             true => self.table_ops.read(cx).ops.clone(),
             false => vec![],
         };
-        let structure = sources.iter().any(|source| matches!(source, Edits::Structure(_) | Edits::Tables(_)));
+        let structure =
+            plan.sources.iter().any(|source| matches!(source, Edits::Structure(_) | Edits::Tables(_)));
         let task = cx.background_spawn(async move { sql_dialog::run_all(db.as_ref(), &batches) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -2231,7 +2245,7 @@ impl Workspace {
                 this.committing = false;
                 match result {
                     Ok(_) => {
-                        for source in &sources {
+                        for source in &plan.sources {
                             source.committed(window, cx);
                         }
                         this.tables_committed(&marked, window, cx);
@@ -2240,16 +2254,60 @@ impl Workspace {
                         }
                         window.push_toast(Toast::success(format!("Committed {count} change{}", plural(count))), cx);
                     }
-                    Err(err) => window.push_toast(
-                        Toast::error(format!("Commit failed: {}", super::error_text(&err))),
-                        cx,
-                    ),
+                    Err(Stopped { applied, error }) => {
+                        let error = super::error_text(&error);
+                        let message = if applied > 0 {
+                            this.went_in(&plan, &parts[..applied], &marked, window, cx);
+                            if structure {
+                                this.load_tables(cx);
+                            }
+                            let left: usize = plan.sources.iter().map(|source| source.count(cx)).sum();
+                            let done = count.saturating_sub(left);
+                            format!("Commit stopped after {done} of {count} change{}: {error}", plural(count))
+                        } else if plan.together {
+                            format!("Commit failed, nothing changed: {error}")
+                        } else {
+                            format!("Commit failed: {error}")
+                        };
+                        window.push_toast(Toast::error(message), cx);
+                    }
                 }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// A commit that stopped partway: the changes its first batches made
+    /// (`went`, their parts) are no longer pending; the rest still are.
+    /// `marked` are the tables marked as it started.
+    fn went_in(
+        &mut self,
+        plan: &CommitPlan,
+        went: &[Option<usize>],
+        marked: &[TableOp],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (ix, source) in plan.sources.iter().enumerate() {
+            let parts: Vec<Option<usize>> =
+                plan.from.iter().zip(went).filter(|(f, _)| **f == ix).map(|(_, part)| *part).collect();
+            if parts.is_empty() {
+                continue;
+            }
+            match source {
+                Edits::Tables(_) => {
+                    let ops: Vec<TableOp> = parts.iter().flatten().filter_map(|&op| marked.get(op).cloned()).collect();
+                    self.tables_committed(&ops, window, cx);
+                }
+                // Part of a table's structure: the rest stays pending.
+                Edits::Structure(view) if parts.len() < plan.from.iter().filter(|f| **f == ix).count() => {
+                    view.update(cx, |view, cx| view.went_in(&parts, cx));
+                }
+                _ => source.committed(window, cx),
+            }
+        }
     }
 
     /// Tables a commit emptied or dropped: their tabs loaded again or
@@ -2591,6 +2649,21 @@ impl Workspace {
             })
             .collect();
         let one_by_one = !self.db.edits_are_atomic();
+        // Structure the engine can't roll back commits after the rows. Rows
+        // always commit together, so only the rest is asked about.
+        let rest: Vec<Batch> = self
+            .edits(cx)
+            .iter()
+            .filter(|source| matches!(source, Edits::Structure(_) | Edits::Tables(_)) && source.count(cx) > 0)
+            .filter_map(|source| source.batches(cx).ok())
+            .flatten()
+            .collect();
+        let mixed = !sql_dialog::runs_together(self.db.dialect(), &rest);
+        let how = match () {
+            _ if one_by_one => Some("This engine applies them one at a time"),
+            _ if mixed => Some("Changes to structure run one at a time, after the rows"),
+            _ => None,
+        };
         let warning = cx.theme().warning;
         let count = h_flex()
             .id("pending-count")
@@ -2608,13 +2681,15 @@ impl Workspace {
             .child(format!("{pending} change{}", plural(pending)))
             .tooltip(move |window, cx| {
                 let tables = tables.clone();
-                Tooltip::element(move |_, cx| pending_summary(&tables, one_by_one, cx)).build(window, cx)
+                Tooltip::element(move |_, cx| pending_summary(&tables, how, cx)).build(window, cx)
             })
             .on_click(cx.listener(|this, _, window, cx| this.preview_all(window, cx)));
         let commit_tip = if self.config.tag.is_guarded() {
             "Commit to production, after a look at the SQL"
         } else if one_by_one {
             "Commit every change, one at a time"
+        } else if mixed {
+            "Commit the rows' changes in one transaction, then the rest one at a time"
         } else {
             "Commit every change, in one transaction"
         };
@@ -2637,7 +2712,7 @@ impl Workspace {
                     .small()
                     .label("Discard")
                     .disabled(committing)
-                    .tooltip("Drop every change (Undo brings them back)")
+                    .tooltip("Discard every change (Undo brings them back)")
                     .on_click(cx.listener(|this, _, window, cx| this.discard_all(window, cx))),
             )
             .child(
@@ -3783,8 +3858,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NewTable, window, cx| this.new_table(window, cx)))
             .on_action(cx.listener(|this, _: &BackupDatabase, window, cx| this.backup(None, window, cx)))
             .on_action(cx.listener(|this, _: &RestoreDatabase, window, cx| this.restore(window, cx)))
-            // The open tables' changes, together; a table's structure keeps
-            // ⌘S and Discard for its own.
+            // Every pending change, together: rows, results, structure and
+            // the tables marked.
             .on_action(cx.listener(|this, _: &Commit, window, cx| this.commit_all(window, cx)))
             .on_action(cx.listener(|this, _: &Discard, window, cx| this.discard_all(window, cx)))
             .on_action(cx.listener(|this, _: &PreviewChanges, window, cx| this.preview_all(window, cx)))

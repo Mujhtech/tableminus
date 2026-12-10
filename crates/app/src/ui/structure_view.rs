@@ -432,15 +432,16 @@ impl StructureView {
         if !changes.is_empty() {
             let statements =
                 tm_schema::alter_table(self.db.dialect(), &self.table, &changes).map_err(|e| e.to_string())?;
-            batches.push(Batch { phase: Phase::Columns, statements });
+            batches.push(Batch { phase: Phase::Columns, statements, op: None });
         }
-        batches.extend(self.queued.iter().map(|q| Batch {
+        batches.extend(self.queued.iter().enumerate().map(|(ix, q)| Batch {
             phase: match (q.rebuild, q.drop) {
                 (true, _) => Phase::Rebuild,
                 (false, true) => Phase::DropParts,
                 (false, false) => Phase::AddParts,
             },
             statements: q.statements.clone(),
+            op: Some(ix),
         }));
         Ok(batches)
     }
@@ -475,6 +476,55 @@ impl StructureView {
         self.columns.update(cx, |editor, cx| editor.discard(cx));
         self.show(cx);
         cx.emit(StructureEvent::Changed);
+    }
+
+    /// Some of its changes went in before another failed: those (`None`
+    /// for the columns') are no longer pending, the others still are. The
+    /// structure is read again, unless column edits wait or a drop does,
+    /// marked on the rows as they were read: then the rows dropped are
+    /// taken off what's shown, and the marks moved up.
+    pub fn went_in(&mut self, parts: &[Option<usize>], cx: &mut Context<Self>) {
+        if parts.contains(&None) {
+            self.columns.update(cx, |editor, cx| editor.discard(cx));
+        }
+        let mut ops: Vec<usize> = parts.iter().flatten().copied().collect();
+        ops.sort_unstable_by(|a, b| b.cmp(a));
+        let mut gone = Vec::new();
+        for ix in ops {
+            if ix < self.queued.len() {
+                let q = self.queued.remove(ix);
+                if let (true, Some(row)) = (q.drop, q.row) {
+                    gone.push((q.section, row));
+                }
+            }
+        }
+        gone.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        for (section, row) in gone {
+            let shown = &mut self.structure;
+            match section {
+                Section::Indexes if row < shown.indexes.len() => {
+                    shown.indexes.remove(row);
+                }
+                Section::ForeignKeys if row < shown.foreign_keys.len() => {
+                    shown.foreign_keys.remove(row);
+                }
+                Section::Checks if row < shown.checks.len() => {
+                    shown.checks.remove(row);
+                }
+                _ => continue,
+            }
+            for q in self.queued.iter_mut().filter(|q| q.section == section) {
+                if let Some(at) = q.row.as_mut().filter(|at| **at > row) {
+                    *at -= 1;
+                }
+            }
+        }
+        self.show(cx);
+        cx.notify();
+        let marks_rows = self.queued.iter().any(|q| q.row.is_some());
+        if !marks_rows && !self.columns.read(cx).has_changes(cx) {
+            cx.emit(StructureEvent::Changed);
+        }
     }
 
     /// Drop the pending changes, handing them back for Undo.

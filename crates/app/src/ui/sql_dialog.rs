@@ -5,7 +5,6 @@ use std::rc::Rc;
 use anyhow::{Context as _, Result};
 use gpui_kit::{
     component::{ActiveTheme as _, WindowExt as _, button::ButtonVariant, v_flex},
-    prelude::FluentBuilder as _,
     *,
 };
 use tm_core::{Database, Dialect};
@@ -76,6 +75,23 @@ pub fn confirm(
     danger: bool,
     on_ok: impl Fn(&mut Window, &mut App) + 'static,
 ) {
+    let notes = note.map(|note| (note, danger)).into_iter().collect();
+    confirm_noted(window, cx, title, notes, statements, dialect, ok_text, danger, on_ok);
+}
+
+/// [`confirm`] with notes above the SQL, each in red where it warns that
+/// something is lost (`true`), otherwise in amber.
+pub fn confirm_noted(
+    window: &mut Window,
+    cx: &mut App,
+    title: impl Into<SharedString>,
+    notes: Vec<(SharedString, bool)>,
+    statements: &[String],
+    dialect: Dialect,
+    ok_text: &'static str,
+    danger: bool,
+    on_ok: impl Fn(&mut Window, &mut App) + 'static,
+) {
     let title: SharedString = title.into();
     let text: SharedString = script(statements, dialect).into();
     let on_ok = Rc::new(on_ok);
@@ -84,6 +100,7 @@ pub fn confirm(
         // Dropping and truncating say so in red, as macOS's destructive
         // buttons do.
         let alert = if danger { alert.ok_variant(ButtonVariant::Danger) } else { alert };
+        let (red, amber) = (cx.theme().danger, cx.theme().warning);
         alert
             .confirm()
             .title(title.clone())
@@ -91,14 +108,9 @@ pub fn confirm(
             .description(
                 v_flex()
                     .gap_2()
-                    .when_some(note.clone(), |d, note| {
-                        d.child(
-                            div()
-                                .text_sm()
-                                .text_color(if danger { cx.theme().danger } else { cx.theme().warning })
-                                .child(note),
-                        )
-                    })
+                    .children(notes.iter().map(|(note, loses)| {
+                        div().text_sm().text_color(if *loses { red } else { amber }).child(note.clone())
+                    }))
                     .child(sql_block("review-sql", text.clone(), cx)),
             )
             .ok_text(ok_text)
@@ -157,6 +169,17 @@ pub enum Phase {
 pub struct Batch {
     pub phase: Phase,
     pub statements: Vec<String>,
+    /// Which change of its place's list it is (an index added, a table
+    /// dropped); `None` for all of a place's rows, or of its columns.
+    pub op: Option<usize>,
+}
+
+/// A commit that stopped partway: how many of its batches, in [`Phase`]
+/// order, went in before one failed, and why that one failed.
+#[derive(Debug)]
+pub struct Stopped {
+    pub applied: usize,
+    pub error: anyhow::Error,
 }
 
 /// Whether `batches` run as one transaction: rows always can; structure
@@ -172,33 +195,45 @@ pub fn runs_together(dialect: Dialect, batches: &[Batch]) -> bool {
 
 /// Commit pending changes of every kind, in their [`Phase`] order: in one
 /// transaction where [`runs_together`] says so, otherwise the rows in one,
-/// then the structure one batch at a time. Blocking; call from a
+/// then the structure one batch at a time. `batches` come in that order
+/// already, which [`Stopped::applied`] counts in. Blocking; call from a
 /// background task.
-pub fn run_all(db: &dyn Database, batches: &[Batch]) -> Result<u64> {
-    let mut batches = batches.to_vec();
-    batches.sort_by_key(|batch| batch.phase);
-    if runs_together(db.dialect(), &batches) {
-        let all: Vec<String> = batches.into_iter().flat_map(|batch| batch.statements).collect();
-        return db.execute_in_transaction(&all);
+pub fn run_all(db: &dyn Database, batches: &[Batch]) -> Result<u64, Stopped> {
+    debug_assert!(batches.is_sorted_by_key(|batch| batch.phase));
+    let stopped = |applied| move |error| Stopped { applied, error };
+    if runs_together(db.dialect(), batches) {
+        let all: Vec<String> = batches.iter().flat_map(|batch| batch.statements.clone()).collect();
+        return db.execute_in_transaction(&all).map_err(stopped(0));
     }
-    let rows: Vec<String> = batches
-        .iter()
-        .filter(|batch| batch.phase == Phase::Rows)
-        .flat_map(|batch| batch.statements.clone())
-        .collect();
-    let mut affected = if rows.is_empty() { 0 } else { db.execute_in_transaction(&rows)? };
-    let rest: Vec<&Batch> = batches.iter().filter(|batch| batch.phase != Phase::Rows).collect();
-    let total = rest.len();
-    for (ix, batch) in rest.into_iter().enumerate() {
-        let ran = match batch.phase {
+    let rows = batches.iter().take_while(|batch| batch.phase == Phase::Rows).count();
+    let statements: Vec<String> = batches[..rows].iter().flat_map(|batch| batch.statements.clone()).collect();
+    let mut affected = match statements.is_empty() {
+        true => 0,
+        false => db.execute_in_transaction(&statements).map_err(stopped(0))?,
+    };
+    for (ix, batch) in batches.iter().enumerate().skip(rows) {
+        affected += match batch.phase {
             Phase::Rebuild => run_rebuild(db, &batch.statements),
-            _ => run_batch(db, &batch.statements),
-        };
-        affected += ran.with_context(|| match (ix, rows.is_empty()) {
-            (0, true) => "nothing before it was changed".to_string(),
-            (0, false) => "the rows' changes before it were committed".to_string(),
-            _ => format!("the {ix} change{} before it of {total} were applied", if ix == 1 { "" } else { "s" }),
+            _ => run_statements(db, &batch.statements),
+        }
+        .map_err(stopped(ix))?;
+    }
+    Ok(affected)
+}
+
+/// One change's statements: together where the engine rolls DDL back,
+/// otherwise one at a time, saying which one failed and how far it got.
+fn run_statements(db: &dyn Database, statements: &[String]) -> Result<u64> {
+    if statements.len() > 1 && transactional_ddl(db.dialect()) {
+        return db.execute_in_transaction(statements);
+    }
+    let mut affected = 0;
+    for (ix, statement) in statements.iter().enumerate() {
+        let result = db.execute(statement).with_context(|| match ix {
+            0 => format!("running {statement}"),
+            _ => format!("running {statement} ({ix} of {} statements had already been applied)", statements.len()),
         })?;
+        affected += result.affected.unwrap_or(0);
     }
     Ok(affected)
 }
@@ -246,14 +281,15 @@ mod tests {
         ] {
             db.execute(sql).unwrap();
         }
-        let batch = |phase, sql: &str| Batch { phase, statements: vec![sql.to_string()] };
+        let batch = |phase, sql: &str| Batch { phase, statements: vec![sql.to_string()], op: None };
         // Given out of order: the drop of a column's index must run first.
-        let batches = vec![
+        let mut batches = vec![
             batch(Phase::DropTables, "DROP TABLE old"),
             batch(Phase::Columns, "ALTER TABLE items DROP COLUMN name"),
             batch(Phase::Rows, "UPDATE items SET name = 'b' WHERE id = 1"),
             batch(Phase::DropParts, "DROP INDEX items_name"),
         ];
+        batches.sort_by_key(|batch| batch.phase);
         assert!(runs_together(Dialect::Sqlite, &batches));
         assert!(!runs_together(Dialect::Mysql, &batches));
         run_all(db.as_ref(), &batches).unwrap();
@@ -267,9 +303,30 @@ mod tests {
             batch(Phase::Rows, "INSERT INTO items VALUES (2)"),
             batch(Phase::DropTables, "DROP TABLE missing"),
         ];
-        assert!(run_all(db.as_ref(), &failing).is_err());
+        let stopped = run_all(db.as_ref(), &failing).unwrap_err();
+        assert_eq!(stopped.applied, 0);
         let rows = db.execute("SELECT * FROM items").unwrap();
         assert_eq!(rows.rows.len(), 1);
+
+        // A table made again runs on its own: what went in before it
+        // stays, and says how much did.
+        for sql in ["CREATE TABLE old (id INTEGER)", "CREATE INDEX items_id ON items (id)"] {
+            db.execute(sql).unwrap();
+        }
+        let partly = vec![
+            batch(Phase::Rows, "INSERT INTO items VALUES (2)"),
+            batch(Phase::DropParts, "DROP INDEX items_id"),
+            Batch { phase: Phase::Rebuild, statements: vec!["DROP TABLE missing".into(), "SELECT 1".into()], op: None },
+            batch(Phase::DropTables, "DROP TABLE old"),
+        ];
+        assert!(!runs_together(Dialect::Sqlite, &partly));
+        let stopped = run_all(db.as_ref(), &partly).unwrap_err();
+        assert_eq!(stopped.applied, 2, "the rows and the index went in");
+        assert!(format!("{:#}", stopped.error).contains("DROP TABLE missing"), "{:#}", stopped.error);
+        let rows = db.execute("SELECT * FROM items").unwrap();
+        assert_eq!(rows.rows.len(), 2);
+        let left = db.execute("SELECT name FROM sqlite_master WHERE name IN ('items_id', 'old')").unwrap();
+        assert_eq!(left.rows.len(), 1, "the index is gone, old isn't");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
