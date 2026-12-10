@@ -153,32 +153,39 @@ pub fn console_error_text(err: &anyhow::Error) -> String {
 }
 
 thread_local! {
-    /// Every main window's view, to remember what is open at quitting.
-    static VIEWS: std::cell::RefCell<Vec<WeakEntity<AppView>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Every main window, with its view.
+    static VIEWS: std::cell::RefCell<Vec<(AnyWindowHandle, WeakEntity<AppView>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The main windows open, each with its view. (A window's root is
+/// gpui-kit's, around the view: it doesn't downcast to one.)
+fn views() -> Vec<(AnyWindowHandle, Entity<AppView>)> {
+    VIEWS.with(|views| {
+        let mut views = views.borrow_mut();
+        views.retain(|(_, view)| view.upgrade().is_some());
+        views.iter().filter_map(|(window, view)| Some((*window, view.upgrade()?))).collect()
+    })
 }
 
 /// Keep the connections open in each window, to open again at the next
 /// launch (Preferences → General).
 pub fn remember_open(cx: &mut App) {
-    let windows: Vec<Vec<tm_core::ConnectionConfig>> = VIEWS.with(|views| {
-        views
-            .borrow()
-            .iter()
-            .filter_map(|view| view.upgrade())
-            .map(|view| {
-                let view = view.read(cx);
-                view.sessions
-                    .iter()
-                    .map(|session| {
-                        let mut config = session.workspace.read(cx).config().clone();
-                        config.password.clear();
-                        config
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .filter(|sessions| !sessions.is_empty())
-            .collect()
-    });
+    let windows: Vec<Vec<tm_core::ConnectionConfig>> = views()
+        .into_iter()
+        .map(|(_, view)| {
+            view.read(cx)
+                .sessions
+                .iter()
+                .map(|session| {
+                    let mut config = session.workspace.read(cx).config().clone();
+                    config.password.clear();
+                    config
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|sessions| !sessions.is_empty())
+        .collect();
     let store = AppState::store(cx);
     let mut state = store.ui_state();
     if state.reopen != windows {
@@ -207,11 +214,13 @@ pub fn to_reopen(cx: &App) -> Vec<Vec<tm_core::ConnectionConfig>> {
 /// Tell each window showing one of `gone`, disposable databases (id, name)
 /// whose containers were removed, that it's gone, with a way to close it.
 pub fn databases_removed(gone: &[(u64, String)], cx: &mut App) {
-    for handle in cx.windows() {
-        if let Some(handle) = handle.downcast::<AppView>() {
-            handle.update(cx, |view, window, cx| view.databases_removed(gone, window, cx)).ok();
+    // Once no window is being updated, so every one can be.
+    let gone = gone.to_vec();
+    cx.defer(move |cx| {
+        for (handle, view) in views() {
+            handle.update(cx, |_, window, cx| view.update(cx, |view, cx| view.databases_removed(&gone, window, cx))).ok();
         }
-    }
+    });
 }
 
 /// One open connection: its workspace and what it reports.
@@ -250,7 +259,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        VIEWS.with(|views| views.borrow_mut().push(cx.weak_entity()));
+        VIEWS.with(|views| views.borrow_mut().push((window.window_handle(), cx.weak_entity())));
         let tabs = cx.new(|_| sessions::SessionTabs::default());
         let tabs_events = cx.subscribe_in(&tabs, window, |this, _, event: &sessions::SessionTabsEvent, window, cx| {
             match event {
@@ -539,6 +548,14 @@ impl AppView {
         }
         if let Some(ix) = step.strip_prefix("session:").and_then(|n| n.parse().ok()) {
             self.activate(ix, window, cx);
+            return;
+        }
+        // `gone`: the open connection's disposable database was removed.
+        if step == "gone" {
+            if let Some(session) = self.sessions.get(self.active) {
+                let config = session.workspace.read(cx).config();
+                databases_removed(&[(config.id, config.name.clone())], cx);
+            }
             return;
         }
         if let Some(view) = self.connections.clone() {

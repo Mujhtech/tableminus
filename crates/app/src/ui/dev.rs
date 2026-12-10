@@ -31,7 +31,8 @@
 //!   `import-connections:PATH`, `source:NAME` (a folder of connections, or
 //!   this Mac's) (see [`super::connections`]).
 //! - any time: `another` shows the connections screen to open one more
-//!   connection in the window, `session:N` switches to the Nth (from 0).
+//!   connection in the window, `session:N` switches to the Nth (from 0),
+//!   and `gone` says the open connection's disposable database was removed.
 //! - an open connection: `open:NAME` (a table or a routine),
 //!   `structure[:SECTION]`, `query:SQL`, `sql:TEXT` (a query tab holding
 //!   TEXT, `\n` for newlines, not run), `open-sql:PATH` (a `.sql` file in a
