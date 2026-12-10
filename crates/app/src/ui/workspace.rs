@@ -153,8 +153,6 @@ enum SidebarMode {
     Favorites,
 }
 
-/// The colour TablePlus gives a connection's environment.
-/// The toolbar count's tooltip: the changes per table, and how they'll go.
 /// What the toolbar's Commit runs: the places with changes, and their
 /// statements in the order they run.
 #[derive(Clone)]
@@ -167,6 +165,7 @@ struct CommitPlan {
     together: bool,
 }
 
+/// The toolbar count's tooltip: the changes per table, and how they'll go.
 fn pending_summary(tables: &[(String, usize)], how: Option<&'static str>, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let (muted, warning) = (theme.muted_foreground, theme.warning);
@@ -416,6 +415,7 @@ fn running_text(seconds: u64) -> String {
     }
 }
 
+/// The colour TablePlus gives a connection's environment.
 pub fn tag_color(tag: Tag, cx: &App) -> Option<Hsla> {
     let theme = cx.theme();
     match tag {
