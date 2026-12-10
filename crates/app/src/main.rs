@@ -27,7 +27,7 @@ fn main() {
             ui::actions::bind_keys(cx);
             ui::picker::bind_keys(cx);
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_action(|_: &Quit, cx| ui::quit(cx));
             cx.on_action(|_: &NewWindow, cx| open_main_window(false, Vec::new(), cx));
             cx.on_action(|_: &OpenSettings, cx| open_settings(cx));
             cx.on_action(|_: &ShowAgents, cx| open_agents(cx));

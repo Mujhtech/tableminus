@@ -223,6 +223,44 @@ pub fn databases_removed(gone: &[(u64, String)], cx: &mut App) {
     });
 }
 
+/// Quit, after asking when changes are pending: the first window with some
+/// comes forward to ask, and says what every window would lose.
+pub fn quit(cx: &mut App) {
+    // Once no view is being updated, as every window's is read.
+    cx.defer(ask_or_quit);
+}
+
+fn ask_or_quit(cx: &mut App) {
+    let windows = views();
+    if windows.iter().any(|(_, view)| view.read(cx).asking) {
+        return;
+    }
+    let pending: Vec<(String, usize)> = windows.iter().flat_map(|(_, view)| view.read(cx).pending(cx)).collect();
+    let Some((handle, view)) = windows.into_iter().find(|(_, view)| !view.read(cx).pending(cx).is_empty()) else {
+        return cx.quit();
+    };
+    handle
+        .update(cx, |_, window, cx| {
+            window.activate_window();
+            view.update(cx, |view, cx| {
+                view.ask_to_lose(pending, "Quit TableMinus?", "Quit", window, cx, |_, cx| cx.quit());
+            });
+        })
+        .ok();
+}
+
+/// What a dialog says is lost: the changes `pending`, by connection.
+fn lost_text(pending: &[(String, usize)]) -> String {
+    match pending {
+        [(name, count)] => format!("{count} pending change{} in {name} will be lost.", plural(*count)),
+        _ => {
+            let total: usize = pending.iter().map(|(_, count)| count).sum();
+            let each: Vec<String> = pending.iter().map(|(name, count)| format!("{count} in {name}")).collect();
+            format!("{total} pending changes will be lost: {}.", each.join(", "))
+        }
+    }
+}
+
 /// One open connection: its workspace and what it reports.
 struct Session {
     workspace: Entity<Workspace>,
@@ -247,6 +285,11 @@ pub struct AppView {
     _tabs: Subscription,
     /// Follow the system's light / dark setting.
     _appearance: Subscription,
+    /// Asking whether to lose the changes pending in it, to close it or to
+    /// quit: one question at a time.
+    asking: bool,
+    /// Told to close all the same: it does, without asking again.
+    close_anyway: bool,
 }
 
 impl AppView {
@@ -260,6 +303,12 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Self {
         VIEWS.with(|views| views.borrow_mut().push((window.window_handle(), cx.weak_entity())));
+        // Closing the window loses what's pending in its connections: it
+        // asks first.
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| this.should_close(window, cx)).unwrap_or(true)
+        });
         let tabs = cx.new(|_| sessions::SessionTabs::default());
         let tabs_events = cx.subscribe_in(&tabs, window, |this, _, event: &sessions::SessionTabsEvent, window, cx| {
             match event {
@@ -279,6 +328,8 @@ impl AppView {
             _appearance: cx.observe_window_appearance(window, |_, window, cx| {
                 crate::state::apply_appearance(Some(window), cx);
             }),
+            asking: false,
+            close_anyway: false,
         };
         let view = this.show_connections(window, cx);
         if let Some(path) = std::env::args().nth(1).filter(|_| first) {
@@ -550,7 +601,14 @@ impl AppView {
             self.activate(ix, window, cx);
             return;
         }
-        // `gone`: the open connection's disposable database was removed.
+        // `close-window`: the window's close button; `gone`: the open
+        // connection's disposable database was removed.
+        if step == "close-window" {
+            if self.should_close(window, cx) {
+                window.remove_window();
+            }
+            return;
+        }
         if step == "gone" {
             if let Some(session) = self.sessions.get(self.active) {
                 let config = session.workspace.read(cx).config();
@@ -699,6 +757,67 @@ impl AppView {
         }
     }
 
+    /// Each open connection with changes pending, by name, with how many.
+    fn pending(&self, cx: &App) -> Vec<(String, usize)> {
+        self.sessions
+            .iter()
+            .filter_map(|session| {
+                let workspace = session.workspace.read(cx);
+                let count = workspace.pending_changes(cx);
+                (count > 0).then(|| (workspace.name().to_string(), count))
+            })
+            .collect()
+    }
+
+    /// Whether the window may close now: with changes pending, not before
+    /// it has asked, and been told to.
+    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let pending = self.pending(cx);
+        if self.close_anyway || pending.is_empty() {
+            return true;
+        }
+        if !self.asking {
+            let weak = cx.entity().downgrade();
+            self.ask_to_lose(pending, "Close this window?", "Close", window, cx, move |window, cx| {
+                weak.update(cx, |this, _| this.close_anyway = true).ok();
+                window.remove_window();
+            });
+        }
+        false
+    }
+
+    /// Ask whether to lose the changes `pending` (see [`Self::pending`]);
+    /// `then` runs if so.
+    fn ask_to_lose(
+        &mut self,
+        pending: Vec<(String, usize)>,
+        title: &'static str,
+        ok: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl Fn(&mut Window, &mut App) + 'static,
+    ) {
+        self.asking = true;
+        let then = std::rc::Rc::new(then);
+        let weak = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (then, weak) = (then.clone(), weak.clone());
+            alert
+                .confirm()
+                .title(title)
+                .description(lost_text(&pending))
+                .ok_text(ok)
+                .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    then(window, cx);
+                    true
+                })
+                .on_close(move |_, _, cx| {
+                    weak.update(cx, |this, _| this.asking = false).ok();
+                })
+        });
+    }
+
     fn close_session(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.sessions.get(ix) else {
             return;
@@ -798,7 +917,16 @@ impl Render for AppView {
 
 #[cfg(test)]
 mod tests {
-    use super::{ErrorReport, error_text};
+    use super::{ErrorReport, error_text, lost_text};
+
+    #[test]
+    fn says_what_closing_loses() {
+        assert_eq!(lost_text(&[("shop".into(), 1)]), "1 pending change in shop will be lost.");
+        assert_eq!(
+            lost_text(&[("shop".into(), 2), ("analytics".into(), 1)]),
+            "3 pending changes will be lost: 2 in shop, 1 in analytics."
+        );
+    }
 
     #[test]
     fn error_text_drops_repeated_causes() {
