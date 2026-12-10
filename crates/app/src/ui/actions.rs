@@ -231,8 +231,8 @@ pub static SHORTCUTS: &[Shortcut] = &[
     shortcut!(NAVIGATE, "Previous connection", PrevConnection, ["cmd-ctrl-["], [None]),
     shortcut!(NAVIGATE, "Agent activity", ShowAgents, ["cmd-shift-m"], [None]),
     shortcut!(NAVIGATE, "Preferences", OpenSettings, ["cmd-,"], [None]),
-    // Every open table's changes, from wherever focus is; a table's
-    // structure takes ⌘S for its own.
+    // Every pending change, from wherever focus is. A query tab takes ⌘S
+    // to save its query, unless its result has edits: then it commits.
     shortcut!(TABLE_GRID, "Commit changes", Commit, ["cmd-s"], [WORKSPACE]),
     shortcut!(TABLE_GRID, "Preview changes", PreviewChanges, ["cmd-shift-p"], [WORKSPACE]),
     shortcut!(TABLE_GRID, "Insert row", InsertRow, ["cmd-i"], [TABLE_TAB]),
