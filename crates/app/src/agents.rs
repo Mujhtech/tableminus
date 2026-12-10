@@ -12,10 +12,13 @@ use std::{
 use anyhow::{Result, bail};
 use gpui_kit::{App, AppContext as _, Entity, Global};
 use tm_core::{ConnectionConfig, Database};
-use tm_mcp::{Agent, Call, DatabaseRequest, Event, Outcome};
+use tm_mcp::{Agent, Call, DatabaseRequest, Event, Metric, Outcome};
 use tm_store::{AgentChanges, AgentSettings, Store};
 
-use crate::state::AppState;
+use crate::{
+    metrics::{Kind, Object, Refresh},
+    state::AppState,
+};
 
 /// How long an agent waits for the user to allow a change.
 const ASK_TIMEOUT: Duration = Duration::from_secs(120);
@@ -187,7 +190,12 @@ impl Activity {
             return;
         };
         reply.send(answer).ok();
-        let remembered = (answer == Reply::ForSession && *for_session).then(|| entry.call.session.clone()).zip(entry.call.connection.clone());
+        // What a board's allowance covers is told apart from data's.
+        let covers = entry.call.connection.clone().map(|name| match entry.call.tool.as_str() {
+            "add_metric" => format!("boards of {name}"),
+            _ => name,
+        });
+        let remembered = (answer == Reply::ForSession && *for_session).then(|| entry.call.session.clone()).zip(covers);
         entry.state = CallState::Running;
         if let Some((session, connection)) = remembered
             && let Some(agent) = self.agents.iter_mut().find(|a| a.agent.session == session)
@@ -246,20 +254,24 @@ struct AppHost {
     changes: Mutex<AgentChanges>,
     /// Sessions and the connections they may change without asking.
     allowed: Mutex<HashSet<(String, String)>>,
+    /// Sessions and the connections whose boards they may add to without
+    /// asking.
+    boards_allowed: Mutex<HashSet<(String, String)>>,
     /// The agents' names, by session.
     agents: Mutex<HashMap<String, String>>,
 }
 
 impl AppHost {
-    /// Ask the user about `call` and wait. `Err` says why it won't happen.
-    fn ask_user(&self, call: &Call) -> Result<(), String> {
+    /// Ask the user about `call` and wait: allowed once, or for the session
+    /// when `for_session` offers that. `Err` says why it won't happen.
+    fn ask_user(&self, call: &Call, for_session: bool) -> Result<Reply, String> {
         let (reply, answer) = mpsc::channel();
         self.messages
-            .try_send(Message::Ask { call: call.id, reply, for_session: false })
+            .try_send(Message::Ask { call: call.id, reply, for_session })
             .map_err(|_| "TableMinus is closing.".to_string())?;
         match answer.recv_timeout(ASK_TIMEOUT) {
             Ok(Reply::Decline) => Err("The user declined.".into()),
-            Ok(_) => Ok(()),
+            Ok(reply) => Ok(reply),
             Err(_) => Err("No one answered in TableMinus within two minutes.".into()),
         }
     }
@@ -362,6 +374,7 @@ impl tm_mcp::Host for AppHost {
             }
             Event::Disconnected { session } => {
                 self.allowed.lock().unwrap().retain(|(s, _)| s != session);
+                self.boards_allowed.lock().unwrap().retain(|(s, _)| s != session);
             }
             _ => {}
         }
@@ -378,7 +391,7 @@ impl tm_mcp::Host for AppHost {
         // the machine Preferences name.
         let host = self.store.settings().disposable_host.trim().to_string();
         tm_disposable::Docker::on(&host).and_then(|docker| docker.check()).map_err(|err| format!("{err:#}"))?;
-        self.ask_user(call)?;
+        self.ask_user(call, false)?;
         let agent = self.agents.lock().unwrap().get(&call.session).cloned().unwrap_or_else(|| "Agent".into());
         let made = crate::disposable::Request {
             engine,
@@ -405,12 +418,62 @@ impl tm_mcp::Host for AppHost {
         }
         // One the user made is theirs to let go.
         if config.option(tm_core::disposable::AGENT).is_empty() {
-            self.ask_user(call)?;
+            self.ask_user(call, false)?;
         }
         crate::disposable::remove(config).map_err(|err| format!("{err:#}"))?;
         self.own.lock().unwrap().remove(&config.id);
         let id = config.id;
         self.on_app(move |cx| crate::disposable::forget(&[id], cx))
+    }
+
+    fn boards(&self, config: &ConnectionConfig) -> Result<Vec<tm_mcp::Board>, String> {
+        let config = config.clone();
+        let boards = self.on_app(move |cx| crate::ui::metrics::boards_of(&config, cx))?;
+        let board = |board: crate::metrics::Board| tm_mcp::Board { name: board.name, metrics: board.objects.iter().map(metric).collect() };
+        Ok(boards.into_iter().map(board).collect())
+    }
+
+    fn add_metric(&self, call: &Call, config: &ConnectionConfig, board: &str, metric: &Metric) -> Result<String, String> {
+        let kind = Kind::named(&metric.kind).filter(|kind| kind.shows_rows()).ok_or("A metric is a table, scoreboard, bar, line or pie.")?;
+        // A board only reads, so even Production may be allowed for the
+        // session; an agent on another machine asks all the same.
+        let changes = *self.changes.lock().unwrap();
+        let key = (call.session.clone(), config.name.clone());
+        match changes {
+            AgentChanges::Never => return Err(READ_ONLY.into()),
+            AgentChanges::Allow if call.elsewhere.is_none() => {}
+            _ if self.boards_allowed.lock().unwrap().contains(&key) => {}
+            _ => {
+                if self.ask_user(call, true)? == Reply::ForSession {
+                    self.boards_allowed.lock().unwrap().insert(key);
+                }
+            }
+        }
+        let mut object = Object::new(0, kind, (0., 0.));
+        if !metric.title.trim().is_empty() {
+            object.label = metric.title.trim().to_string();
+        }
+        (object.query, object.x, object.y) = (metric.sql.clone(), metric.x.clone(), metric.y.clone());
+        if let Some(seconds) = metric.refresh {
+            object.refresh = Refresh::Every(seconds);
+        }
+        let (config, board) = (config.clone(), board.to_string());
+        self.on_app(move |cx| crate::ui::metrics::add_for_agent(&config, &board, object, cx))?
+    }
+}
+
+/// An object on a board, as agents read it.
+fn metric(object: &Object) -> Metric {
+    Metric {
+        kind: object.kind.name().into(),
+        title: object.label.clone(),
+        sql: object.query.clone(),
+        x: object.x.clone(),
+        y: object.y.clone(),
+        refresh: match object.refresh {
+            Refresh::Every(seconds) => Some(seconds),
+            Refresh::OnEvent | Refresh::Manual => None,
+        },
     }
 }
 
@@ -424,6 +487,7 @@ pub fn init(cx: &mut App) {
         own: Mutex::default(),
         changes: Mutex::new(AppState::settings(cx).agents.changes),
         allowed: Mutex::default(),
+        boards_allowed: Mutex::default(),
         agents: Mutex::default(),
     });
     let activity = cx.new(|_| Activity::default());
@@ -601,6 +665,7 @@ pub fn closed(token: u64, cx: &mut App) {
 pub fn revoke(session: &str, cx: &mut App) {
     let agents = cx.global::<Agents>();
     agents.host.allowed.lock().unwrap().retain(|(s, _)| s != session);
+    agents.host.boards_allowed.lock().unwrap().retain(|(s, _)| s != session);
     agents.activity.clone().update(cx, |activity, cx| {
         if let Some(agent) = activity.agents.iter_mut().find(|a| a.agent.session == session) {
             agent.allowed.clear();
@@ -642,6 +707,7 @@ mod tests {
             own: Mutex::default(),
             changes: Mutex::new(AgentChanges::Allow),
             allowed: Mutex::default(),
+            boards_allowed: Mutex::default(),
             agents: Mutex::default(),
         };
         let shop = ConnectionConfig { name: "Shop".into(), ..ConnectionConfig::new(tm_core::Driver::Sqlite) };

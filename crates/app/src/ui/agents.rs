@@ -451,14 +451,21 @@ impl AgentsView {
     fn render_ask(&self, entry: &CallEntry, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let id = entry.call.id;
-        let production = entry.call.tag.is_guarded();
+        let metric = entry.call.tool == "add_metric";
+        // A metric only reads, Production or not.
+        let production = entry.call.tag.is_guarded() && !metric;
         let for_session = matches!(entry.state, CallState::Asking { for_session: true, .. });
         let connection = entry.call.connection.clone().unwrap_or_default();
         let (wants, place) = match entry.call.tool.as_str() {
             // The connection is the one its tables come from.
             "create_database" => ("wants a disposable database", "from"),
             "drop_database" => ("wants to remove a disposable database", ""),
+            "add_metric" => ("wants to add to a metrics board", "of"),
             _ => ("wants to change data", "on"),
+        };
+        let session_tip = match metric {
+            true => format!("Let {} add to {connection}'s boards until it disconnects", entry.agent),
+            false => format!("Allow {}'s changes on {connection} until it disconnects", entry.agent),
         };
         v_flex()
             .flex_shrink_0()
@@ -506,7 +513,11 @@ impl AgentsView {
                             .flex_1()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(format!("Asked {}. It runs only if you allow it.", ago(entry.started))),
+                            .child(format!(
+                                "Asked {}. {}",
+                                ago(entry.started),
+                                if metric { "It's added only if you allow it." } else { "It runs only if you allow it." }
+                            )),
                     )
                     .child(
                         Button::new(("ask-decline", id as usize))
@@ -521,7 +532,7 @@ impl AgentsView {
                                 .small()
                                 .outline()
                                 .label("Allow for Session")
-                                .tooltip(format!("Allow {}'s changes on {connection} until it disconnects", entry.agent))
+                                .tooltip(session_tip.clone())
                                 .on_click(cx.listener(move |this, _, _, cx| this.answer(id, Reply::ForSession, cx))),
                         )
                     })
@@ -915,6 +926,8 @@ fn tool_name(tool: &str) -> (&'static str, IconName) {
         "read_schema" => ("Read schema", IconName::Network),
         "create_database" => ("New database", IconName::Container),
         "drop_database" => ("Remove", IconName::Container),
+        "list_boards" => ("List boards", IconName::LayoutDashboard),
+        "add_metric" => ("Add metric", IconName::ChartColumn),
         _ => ("Tool", IconName::Bot),
     }
 }

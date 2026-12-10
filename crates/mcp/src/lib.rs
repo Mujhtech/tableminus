@@ -1,7 +1,7 @@
 //! A local [MCP](https://modelcontextprotocol.io) server: agents on this
 //! machine (Claude Code, Cursor, Codex, …) list the user's connections,
-//! read their schemas and run SQL through TableMinus, which keeps the
-//! passwords to itself.
+//! read their schemas, run SQL and put metrics on their boards through
+//! TableMinus, which keeps the passwords to itself.
 //!
 //! Beside its tools it offers resources (the connections, a connection's
 //! schema, a table's structure), prompts (tasks such as exploring a
@@ -62,6 +62,50 @@ pub trait Host: Send + Sync + 'static {
         let _ = (call, config);
         Err("This TableMinus doesn't remove databases.".into())
     }
+
+    /// The connection's metrics boards.
+    fn boards(&self, config: &ConnectionConfig) -> Result<Vec<Board>, String> {
+        let _ = config;
+        Err("This TableMinus doesn't keep metrics boards.".into())
+    }
+
+    /// Put `metric` on the connection's board named `board` (the first
+    /// when empty, a new one when no board has that name), once the user
+    /// allows it. Returns the board's name.
+    fn add_metric(&self, call: &Call, config: &ConnectionConfig, board: &str, metric: &Metric) -> Result<String, String> {
+        let _ = (call, config, board, metric);
+        Err("This TableMinus doesn't keep metrics boards.".into())
+    }
+}
+
+/// A connection's metrics board, as `list_boards` gives it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Board {
+    pub name: String,
+    pub metrics: Vec<Metric>,
+}
+
+/// What a board shows: a query's rows as a table, one figure (a
+/// scoreboard) or a chart. Read from a board, it may be one of the
+/// controls too.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Metric {
+    /// `table`, `scoreboard`, `bar`, `line` or `pie`; on a board also
+    /// `input`, `dropdown`, `button`, `exporter`, `importer` or
+    /// `connection`.
+    pub kind: String,
+    /// Shown above it; its kind's name when empty.
+    pub title: String,
+    pub sql: String,
+    /// The column for a chart's x axis, a pie's labels or a scoreboard's
+    /// figure: the first when empty.
+    pub x: String,
+    /// The columns charted (a pie's value is the first), or a
+    /// scoreboard's line under the figure: the next column when empty.
+    pub y: Vec<String>,
+    /// Seconds between runs; `None` runs it only when the board opens and
+    /// by its refresh button.
+    pub refresh: Option<u32>,
 }
 
 /// A disposable database an agent asks for (`create_database`).

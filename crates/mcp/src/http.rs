@@ -34,7 +34,8 @@ const LOOPBACK: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
 const INSTRUCTIONS: &str = "TableMinus is a database client; these tools reach the databases saved in it. \
 Call list_connections first, then list_tables and describe_table to learn a schema, then run_query to run \
 SQL in that connection's dialect (add a LIMIT to big reads). A connection's whole schema, a line per table, \
-is also the resource tableminus://connection/{name}/schema. The user sees each call in TableMinus. \
+is also the resource tableminus://connection/{name}/schema. add_metric puts a query on one of the connection's \
+metrics boards, as a table, a figure or a chart, for the user to watch. The user sees each call in TableMinus. \
 Statements that change data run only if the user allows it there; if one is declined, don't retry it.";
 
 /// How long who is at a tailnet address is remembered: let in, and not.

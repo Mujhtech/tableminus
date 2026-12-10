@@ -4,7 +4,7 @@
 //! control's green dot. See [`crate::metrics`] for the model.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     path::PathBuf,
     rc::Rc,
@@ -128,6 +128,56 @@ impl Focusable for MetricsTab {
     }
 }
 
+thread_local! {
+    /// The Metrics tabs open, in their windows: what an agent adds goes
+    /// through them.
+    static OPEN: RefCell<Vec<(AnyWindowHandle, WeakEntity<MetricsTab>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The Metrics tabs open on `config`'s boards.
+fn open_on(config: &ConnectionConfig, cx: &App) -> Vec<(AnyWindowHandle, Entity<MetricsTab>)> {
+    let key = super::assistant::chat_key(config);
+    OPEN.with_borrow_mut(|open| {
+        open.retain(|(_, tab)| tab.upgrade().is_some());
+        open.iter()
+            .filter_map(|(window, tab)| Some((*window, tab.upgrade()?)))
+            .filter(|(_, tab)| super::assistant::chat_key(&tab.read(cx).config) == key)
+            .collect()
+    })
+}
+
+/// `config`'s boards: as a Metrics tab open on them has them, else as
+/// saved.
+pub fn boards_of(config: &ConnectionConfig, cx: &App) -> Vec<Board> {
+    match open_on(config, cx).first() {
+        Some((_, tab)) => tab.read(cx).boards.clone(),
+        None => AppState::store(cx).metrics_boards::<Boards>(&super::assistant::chat_key(config)).boards,
+    }
+}
+
+/// Put `object`, an agent's, on `config`'s board named `board` (see
+/// [`Boards::add`]): through each Metrics tab open on them, so it shows at
+/// once and their saves keep it; else into the saved boards. Returns the
+/// board's name.
+pub fn add_for_agent(config: &ConnectionConfig, board: &str, object: Object, cx: &mut App) -> Result<String, String> {
+    let tabs = open_on(config, cx);
+    if tabs.is_empty() {
+        let store = AppState::store(cx);
+        let key = super::assistant::chat_key(config);
+        let mut boards: Boards = store.metrics_boards(&key);
+        let (ix, _) = boards.add(board, object, metrics::DEFAULT_WIDTH);
+        store.save_metrics_boards(&key, &boards).map_err(|err| format!("Couldn't save the board: {err:#}"))?;
+        return Ok(boards.boards[ix].name.clone());
+    }
+    let mut name = None;
+    for (window, tab) in tabs {
+        let object = object.clone();
+        let added = window.update(cx, |_, window, cx| tab.update(cx, |tab, cx| tab.add_for_agent(board, object, window, cx)));
+        name = name.or(added.ok());
+    }
+    name.ok_or_else(|| "Couldn't reach the Metrics tab.".into())
+}
+
 impl MetricsTab {
     pub fn new(db: Arc<dyn Database>, config: ConnectionConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let saved: Boards = AppState::store(cx).metrics_boards(&super::assistant::chat_key(&config));
@@ -157,6 +207,7 @@ impl MetricsTab {
             _ticker: ticker,
         };
         this.show_board(0, window, cx);
+        OPEN.with_borrow_mut(|open| open.push((window.window_handle(), cx.weak_entity())));
         this
     }
 
@@ -564,6 +615,24 @@ impl MetricsTab {
             self.submit(id, cx);
         }
         cx.notify();
+    }
+
+    /// Put an agent's object on the board named `board`, running it when
+    /// that board is the one shown. Returns the board's name.
+    fn add_for_agent(&mut self, board: &str, object: Object, window: &mut Window, cx: &mut Context<Self>) -> String {
+        // As wide as the canvas shows, once it has been drawn.
+        let width = f32::from(self.canvas.get().size.width);
+        let width = if width > 0. { width } else { metrics::DEFAULT_WIDTH };
+        let mut boards = Boards { boards: std::mem::take(&mut self.boards) };
+        let (ix, id) = boards.add(board, object, width);
+        self.boards = boards.boards;
+        if ix == self.active {
+            self.make_live(id, window, cx);
+            self.refresh(id, cx);
+        }
+        self.save(cx);
+        cx.notify();
+        self.boards[ix].name.clone()
     }
 
     fn add(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {

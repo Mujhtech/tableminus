@@ -9,7 +9,7 @@ use std::{
 use anyhow::Result;
 use serde_json::{Value, json};
 use tm_core::{ConnectionConfig, Database, Driver, disposable};
-use tm_mcp::{Call, DatabaseRequest, Event, Host, Server, Tailnet};
+use tm_mcp::{Board, Call, DatabaseRequest, Event, Host, Metric, Server, Tailnet};
 
 struct TestHost {
     db: Arc<dyn Database>,
@@ -20,6 +20,8 @@ struct TestHost {
     requests: Mutex<Vec<DatabaseRequest>>,
     made: Mutex<Vec<ConnectionConfig>>,
     dropped: Mutex<Vec<u64>>,
+    /// Shop's metrics boards.
+    boards: Mutex<Vec<Board>>,
 }
 
 impl Host for TestHost {
@@ -63,6 +65,26 @@ impl Host for TestHost {
         self.dropped.lock().unwrap().push(config.id);
         Ok(())
     }
+
+    fn boards(&self, _: &ConnectionConfig) -> Result<Vec<Board>, String> {
+        Ok(self.boards.lock().unwrap().clone())
+    }
+
+    fn add_metric(&self, _: &Call, _: &ConnectionConfig, board: &str, metric: &Metric) -> Result<String, String> {
+        if !self.allow {
+            return Err("The user declined.".into());
+        }
+        let mut boards = self.boards.lock().unwrap();
+        let ix = match boards.iter().position(|b| b.name == board || board.is_empty()) {
+            Some(ix) => ix,
+            None => {
+                boards.push(Board { name: board.into(), metrics: Vec::new() });
+                boards.len() - 1
+            }
+        };
+        boards[ix].metrics.push(metric.clone());
+        Ok(boards[ix].name.clone())
+    }
 }
 
 fn start(allow: bool) -> (Server, Arc<TestHost>) {
@@ -85,6 +107,7 @@ fn start_with(allow: bool, tailnet: Option<Tailnet>, token: Option<&str>) -> (Se
         requests: Mutex::default(),
         made: Mutex::default(),
         dropped: Mutex::default(),
+        boards: Mutex::default(),
     });
     (Server::start_on(0, host.clone(), tailnet, token.map(String::from)).unwrap(), host)
 }
@@ -194,7 +217,9 @@ fn an_agent_reads_a_database() {
         "describe_table",
         "run_query",
         "create_database",
-        "drop_database"
+        "drop_database",
+        "list_boards",
+        "add_metric"
     ]);
 
     let (text, _) = call(port, &session, "list_connections", json!({}));
@@ -346,6 +371,67 @@ fn agents_make_and_remove_disposable_databases() {
 }
 
 #[test]
+fn agents_put_metrics_on_boards() {
+    let (server, host) = start(true);
+    let port = server.port();
+    let session = initialize(port);
+    let (text, error) = call(port, &session, "list_boards", json!({ "connection": "Shop" }));
+    assert_eq!((text.as_str(), error), ("[]", false));
+
+    // Turned away before the app is asked.
+    let metric = |extra: Value| {
+        let mut args = json!({ "connection": "Shop", "kind": "bar", "sql": "SELECT note, total FROM orders ORDER BY id" });
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        args
+    };
+    for (extra, told) in [
+        (json!({ "kind": "gauge" }), "not \"gauge\""),
+        (json!({ "sql": "DELETE FROM orders" }), "may only read"),
+        (json!({ "sql": "SELECT nope FROM nowhere" }), "Its query failed, so nothing was added"),
+        (json!({ "sql": "SELECT total FROM orders" }), "needs a column of labels and one of values"),
+        (json!({ "y": ["missing"] }), "no column \"missing\": it returns \"note\", \"total\""),
+        (json!({ "refresh_seconds": 7 }), "refresh_seconds is 1, 5"),
+    ] {
+        let (text, error) = call(port, &session, "add_metric", metric(extra));
+        assert!(error && text.contains(told), "{text}");
+    }
+    assert!(host.boards.lock().unwrap().is_empty());
+    let (text, error) = call(port, &session, "add_metric", metric(json!({ "kind": "scoreboard", "sql": "SELECT count(*) FROM orders" })));
+    assert!(!error, "a scoreboard needs one column: {text}");
+
+    let asked = metric(json!({ "title": "Totals", "board": "Sales", "y": "total", "refresh_seconds": 30 }));
+    let (text, error) = call(port, &session, "add_metric", asked);
+    assert!(!error, "{text}");
+    let added: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!((&added["board"], &added["title"]), (&json!("Sales"), &json!("Totals")));
+    assert_eq!(added["columns"], json!(["note", "total"]));
+    assert_eq!(added["first_rows"][0], json!(["gift", 9.5]));
+    let told = host.events.lock().unwrap().iter().rev().find_map(|e| match e {
+        Event::Started(call) if call.tool == "add_metric" => call.subject.clone(),
+        _ => None,
+    });
+    let told = told.unwrap();
+    assert_eq!(told, "-- Bar chart \"Totals\" on Sales, every 30 seconds\nSELECT note, total FROM orders ORDER BY id");
+
+    let (text, _) = call(port, &session, "list_boards", json!({ "connection": "Shop" }));
+    let boards: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(boards[1], json!({ "name": "Sales", "metrics": [{
+        "kind": "bar",
+        "title": "Totals",
+        "sql": "SELECT note, total FROM orders ORDER BY id",
+        "y": ["total"],
+        "refresh_seconds": 30,
+    }] }));
+
+    // Declined: nothing is added.
+    let (server, host) = start(false);
+    let session = initialize(server.port());
+    let (text, error) = call(server.port(), &session, "add_metric", metric(json!({})));
+    assert!(error && text.contains("declined"), "{text}");
+    assert!(host.boards.lock().unwrap().is_empty());
+}
+
+#[test]
 fn changes_wait_for_the_user() {
     let (server, host) = start(false);
     let session = initialize(server.port());
@@ -408,6 +494,7 @@ fn stopping_frees_the_port() {
         requests: Mutex::default(),
         made: Mutex::default(),
         dropped: Mutex::default(),
+        boards: Mutex::default(),
     });
     let again = Server::start(port, host).expect("the port is free again");
     assert_eq!(again.port(), port);

@@ -92,6 +92,27 @@ impl Kind {
         }
     }
 
+    /// What agents call it (`list_boards`, `add_metric`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Table => "table",
+            Kind::Scoreboard => "scoreboard",
+            Kind::Bar => "bar",
+            Kind::Line => "line",
+            Kind::Pie => "pie",
+            Kind::Input => "input",
+            Kind::Dropdown => "dropdown",
+            Kind::Button => "button",
+            Kind::Exporter => "exporter",
+            Kind::Importer => "importer",
+            Kind::Connection => "connection",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
     /// Runs a query of its own to show rows.
     pub fn shows_rows(self) -> bool {
         matches!(self, Kind::Table | Kind::Scoreboard | Kind::Bar | Kind::Line | Kind::Pie)
@@ -252,9 +273,61 @@ impl Object {
     }
 }
 
+/// A board's width in a window of the default size, in points: what
+/// objects an agent adds line up across when no tab shows the board.
+pub const DEFAULT_WIDTH: f32 = 850.;
+/// The room around objects an agent adds.
+const GAP: f32 = 20.;
+
+impl Boards {
+    /// Put `object` on the board named `board` (by name, then ignoring
+    /// case): the first board when `board` is empty, a new board when none
+    /// has the name. It gets an id and a place there, on a board `width`
+    /// points wide. Returns the board's index and the object's id.
+    pub fn add(&mut self, board: &str, mut object: Object, width: f32) -> (usize, u64) {
+        let board = board.trim();
+        let found = match board {
+            "" => (!self.boards.is_empty()).then_some(0),
+            name => self
+                .boards
+                .iter()
+                .position(|b| b.name == name)
+                .or_else(|| self.boards.iter().position(|b| b.name.eq_ignore_ascii_case(name))),
+        };
+        let ix = found.unwrap_or_else(|| {
+            let name = if board.is_empty() { format!("Board {}", self.boards.len() + 1) } else { board.to_string() };
+            self.boards.push(Board::new(tm_store::new_id(), name));
+            self.boards.len() - 1
+        });
+        let board = &mut self.boards[ix];
+        object.id = board.next_id();
+        let (x, y) = board.spot((object.frame.w, object.frame.h), width);
+        (object.frame.x, object.frame.y) = (x, y);
+        let id = object.id;
+        board.objects.push(object);
+        (ix, id)
+    }
+}
+
 impl Board {
     pub fn new(id: u64, name: impl Into<String>) -> Self {
         Board { id, name: name.into(), ..Default::default() }
+    }
+
+    /// Where a new object of `size` goes: right of the lowest row while it
+    /// fits in `width` and is clear of the rest, else under everything, at
+    /// the left.
+    pub fn spot(&self, (w, h): (f32, f32), width: f32) -> (f32, f32) {
+        let frames: Vec<Frame> = self.objects.iter().map(|o| o.frame).collect();
+        let Some(top) = frames.iter().map(|f| f.y).reduce(f32::max) else { return (GAP, GAP) };
+        let right = frames.iter().filter(|f| f.y < top + h && f.y + f.h > top).map(|f| f.x + f.w).fold(0., f32::max);
+        let beside = Frame { x: right + GAP, y: top, w, h };
+        let overlaps = |a: &Frame| frames.iter().any(|b| a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h);
+        if beside.x + w + GAP <= width && !overlaps(&beside) {
+            return (beside.x, beside.y);
+        }
+        let bottom = frames.iter().map(|f| f.y + f.h).fold(0., f32::max);
+        (GAP, bottom + GAP)
     }
 
     pub fn object(&self, id: u64) -> Option<&Object> {
@@ -482,6 +555,31 @@ mod tests {
         assert_eq!(board.fire(8), Fired { refresh: vec![5], submit: vec![] });
         assert_eq!(board.values_for(9), values(&[("input", "ada")]), "an exporter's query reads values too");
         assert_eq!(Object::new(9, Kind::Exporter, (0., 0.)).format, "csv");
+    }
+
+    #[test]
+    fn what_agents_add_finds_its_board_and_a_place() {
+        let mut boards = Boards::default();
+        let score = |boards: &mut Boards, board: &str| boards.add(board, Object::new(0, Kind::Scoreboard, (0., 0.)), 1000.);
+        // The first board is made when there is none.
+        assert_eq!(score(&mut boards, ""), (0, 1));
+        assert_eq!(boards.boards[0].name, "Board 1");
+        // Scoreboards line up, four to a row 1000 points wide; then a chart
+        // goes under them, and the next beside it.
+        for _ in 0..3 {
+            score(&mut boards, "board 1");
+        }
+        let (ix, id) = boards.add("Board 1", Object::new(0, Kind::Bar, (0., 0.)), 1000.);
+        let (_, next) = boards.add("Board 1", Object::new(0, Kind::Line, (0., 0.)), 1000.);
+        // Where there is no room beside, under.
+        let (_, under) = boards.add("Board 1", Object::new(0, Kind::Pie, (0., 0.)), DEFAULT_WIDTH);
+        let at = |id: u64| boards.boards[ix].object(id).map(|o| (o.frame.x, o.frame.y)).unwrap();
+        assert_eq!([at(1), at(2), at(4)], [(20., 20.), (260., 20.), (740., 20.)]);
+        assert_eq!([at(id), at(next), at(under)], [(20., 180.), (460., 180.), (20., 480.)]);
+        // A name no board has makes one.
+        assert_eq!(score(&mut boards, "Sales"), (1, 1));
+        assert_eq!((boards.boards[1].name.as_str(), Kind::named("bar")), ("Sales", Some(Kind::Bar)));
+        assert!(Kind::ALL.iter().all(|kind| Kind::named(kind.name()) == Some(*kind)));
     }
 
     #[test]
