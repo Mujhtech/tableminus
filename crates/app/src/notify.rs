@@ -72,18 +72,15 @@ pub fn query_finished(connection: &str, ok: bool, summary: &str, elapsed: Durati
 
 /// An agent asks to make the change `call` would: a notification while
 /// TableMinus is in the background, as Preferences allow, with Allow and
-/// Decline (on Production, or from another machine, it is looked at in
-/// TableMinus). Before Agent Activity comes forward to ask.
+/// Decline (a change on Production, or anything from another machine, is
+/// looked at in TableMinus). Before Agent Activity comes forward to ask.
 pub fn agent_asks(call: &tm_mcp::Call, agent: &str, cx: &mut App) {
     if !AppState::settings(cx).notify_agents || !in_background(cx) {
         return;
     }
-    let connection = call.connection.as_deref().unwrap_or("a connection");
-    let body = match &call.subject {
-        Some(sql) => one_line(sql, 200),
-        None => call.tool.clone(),
-    };
-    let actions = if call.tag.is_guarded() || call.elsewhere.is_some() {
+    let (title, body) = asked(call, agent);
+    // A metric only reads, Production or not.
+    let actions = if (call.tag.is_guarded() && call.tool != "add_metric") || call.elsewhere.is_some() {
         Vec::new()
     } else {
         vec![
@@ -93,10 +90,30 @@ pub fn agent_asks(call: &tm_mcp::Call, agent: &str, cx: &mut App) {
     };
     cx.show_system_notification(SystemNotification {
         tag: format!("{AGENT}{}", call.id).into(),
-        title: format!("{agent} asks to change {connection}").into(),
+        title: title.into(),
         body: body.into(),
         actions,
     });
+}
+
+/// What an agent's ask says: what it wants, and the SQL or what it would
+/// make.
+fn asked(call: &tm_mcp::Call, agent: &str) -> (String, String) {
+    let connection = call.connection.as_deref().unwrap_or("a connection");
+    let subject = call.subject.as_deref().unwrap_or(&call.tool);
+    match call.tool.as_str() {
+        // The connection is the one its tables come from, which stays as
+        // it is.
+        "create_database" => (format!("{agent} asks for a disposable database"), one_line(subject, 200)),
+        "drop_database" => (format!("{agent} asks to remove {connection}"), "Its data goes with it".into()),
+        // What it is and where, then its SQL.
+        "add_metric" => {
+            let (what, sql) = subject.split_once('\n').unwrap_or((subject, ""));
+            let what = what.trim_start_matches("--").trim();
+            (format!("{agent} asks to add to the boards of {connection}"), one_line(&format!("{what}: {sql}"), 200))
+        }
+        _ => (format!("{agent} asks to change {connection}"), one_line(subject, 200)),
+    }
 }
 
 /// `text` on one line, at most `max` characters.
@@ -111,6 +128,27 @@ fn one_line(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asks_say_what_they_are_for() {
+        let call = |tool: &str, subject: &str| tm_mcp::Call {
+            id: 1,
+            session: "s".into(),
+            tool: tool.into(),
+            connection: Some("Shop".into()),
+            driver: None,
+            tag: tm_core::Tag::Production,
+            subject: Some(subject.into()),
+            changes: tool == "run_query",
+            elsewhere: None,
+        };
+        let metric = call("add_metric", "-- Bar chart \"Sales\" on Board 1\nSELECT day, sum(total)\n  FROM orders");
+        let told = ("Claude asks to add to the boards of Shop".into(), "Bar chart \"Sales\" on Board 1: SELECT day, sum(total) FROM orders".into());
+        assert_eq!(asked(&metric, "Claude"), told);
+        let database = call("create_database", "A disposable PostgreSQL database for a day, with the tables of Shop (no rows)");
+        assert_eq!(asked(&database, "Claude").0, "Claude asks for a disposable database");
+        assert_eq!(asked(&call("run_query", "DELETE FROM orders"), "Claude").0, "Claude asks to change Shop");
+    }
 
     #[test]
     fn statements_fit_on_a_line() {
