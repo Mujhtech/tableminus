@@ -40,6 +40,8 @@ pub struct Options {
     pub batch_size: usize,
     /// PostgreSQL sessions writing rows at once.
     pub writers: usize,
+    /// Ask MySQL to compress what it sends.
+    pub compress: bool,
     pub phase: Phase,
     /// Only these tables; `None` for all.
     pub tables: Option<BTreeSet<String>>,
@@ -53,6 +55,7 @@ impl Default for Options {
             schema: "public".into(),
             batch_size: 5000,
             writers: 4,
+            compress: true,
             phase: Phase::All,
             tables: None,
             casts: String::new(),

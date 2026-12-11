@@ -89,6 +89,8 @@ pub struct MigrateTab {
     writers: Entity<InputState>,
     casts: Entity<TextareaState>,
     phase: Phase,
+    /// Ask MySQL to compress what it sends.
+    compress: bool,
     /// The database's tables, and those left out of the move.
     tables: Vec<String>,
     excluded: BTreeSet<String>,
@@ -182,6 +184,7 @@ impl MigrateTab {
             writers,
             casts,
             phase: Phase::All,
+            compress: Options::default().compress,
             excluded: BTreeSet::new(),
             plan: None,
             planned_for: None,
@@ -250,6 +253,7 @@ impl MigrateTab {
             schema: self.schema_name(cx),
             batch_size: if batch_size == 0 { Options::default().batch_size } else { batch_size.min(1_000_000) },
             writers: if writers == 0 { Options::default().writers } else { writers.min(16) },
+            compress: self.compress,
             phase: self.phase,
             tables: (!self.excluded.is_empty())
                 .then(|| self.tables.iter().filter(|t| !self.excluded.contains(*t)).cloned().collect()),
@@ -318,6 +322,7 @@ impl MigrateTab {
             };
             self.batch.update(cx, |input, cx| input.set_value(options.batch_size.to_string(), window, cx));
             self.writers.update(cx, |input, cx| input.set_value(options.writers.to_string(), window, cx));
+            self.compress = options.compress;
             self.casts.update(cx, |input, cx| input.set_value(options.casts.clone(), window, cx));
         }
         let options = if resume { checkpoint.options.clone() } else { self.options(cx) };
@@ -335,7 +340,12 @@ impl MigrateTab {
         if migrate {
             self.view = View::Tables;
         }
-        let source = self.source.clone();
+        // Its sessions ask MySQL to compress what it sends: far fewer bytes
+        // over a slow link.
+        let mut source = self.source.clone();
+        if options.compress {
+            source.options.insert("compress".into(), "true".into());
+        }
         let (stop, status, checking) = (self.stop.clone(), self.status.clone(), self.checking.clone());
         let (scans, scanning) = (self.scans.clone(), self.scanning.clone());
         let shared_plan = self.planned.clone();
@@ -674,6 +684,17 @@ impl MigrateTab {
                             .gap_2()
                             .child(div().w(px(110.)).text_xs().child("Writing sessions"))
                             .child(div().w(px(90.)).child(Input::new(&self.writers).small().disabled(busy))),
+                    )
+                    .child(
+                        Checkbox::new("migrate-compress")
+                            .small()
+                            .label("Compress MySQL's traffic")
+                            .checked(self.compress)
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.compress = *on;
+                                cx.notify();
+                            })),
                     ),
             )
             .child(section("Type overrides"))

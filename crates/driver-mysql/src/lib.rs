@@ -40,7 +40,10 @@ impl Mysql {
             .pass((!config.password.is_empty()).then_some(&config.password))
             .db_name((!config.database.is_empty()).then_some(&config.database))
             .socket((!config.option("socket").is_empty()).then(|| config.option("socket")))
-            .tcp_connect_timeout(Some(std::time::Duration::from_secs(10)));
+            .tcp_connect_timeout(Some(std::time::Duration::from_secs(10)))
+            // Compressed (zlib) where the server offers it, as a migration
+            // asks: far fewer bytes over a slow link, for a little CPU.
+            .compress(config.flag("compress").then(mysql::Compression::default));
         let ssl = ssl_opts(config)?;
         let (engine, connecting) = (config.driver, format!("connecting to {}", config.driver.label()));
         let opts: Opts = builder.clone().ssl_opts(ssl.clone()).into();

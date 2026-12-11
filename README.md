@@ -202,7 +202,9 @@ is sometimes skipped, so start with `wait`.
   0 or 1). `char(36)` keys become `uuid` and `bigint unsigned` becomes
   `bigint` where the data allows. Migrate makes the tables, copies the rows
   from one snapshot in key order with `COPY`, then adds indexes, foreign
-  keys, comments and identities. Stop keeps a checkpoint; Resume goes on
+  keys, comments and identities. MySQL compresses what it sends, much
+  faster over a slow link (a checkbox turns that off). Stop keeps a
+  checkpoint; Resume goes on
   from it, after a restart too. What needs a person (`ON UPDATE` triggers,
   full-text indexes, keys that failed) is written out as SQL to review.
   Views, functions, procedures and triggers are translated to PostgreSQL
