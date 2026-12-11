@@ -1051,6 +1051,28 @@ impl DiagramTab {
                     .child("Drag to move · pinch or ⌘-scroll to zoom · double-click to open"),
             )
             .child(
+                Button::new("diagram-export")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Upload)
+                    .tooltip("Export the diagram as a picture")
+                    .disabled(self.loading.is_some() || tables == 0)
+                    .dropdown_menu({
+                        let view = cx.entity().downgrade();
+                        move |menu, _, _| {
+                            [(Picture::Png, "Export as PNG…"), (Picture::Svg, "Export as SVG…")].into_iter().fold(
+                                menu,
+                                |menu, (picture, label)| {
+                                    let view = view.clone();
+                                    menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                        view.update(cx, |this, cx| this.export(picture, window, cx)).ok();
+                                    }))
+                                },
+                            )
+                        }
+                    }),
+            )
+            .child(
                 Button::new("diagram-arrange")
                     .ghost()
                     .small()
