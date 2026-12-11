@@ -315,6 +315,8 @@ impl AppView {
             match event {
                 sessions::SessionTabsEvent::Select(ix) => this.activate(*ix, window, cx),
                 sessions::SessionTabsEvent::Close(ix) => this.close_session(*ix, window, cx),
+                sessions::SessionTabsEvent::CloseOthers(ix) => this.close_sessions(Some(*ix), window, cx),
+                sessions::SessionTabsEvent::CloseAll => this.close_sessions(None, window, cx),
                 sessions::SessionTabsEvent::Add => this.open_another(window, cx),
             }
         });
@@ -834,6 +836,51 @@ impl AppView {
                         }
                     })
                     .ok();
+                    true
+                })
+        });
+    }
+
+    /// Close every connection but `keep` (every one, given `None`), after
+    /// asking if those have changes not yet committed.
+    fn close_sessions(&mut self, keep: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let closing: Vec<usize> = (0..self.sessions.len()).filter(|&ix| Some(ix) != keep).collect();
+        match closing.as_slice() {
+            [] => return,
+            // One: as its own close button does.
+            [only] => return self.close_session(*only, window, cx),
+            _ => {}
+        }
+        let count = closing.len();
+        let pending: usize = closing.iter().map(|&ix| self.sessions[ix].workspace.read(cx).pending_changes(cx)).sum();
+        let kept = keep.and_then(|ix| self.sessions.get(ix)).map(|s| s.workspace.downgrade());
+        let closing: Vec<_> = closing.iter().map(|&ix| self.sessions[ix].workspace.downgrade()).collect();
+        let close = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            for workspace in &closing {
+                if let Some(ix) = this.sessions.iter().position(|s| s.workspace.downgrade() == *workspace) {
+                    this.remove_session(ix, window, cx);
+                }
+            }
+            if let Some(ix) = kept.as_ref().and_then(|kept| this.sessions.iter().position(|s| s.workspace.downgrade() == *kept)) {
+                this.activate(ix, window, cx);
+            }
+        };
+        if pending == 0 {
+            close(self, window, cx);
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        let close = std::rc::Rc::new(close);
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (weak, close) = (weak.clone(), close.clone());
+            alert
+                .confirm()
+                .title(format!("Close {count} connections?"))
+                .description(format!("{pending} pending change{} will be lost.", plural(pending)))
+                .ok_text("Close")
+                .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    weak.update(cx, |this, cx| close(this, window, cx)).ok();
                     true
                 })
         });

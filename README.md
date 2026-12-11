@@ -129,7 +129,8 @@ is sometimes skipped, so start with `wait`.
   statements run on connecting, keep-alive pings, connect from a URL,
   import / export (without passwords), passwords in the macOS keychain, one
   connection per window (⌘N), or several in one window as tabs (⌘⇧O opens
-  another, ⌃⌘] and ⌃⌘[ switch)
+  another, ⌃⌘] and ⌃⌘[ switch; right-click one to close it, the others or
+  all)
 - **Safe mode**, per connection, in TablePlus's levels: silent, alert before
   writes or before every statement, the password before writes or before
   every statement, or read only (no editing, no Drop); left empty, a
@@ -142,9 +143,9 @@ is sometimes skipped, so start with `wait`.
   its structure, rename or duplicate it, ask the assistant about it, export
   it (or several tables, a file each, with Export Tables…), back up, import
   CSV, truncate or drop it; a schema to create or drop one. Each database's
-  tabs open again as they were left, unsaved queries included. A tab closed
-  with pending changes keeps them pending, and opening its table brings it
-  back
+  tabs open again as they were left, unsaved queries included. Right-click a
+  tab to close it, the others or all, or to rename a query. A tab closed with
+  pending changes keeps them pending, and opening its table brings it back
 - **Table tabs**: paged grid, WHERE filter, server-side sort; inline editing
   with pending changes, on every engine including Redis keys and MongoDB
   documents; ⌘V pastes a value, or a tab-separated block from a

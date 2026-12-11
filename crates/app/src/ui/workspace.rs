@@ -16,7 +16,7 @@ use gpui_kit::{
         h_flex, h_resizable,
         input::{Input, InputEvent, InputState},
         kbd::Kbd,
-        menu::{ContextMenuExt as _, PopupMenuItem},
+        menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
         popover::{Popover, PopoverState},
         resizable_panel,
         spinner::Spinner,
@@ -93,6 +93,18 @@ impl TabItem {
             }
             TabItem::Query(tab) => tab.read(cx).data_changes(cx),
             _ => 0,
+        }
+    }
+
+    fn entity_id(&self) -> EntityId {
+        match self {
+            TabItem::Table(tab) => tab.entity_id(),
+            TabItem::Query(tab) => tab.entity_id(),
+            TabItem::Diagram(tab) => tab.entity_id(),
+            TabItem::Migrate(tab) => tab.entity_id(),
+            TabItem::Metrics(tab) => tab.entity_id(),
+            TabItem::Processes(tab) => tab.entity_id(),
+            TabItem::Users(tab) => tab.entity_id(),
         }
     }
 
@@ -2602,6 +2614,72 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Close every tab but `keep` (every one, given `None`): a tab's menu's
+    /// Close Others and Close All. As with one tab, their pending changes
+    /// stay pending. A query with unsaved edits to its file stays open:
+    /// closing it asks, one tab at a time.
+    fn close_tabs(&mut self, keep: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let kept = keep.and_then(|ix| self.tabs.get(ix)).map(TabItem::entity_id);
+        let mut closed = Vec::new();
+        let mut unsaved = Vec::new();
+        for tab in &self.tabs {
+            if Some(tab.entity_id()) == kept {
+                continue;
+            }
+            if matches!(tab, TabItem::Query(q) if q.read(cx).unsaved()) {
+                unsaved.push(tab.title(cx));
+            } else {
+                closed.push(tab.clone());
+            }
+        }
+        if !closed.is_empty() {
+            let ids: Vec<_> = closed.iter().map(TabItem::entity_id).collect();
+            let front = self.tabs.get(self.active).map(TabItem::entity_id);
+            self.tabs.retain(|tab| !ids.contains(&tab.entity_id()));
+            self.tabs_changed(cx);
+            // The tab kept in front, else the one in front if it stayed.
+            let front = kept.or(front.filter(|id| !ids.contains(id)));
+            self.active = front.and_then(|id| self.tabs.iter().position(|t| t.entity_id() == id)).unwrap_or(0);
+            if self.tabs.is_empty() {
+                self.focus_handle.focus(window, cx);
+            } else {
+                self.activate(self.active, window, cx);
+            }
+            cx.notify();
+            self.keep_closed(closed, window, cx);
+        }
+        match unsaved.as_slice() {
+            [] => {}
+            [name] => window.push_toast(Toast::info(format!("{name} stays open: its changes aren't saved")), cx),
+            _ => window.push_toast(Toast::info(format!("{} queries stay open: their changes aren't saved", unsaved.len())), cx),
+        }
+    }
+
+    /// A query tab's title, from its menu. A query kept in a file is named
+    /// after the file, so only the others are renamed this way.
+    fn rename_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(TabItem::Query(tab)) = self.tabs.get(ix).cloned() else {
+            return;
+        };
+        if tab.read(cx).path.is_some() {
+            return;
+        }
+        let initial = tab.read(cx).title.to_string();
+        let weak = cx.entity().downgrade();
+        let on_name = move |name: String, _, _: &mut Window, cx: &mut App| {
+            tab.update(cx, |tab, cx| {
+                tab.title = name.into();
+                cx.notify();
+            });
+            weak.update(cx, |this, cx| {
+                this.tabs_changed(cx);
+                cx.notify();
+            })
+            .ok();
+        };
+        name_dialog::open("Rename Query", initial, "Rename", None, on_name, window, cx);
+    }
+
     fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.tabs.len() {
             return;
@@ -3608,12 +3686,35 @@ impl Workspace {
             TabItem::Users(tab) => tab.clone().into_any_element(),
         };
 
+        // A right-clicked tab's menu, as in editors and browsers.
+        let renames: Vec<bool> =
+            self.tabs.iter().map(|tab| matches!(tab, TabItem::Query(q) if q.read(cx).path.is_none())).collect();
+        let weak = cx.entity().downgrade();
+        let tab_menu = move |ix: usize, menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            let item = |label: &'static str, act: fn(&mut Self, usize, &mut Window, &mut Context<Self>)| {
+                let weak = weak.clone();
+                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    weak.update(cx, |this, cx| act(this, ix, window, cx)).ok();
+                })
+            };
+            menu.when(renames.get(ix) == Some(&true), |menu| {
+                menu.item(item("Rename…", |this, ix, window, cx| this.rename_tab(ix, window, cx))).separator()
+            })
+            .item(item("Close", |this, ix, window, cx| this.close_tab(ix, window, cx)))
+            .item(
+                item("Close Others", |this, ix, window, cx| this.close_tabs(Some(ix), window, cx))
+                    .disabled(renames.len() < 2),
+            )
+            .item(item("Close All", |this, _, window, cx| this.close_tabs(None, window, cx)))
+        };
+
         v_flex()
             .size_full()
             .child(
                 TabBar::new("tabs")
                     .children(tabs)
                     .selected_index(self.active)
+                    .context_menu(tab_menu)
                     .on_click(cx.listener(|this, ix: &usize, window, cx| {
                         this.activate(*ix, window, cx)
                     })),

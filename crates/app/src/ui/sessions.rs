@@ -8,6 +8,7 @@ use gpui_kit::{
         ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
+        menu::{ContextMenuExt as _, PopupMenuItem},
     },
     prelude::FluentBuilder as _,
     *,
@@ -27,6 +28,9 @@ pub struct SessionItem {
 pub enum SessionTabsEvent {
     Select(usize),
     Close(usize),
+    /// Close every connection but this one.
+    CloseOthers(usize),
+    CloseAll,
     /// Open another connection.
     Add,
 }
@@ -57,6 +61,8 @@ impl Render for SessionTabs {
         let theme = cx.theme();
         let (border, muted, hover) = (theme.border, theme.muted_foreground, theme.list_hover);
         let (bar, active_bg) = (theme.title_bar, theme.background);
+        let count = self.items.len();
+        let weak = cx.entity().downgrade();
         // Like macOS's own window tabs, and unlike the table tabs below:
         // the tabs share the width, their titles centred, a close button
         // at the left on hover.
@@ -110,6 +116,20 @@ impl Render for SessionTabs {
                 .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(item.name.clone()))
                 // Production and the like keep their colour here too.
                 .when_some(tag, |d, color| d.child(div().flex_shrink_0().size(px(6.)).rounded_full().bg(color)))
+                .context_menu({
+                    let weak = weak.clone();
+                    move |menu, _, _| {
+                        let item = |label: &'static str, event: fn(usize) -> SessionTabsEvent| {
+                            let weak = weak.clone();
+                            PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                weak.update(cx, |_, cx| cx.emit(event(ix))).ok();
+                            })
+                        };
+                        menu.item(item("Close", SessionTabsEvent::Close))
+                            .item(item("Close Others", SessionTabsEvent::CloseOthers).disabled(count < 2))
+                            .item(item("Close All", |_| SessionTabsEvent::CloseAll))
+                    }
+                })
                 .when(item.pending, |d| {
                     d.child(
                         div()
