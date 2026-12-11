@@ -30,6 +30,10 @@ actions!(
         /// Charts, scoreboards and tables fed by queries, on a canvas.
         ShowMetrics,
         NewTable,
+        /// A function, procedure or sequence to write in a query tab.
+        NewFunction,
+        NewProcedure,
+        NewSequence,
         /// Dump the database to an SQL file.
         BackupDatabase,
         /// Run an SQL file against the connection.

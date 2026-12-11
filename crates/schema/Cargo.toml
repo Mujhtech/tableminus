@@ -10,3 +10,4 @@ tm-core.workspace = true
 
 [dev-dependencies]
 tm-connect.workspace = true
+tm-sql.workspace = true

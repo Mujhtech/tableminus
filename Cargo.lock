@@ -9805,6 +9805,7 @@ version = "0.1.0"
 dependencies = [
  "tm-connect",
  "tm-core",
+ "tm-sql",
 ]
 
 [[package]]

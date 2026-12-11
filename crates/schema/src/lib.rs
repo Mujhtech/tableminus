@@ -17,6 +17,7 @@ mod ddl;
 mod enums;
 mod foreign;
 mod processes;
+mod routines;
 mod users;
 mod tables;
 mod triggers;
@@ -32,6 +33,7 @@ pub use users::{
 pub use processes::{cancels_queries, ends_sessions, kill_process, process_list};
 pub use enums::enum_type_edits;
 pub use foreign::{Rebuild, add_foreign_key, alters_foreign_keys, drop_foreign_key, foreign_key_actions, has_on_update};
+pub use routines::{drop_object, makes_objects, new_object};
 pub use tables::{duplicate_table, rename_table};
 pub use triggers::{drop_trigger, edit_trigger, makes_triggers, new_trigger};
 pub use types::{TypeKind, column_types, default_suggestions, is_binary, type_kind};

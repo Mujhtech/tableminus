@@ -886,6 +886,60 @@ impl Workspace {
         .detach();
     }
 
+    /// A function, procedure, sequence or type to write in a query tab, in
+    /// `schema` (the connection's own when `None`).
+    fn new_object(&mut self, kind: ObjectKind, schema: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        match tm_schema::new_object(self.db.dialect(), kind, schema.as_deref()) {
+            Some(sql) => {
+                self.open_query(format!("New {}", kind.label()), &sql, window, cx);
+            }
+            None => {
+                let message = format!("This engine has no {}s to create", kind.label().to_lowercase());
+                window.push_toast(Toast::info(message), cx)
+            }
+        }
+    }
+
+    /// The File menu's New Function…, New Procedure… and New Sequence…: in
+    /// the active table's schema, as New Table… does.
+    fn new_object_here(&mut self, kind: ObjectKind, window: &mut Window, cx: &mut Context<Self>) {
+        let schema = match self.tabs.get(self.active) {
+            Some(TabItem::Table(tab)) => tab.read(cx).table.schema.clone(),
+            _ => None,
+        };
+        self.new_object(kind, schema, window, cx);
+    }
+
+    /// Drop `object`, after showing the statement.
+    fn drop_object(&mut self, object: ObjectInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let dialect = self.db.dialect();
+        let statement = match tm_schema::drop_object(dialect, &object) {
+            Ok(statement) => statement,
+            Err(err) => return window.push_toast(Toast::error(err.to_string()), cx),
+        };
+        let (weak, db, name) = (cx.entity().downgrade(), self.db.clone(), object.display_name());
+        let statements = vec![statement];
+        let to_run = statements.clone();
+        let title = format!("Drop the {} {name}?", object.kind.label().to_lowercase());
+        sql_dialog::confirm(window, cx, title, None, &statements, dialect, "Drop", true, move |window, cx| {
+            let (db, statements, weak, name) = (db.clone(), to_run.clone(), weak.clone(), name.clone());
+            let task = cx.background_spawn(async move { sql_dialog::run_batch(db.as_ref(), &statements) });
+            window
+                .spawn(cx, async move |cx| {
+                    let result = task.await;
+                    weak.update_in(cx, |this, window, cx| {
+                        match result {
+                            Ok(_) => window.push_toast(Toast::success(format!("Dropped {name}")), cx),
+                            Err(err) => window.push_toast(Toast::error(super::error_text(&err)), cx),
+                        }
+                        this.load_objects(cx);
+                    })
+                    .ok();
+                })
+                .detach();
+        });
+    }
+
     /// ⌘K: list the server's databases and reconnect to the one picked.
     fn database_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let db = self.db.clone();
@@ -3200,13 +3254,37 @@ impl Workspace {
         open: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.fold_row(key, level, open, cx)
+        let kind = match label {
+            "Functions" => Some(ObjectKind::Function),
+            "Procedures" => Some(ObjectKind::Procedure),
+            "Sequences" => Some(ObjectKind::Sequence),
+            "Types" => Some(ObjectKind::Type),
+            _ => None,
+        };
+        let makes = kind.filter(|kind| self.db.can_edit() && tm_schema::makes_objects(self.db.dialect(), *kind));
+        // Its key is `kind:SCHEMA:LABEL`; a schema the server has, else
+        // the connection's own.
+        let schema = key.strip_prefix("kind:").and_then(|k| k.rsplit_once(':')).map(|(schema, _)| schema.to_string());
+        let schema = schema.filter(|schema| self.schemas.contains(schema));
+        let row = self
+            .fold_row(key, level, open, cx)
             .text_xs()
             .font_semibold()
             .text_color(cx.theme().muted_foreground)
             .child(div().ml_1().flex_1().child(label.to_uppercase()))
-            .child(div().font_normal().child(count.to_string()))
-            .into_any_element()
+            .child(div().font_normal().child(count.to_string()));
+        let Some(kind) = makes else {
+            return row.into_any_element();
+        };
+        let weak = cx.entity().downgrade();
+        row.context_menu(move |menu, _, _| {
+            let (weak, schema) = (weak.clone(), schema.clone());
+            menu.item(PopupMenuItem::new(format!("New {}…", kind.label())).on_click(move |_, window, cx| {
+                let schema = schema.clone();
+                weak.update(cx, |this, cx| this.new_object(kind, schema, window, cx)).ok();
+            }))
+        })
+        .into_any_element()
     }
 
     fn table_row(
@@ -3288,6 +3366,9 @@ impl Workspace {
 
     fn object_row(&self, ix: usize, object: ObjectInfo, level: usize, cx: &mut Context<Self>) -> AnyElement {
         let signature: SharedString = format!("{} {}", object.display_name(), object.signature).into();
+        let writable = self.db.can_edit();
+        let makes = writable && tm_schema::makes_objects(self.db.dialect(), object.kind);
+        let (weak, menu_object) = (cx.entity().downgrade(), object.clone());
         h_flex()
             .id(("object", ix))
             .w_full()
@@ -3314,7 +3395,39 @@ impl Workspace {
             )
             .tooltip(move |window, cx| Tooltip::new(signature.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, window, cx| this.open_object(object.clone(), window, cx)))
+            .context_menu(move |menu, _, _| Self::object_menu(weak.clone(), menu_object.clone(), writable, makes, menu))
             .into_any_element()
+    }
+
+    /// The right-click menu of a function, procedure, sequence or type.
+    fn object_menu(
+        weak: WeakEntity<Self>,
+        object: ObjectInfo,
+        writable: bool,
+        makes: bool,
+        menu: gpui_kit::component::menu::PopupMenu,
+    ) -> gpui_kit::component::menu::PopupMenu {
+        let item = |label: String, action: fn(&mut Self, ObjectInfo, &mut Window, &mut Context<Self>)| {
+            let (weak, object) = (weak.clone(), object.clone());
+            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                let object = object.clone();
+                weak.update(cx, |this, cx| action(this, object, window, cx)).ok();
+            })
+        };
+        let kind = object.kind.label();
+        menu.item(item("Open".into(), |this, object, window, cx| this.open_object(object, window, cx)))
+            .item(item("Copy Name".into(), |_, object, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(object.name.clone()))
+            }))
+            .when(writable, |menu| menu.separator())
+            .when(makes, |menu| {
+                menu.item(item(format!("New {kind}…"), |this, object, window, cx| {
+                    this.new_object(object.kind, object.schema.clone(), window, cx)
+                }))
+            })
+            .when(writable, |menu| {
+                menu.item(item(format!("Drop {kind}…"), |this, object, window, cx| this.drop_object(object, window, cx)))
+            })
     }
 
     fn render_history(&self, query: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -4015,6 +4128,15 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &QuickOpen, window, cx| this.quick_open(window, cx)))
             .on_action(cx.listener(|this, _: &SwitchDatabase, window, cx| this.database_picker(window, cx)))
             .on_action(cx.listener(|this, _: &NewTable, window, cx| this.new_table(window, cx)))
+            .on_action(cx.listener(|this, _: &NewFunction, window, cx| {
+                this.new_object_here(ObjectKind::Function, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NewProcedure, window, cx| {
+                this.new_object_here(ObjectKind::Procedure, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NewSequence, window, cx| {
+                this.new_object_here(ObjectKind::Sequence, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &BackupDatabase, window, cx| this.backup(None, window, cx)))
             .on_action(cx.listener(|this, _: &RestoreDatabase, window, cx| this.restore(window, cx)))
             // Every pending change, together: rows, results, structure and
