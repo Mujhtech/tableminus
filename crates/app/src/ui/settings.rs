@@ -637,7 +637,7 @@ impl SettingsView {
                         .child(pane(Page::Table, IconName::Table, cx))
                         .child(pane(Page::Keymap, IconName::Keyboard, cx))
                         .child(pane(Page::Security, IconName::ShieldCheck, cx))
-                        .child(pane(Page::Ai, IconName::Sparkles, cx))
+                        .child(pane(Page::Ai, IconName::MessageSquareText, cx))
                         .child(pane(Page::Agents, IconName::Bot, cx)),
                 ),
         )

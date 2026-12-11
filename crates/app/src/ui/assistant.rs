@@ -490,7 +490,7 @@ impl AssistantPanel {
             .gap_2()
             .px_6()
             .text_center()
-            .child(Icon::new(IconName::Sparkles).size_6().text_color(cx.theme().muted_foreground))
+            .child(Icon::new(IconName::MessageSquareText).size_6().text_color(cx.theme().muted_foreground))
             .child(div().text_sm().font_medium().child("The assistant is off"))
             .child(
                 div()

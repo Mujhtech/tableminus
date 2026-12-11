@@ -1047,6 +1047,7 @@ impl StructureView {
                                 .xsmall()
                                 .icon(IconName::Plus)
                                 .label("Column")
+                                .accessibility_label("Add column")
                                 .tooltip_with_action("Add a column", &InsertRow, Some("TableTab"))
                                 .on_click(cx.listener(|this, _, window, cx| this.insert(window, cx))),
                         )
@@ -1055,6 +1056,7 @@ impl StructureView {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Minus)
+                                .accessibility_label("Drop selected column")
                                 .tooltip_with_action("Drop the selected column", &DeleteRows, Some("TableTab"))
                                 .on_click(cx.listener(|this, _, window, cx| this.delete(window, cx))),
                         )
@@ -1078,6 +1080,7 @@ impl StructureView {
                             .xsmall()
                             .icon(IconName::Plus)
                             .label("Index")
+                            .accessibility_label("Add index")
                             .tooltip_with_action("Add an index", &InsertRow, Some("TableTab"))
                             .on_click(cx.listener(|this, _, window, cx| this.new_index(window, cx))),
                     )
@@ -1086,6 +1089,7 @@ impl StructureView {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Minus)
+                            .accessibility_label("Drop selected index")
                             .tooltip_with_action("Drop the selected index", &DeleteRows, Some("TableTab"))
                             .disabled(self.structure.indexes.is_empty())
                             .on_click(cx.listener(|this, _, window, cx| this.drop_index(window, cx))),
@@ -1101,6 +1105,7 @@ impl StructureView {
                             .xsmall()
                             .icon(IconName::Plus)
                             .label("Foreign Key")
+                            .accessibility_label("Add foreign key")
                             .tooltip_with_action("Add a foreign key", &InsertRow, Some("TableTab"))
                             .on_click(cx.listener(|this, _, window, cx| this.new_foreign_key(window, cx))),
                     )
@@ -1109,6 +1114,7 @@ impl StructureView {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Minus)
+                            .accessibility_label("Drop selected foreign key")
                             .tooltip_with_action("Drop the selected foreign key", &DeleteRows, Some("TableTab"))
                             .disabled(self.structure.foreign_keys.is_empty())
                             .on_click(cx.listener(|this, _, window, cx| this.drop_foreign_key(window, cx))),
@@ -1124,6 +1130,7 @@ impl StructureView {
                             .xsmall()
                             .icon(IconName::Plus)
                             .label("Check")
+                            .accessibility_label("Add check constraint")
                             .tooltip_with_action("Add a check", &InsertRow, Some("TableTab"))
                             .on_click(cx.listener(|this, _, window, cx| this.new_check(window, cx))),
                     )
@@ -1132,6 +1139,7 @@ impl StructureView {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Minus)
+                            .accessibility_label("Drop selected check constraint")
                             .tooltip_with_action("Drop the selected check", &DeleteRows, Some("TableTab"))
                             .disabled(self.structure.checks.is_empty())
                             .on_click(cx.listener(|this, _, window, cx| this.drop_check(window, cx))),
@@ -1147,12 +1155,16 @@ impl StructureView {
                             .xsmall()
                             .icon(IconName::Plus)
                             .label("Trigger")
+                            .accessibility_label("Add trigger")
                             .tooltip("Write a trigger in a query tab")
                             .on_click(cx.listener(|this, _, _, cx| this.new_trigger(cx))),
                     )
                     .when(!self.structure.triggers.is_empty(), |row| {
-                        let edit = Button::new("edit-trigger").label("Edit").tooltip("Edit a trigger in a query tab");
-                        let drop = Button::new("drop-trigger").label("Drop").tooltip("Drop a trigger");
+                        let edit = Button::new("edit-trigger")
+                            .label("Edit")
+                            .accessibility_label("Edit trigger")
+                            .tooltip("Edit a trigger in a query tab");
+                        let drop = Button::new("drop-trigger").label("Drop").accessibility_label("Drop trigger").tooltip("Drop a trigger");
                         row.child(self.trigger_menu(edit, Self::edit_trigger, cx))
                             .child(self.trigger_menu(drop, Self::drop_trigger, cx))
                     })

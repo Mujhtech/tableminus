@@ -209,7 +209,7 @@ is sometimes skipped, so start with `wait`.
   (it sees table and column names and types, never rows); **Fix with AI** on
   a failed statement, with Replace to put the fix in its place; **Explain with
   AI** (⌥⌘E), with the plan after Explain; **Ask AI about a table** (the
-  sparkle in a table tab's footer, or the sidebar's menu), with its columns,
+  speech bubble in a table tab's footer, or the sidebar's menu), with its columns,
   indexes, foreign keys and filter. Queries in answers run only when you run
   them. Each connection's chats are kept (the latest twenty); the last one
   comes back, and Recent Chats reopens the others. Set a provider in

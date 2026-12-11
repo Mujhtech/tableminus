@@ -1104,8 +1104,8 @@ impl TableDelegate for ResultGrid {
         }
         let col_ix = self.data_col(col_ix);
         let arrow = match self.sort {
-            Some((col, true)) if col == col_ix => Some(IconName::ChevronUp),
-            Some((col, false)) if col == col_ix => Some(IconName::ChevronDown),
+            Some((col, true)) if col == col_ix => Some(IconName::SortAscending),
+            Some((col, false)) if col == col_ix => Some(IconName::SortDescending),
             _ => None,
         };
         h_flex()

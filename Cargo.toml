@@ -18,6 +18,7 @@ keyring = "4.2.0"
 mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "buffer-pool", "native-tls"] }
 postgres = "0.19.14"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+rust-embed = "8.14.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sqlformat = "0.5.1"

@@ -15,7 +15,7 @@ use std::{
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
+        ActiveTheme as _, Icon, Selectable as _, Side, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         chart::{BarChart, LineChart, PieChart},
         h_flex,
@@ -31,7 +31,9 @@ use tm_core::{Ask, ConnectionConfig, Database, Dialect, QueryResult, TableInfo, 
 use tm_export::Format;
 
 use super::{
-    backup, export,
+    backup,
+    connections::{driver_badge, driver_icon},
+    export,
     grid::ResultGrid,
     guard::{self, Guard},
     import,
@@ -49,6 +51,24 @@ const SNAP: f32 = 10.;
 const HEADER: f32 = 28.;
 const SIDEBAR: f32 = 180.;
 const SETTINGS: f32 = 300.;
+
+impl Kind {
+    fn icon(self) -> IconName {
+        match self {
+            Self::Table => IconName::Table,
+            Self::Scoreboard => IconName::Hash,
+            Self::Bar => IconName::ChartColumn,
+            Self::Line => IconName::ChartLine,
+            Self::Pie => IconName::ChartPie,
+            Self::Input => IconName::TextCursorInput,
+            Self::Dropdown => IconName::ChevronsUpDown,
+            Self::Button => IconName::SquareMousePointer,
+            Self::Exporter => IconName::FileDown,
+            Self::Importer => IconName::FileUp,
+            Self::Connection => IconName::Plug,
+        }
+    }
+}
 
 /// What an object has now, apart from what is saved.
 #[derive(Default)]
@@ -1117,6 +1137,8 @@ impl MetricsTab {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();
         let theme = cx.theme();
+        let refresh_action = if self.running { "Pause automatic refresh" } else { "Resume automatic refresh" };
+        let lock_action = if self.locked { "Unlock board layout" } else { "Lock board layout" };
         h_flex()
             .h(px(40.))
             .flex_shrink_0()
@@ -1131,7 +1153,8 @@ impl MetricsTab {
                     .small()
                     .icon(if self.running { IconName::CirclePause } else { IconName::CirclePlay })
                     .label(if self.running { "Refreshing" } else { "Paused" })
-                    .tooltip("Start or stop the timed refreshes")
+                    .accessibility_label(refresh_action)
+                    .tooltip(refresh_action)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.running = !this.running;
                         cx.notify();
@@ -1149,9 +1172,11 @@ impl MetricsTab {
                         move |menu, _, _| {
                             Kind::ALL.into_iter().fold(menu, |menu, kind| {
                                 let view = view.clone();
-                                menu.item(PopupMenuItem::new(kind.label()).on_click(move |_, window, cx| {
-                                    view.update(cx, |this, cx| this.add(kind, window, cx)).ok();
-                                }))
+                                menu.item(
+                                    PopupMenuItem::new(kind.label()).icon(kind.icon()).on_click(move |_, window, cx| {
+                                        view.update(cx, |this, cx| this.add(kind, window, cx)).ok();
+                                    }),
+                                )
                             })
                         }
                     }),
@@ -1162,7 +1187,8 @@ impl MetricsTab {
                     .small()
                     .selected(self.locked)
                     .icon(if self.locked { IconName::Lock } else { IconName::LockOpen })
-                    .tooltip("Lock: objects can't be moved, resized or linked")
+                    .accessibility_label(lock_action)
+                    .tooltip(lock_action)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.locked = !this.locked;
                         cx.notify();
@@ -1172,10 +1198,12 @@ impl MetricsTab {
                 Button::new("metrics-grid")
                     .ghost()
                     .small()
+                    .w_10()
                     .selected(self.show_grid)
                     .icon(IconName::LayoutGrid)
                     .dropdown_caret(true)
-                    .tooltip("The grid and the links between objects")
+                    .accessibility_label("Grid and link options")
+                    .tooltip("Grid and link options")
                     .dropdown_menu(move |menu, _, _| {
                         let item = |label: &'static str, act: fn(&mut MetricsTab, &mut Context<MetricsTab>)| {
                             let view = view.clone();
@@ -1228,6 +1256,7 @@ impl MetricsTab {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Plus)
+                            .accessibility_label("New board")
                             .tooltip("New board")
                             .on_click(cx.listener(|this, _, window, cx| this.new_board(window, cx))),
                     ),
@@ -1245,7 +1274,7 @@ impl MetricsTab {
                     .gap_2()
                     .when(ix == self.active, |d| d.bg(theme.list_active).text_color(theme.foreground))
                     .hover(|d| d.bg(theme.list_hover))
-                    .child(Icon::new(IconName::ChartPie).size(px(14.)).text_color(theme.muted_foreground))
+                    .child(Icon::new(IconName::LayoutDashboard).size(px(14.)).text_color(theme.muted_foreground))
                     .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(board.name.clone()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.active != ix {
@@ -1385,14 +1414,17 @@ impl MetricsTab {
             .border_b_1()
             .border_color(theme.border)
             .when(!locked, |d| d.cursor_grab())
+            .child(Icon::new(object.kind.icon()).size(px(14.)).text_color(theme.muted_foreground))
             .child(div().flex_1().min_w_0().text_xs().font_semibold().overflow_hidden().whitespace_nowrap().text_ellipsis().child(object.label.clone()))
             .when(object.kind.shows_rows(), |d| {
+                let name = if object.label.is_empty() { object.kind.label() } else { &object.label };
                 d.child(
                     Button::new(("object-refresh", id as usize))
                         .ghost()
                         .xsmall()
                         .icon(IconName::RefreshCw)
                         .loading(loading)
+                        .accessibility_label(format!("Refresh {name}"))
                         .tooltip("Refresh")
                         .on_click(cx.listener(move |this, _, _, cx| this.refresh(id, cx))),
                 )
@@ -1561,6 +1593,7 @@ impl MetricsTab {
                         Button::new(("transfer", id as usize))
                             .primary()
                             .small()
+                            .icon(object.kind.icon())
                             .loading(live.is_some_and(|l| l.loading))
                             .label(label)
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1579,7 +1612,7 @@ impl MetricsTab {
             }
             Kind::Connection => {
                 let saved = (object.connection != 0).then(|| AppState::store(cx).connection_list()).unwrap_or_default();
-                let name = saved.iter().find(|c| c.id == object.connection).map(|c| c.name.clone());
+                let connection = saved.iter().find(|c| c.id == object.connection);
                 let remote = self.remotes.get(&id);
                 let (dot, status) = match remote {
                     Some(Remote { error: Some(error), .. }) => (theme.danger, error.clone()),
@@ -1597,7 +1630,7 @@ impl MetricsTab {
                     .child(
                         h_flex()
                             .gap_1p5()
-                            .child(div().size(px(8.)).rounded_full().bg(dot).flex_shrink_0())
+                            .when_some(connection, |d, c| d.child(driver_badge(c.driver, 18., cx)))
                             .child(
                                 div()
                                     .text_sm()
@@ -1605,7 +1638,7 @@ impl MetricsTab {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .child(name.unwrap_or_else(|| "No connection chosen".into())),
+                                    .child(connection.map_or_else(|| "No connection chosen".into(), |c| c.name.clone())),
                             )
                             .when(!object.database.is_empty(), |d| {
                                 d.child(div().text_xs().text_color(muted).child(format!("/ {}", object.database)))
@@ -1614,6 +1647,7 @@ impl MetricsTab {
                     .child(
                         h_flex()
                             .gap_1()
+                            .child(div().size(px(7.)).rounded_full().bg(dot).flex_shrink_0())
                             .child(
                                 div()
                                     .flex_1()
@@ -1874,22 +1908,41 @@ impl MetricsTab {
         };
         let connection_menu = {
             let saved = AppState::store(cx).connection_list();
-            let label = saved.iter().find(|c| c.id == object.connection).map_or("Choose a connection".into(), |c| c.name.clone());
+            let selected = saved.iter().find(|c| c.id == object.connection);
+            let label = selected.map_or_else(|| "Choose a connection".into(), |c| c.name.clone());
             let weak = weak.clone();
-            Button::new("object-connection").outline().small().w_full().justify_start().label(label).dropdown_caret(true).dropdown_menu(
-                move |menu, _, _| {
-                    saved.iter().fold(menu, |menu, c| {
+            Button::new("object-connection")
+                .outline()
+                .small()
+                .w_full()
+                .justify_start()
+                .accessibility_label(label.clone())
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1p5()
+                        .when_some(selected, |d, c| d.child(driver_icon(c.driver, cx).size(px(14.)).flex_shrink_0()))
+                        .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label)),
+                )
+                .dropdown_caret(true)
+                .dropdown_menu(move |menu, _, cx| {
+                    saved.iter().fold(menu.check_side(Side::Right), |menu, c| {
                         let (weak, chosen) = (weak.clone(), c.id);
-                        menu.item(PopupMenuItem::new(c.name.clone()).checked(c.id == object.connection).on_click(move |_, _, cx| {
-                            weak.update(cx, |this, cx| {
-                                this.change(id, |o| o.connection = chosen, cx);
-                                this.reconnect(id, cx);
-                            })
-                            .ok();
-                        }))
+                        menu.item(
+                            PopupMenuItem::new(c.name.clone())
+                                .icon(driver_icon(c.driver, cx))
+                                .checked(c.id == object.connection)
+                                .on_click(move |_, _, cx| {
+                                    weak.update(cx, |this, cx| {
+                                        this.change(id, |o| o.connection = chosen, cx);
+                                        this.reconnect(id, cx);
+                                    })
+                                    .ok();
+                                }),
+                        )
                     })
-                },
-            )
+                })
         };
         let charted = matches!(object.kind, Kind::Scoreboard | Kind::Bar | Kind::Line | Kind::Pie);
         let names = metrics::names(&object.query);
@@ -1904,7 +1957,14 @@ impl MetricsTab {
                 .border_l_1()
                 .border_color(theme.border)
                 .bg(theme.sidebar)
-                .child(div().text_sm().font_semibold().child(object.kind.label()))
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .text_sm()
+                        .font_semibold()
+                        .child(Icon::new(object.kind.icon()).size(px(14.)).text_color(muted))
+                        .child(object.kind.label()),
+                )
                 .child(heading("Label"))
                 .child(Input::new(&editing.label).small())
                 .when(runs_query, |d| {

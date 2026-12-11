@@ -1129,11 +1129,17 @@ impl MigrateTab {
                     None => (None, Vec::new()),
                 };
                 let copied = code.clone().unwrap_or_else(|| issue.text.clone());
+                let copy_label = match &issue.fix {
+                    Some(Fix::Cast(_)) => "Copy type override",
+                    Some(Fix::SourceSql(_) | Fix::TargetSql(_)) => "Copy suggested SQL",
+                    None => "Copy issue text",
+                };
                 let copy = Button::new(("issue-copy", ix))
                     .ghost()
                     .xsmall()
                     .icon(IconName::Copy)
-                    .tooltip(if code.is_some() { "Copy the suggestion" } else { "Copy the text" })
+                    .accessibility_label(copy_label)
+                    .tooltip(copy_label)
                     .on_click(cx.listener(move |this, _, window, cx| this.copy_text(copied.clone(), window, cx)));
                 let where_to_run = match &issue.fix {
                     Some(Fix::SourceSql(_)) => Some("Run in MySQL"),

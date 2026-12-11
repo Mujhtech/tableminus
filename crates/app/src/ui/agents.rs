@@ -179,7 +179,8 @@ impl AgentsView {
                         .ghost()
                         .xsmall()
                         .icon(IconName::Copy)
-                        .tooltip("Copy the address")
+                        .accessibility_label("Copy local address")
+                        .tooltip("Copy local address")
                         .on_click(cx.listener(move |this, _, window, cx| this.copy(url.clone(), "the address", window, cx))),
                 )
                 .when_some(activity.tailnet_url.clone(), |this, far| {
@@ -187,8 +188,9 @@ impl AgentsView {
                         Button::new("agents-copy-tailnet")
                             .ghost()
                             .xsmall()
-                            .icon(IconName::Network)
+                            .icon(IconName::Copy)
                             .label("Tailnet")
+                            .accessibility_label("Copy tailnet address")
                             .tooltip(format!("Agents on your other machines connect at {far}. Click to copy it."))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.copy(far.clone(), "the tailnet address", window, cx)
@@ -918,7 +920,7 @@ fn connection_label(call: &tm_mcp::Call, cx: &App) -> AnyElement {
         .min_w_0()
         .text_sm()
         .when_some(call.driver, |this, driver| {
-            this.child(super::connections::driver_badge(driver, 14., cx).text_size(px(7.5)))
+            this.child(super::connections::driver_badge(driver, 14., cx))
         })
         .child(div().truncate().child(name))
         .into_any_element()
@@ -932,7 +934,7 @@ fn tool_name(tool: &str) -> (&'static str, IconName) {
         "run_query" => ("Run SQL", IconName::SquareTerminal),
         "read_schema" => ("Read schema", IconName::Network),
         "create_database" => ("New database", IconName::Container),
-        "drop_database" => ("Remove", IconName::Container),
+        "drop_database" => ("Remove", IconName::Trash),
         "list_boards" => ("List boards", IconName::LayoutDashboard),
         "add_metric" => ("Add metric", IconName::ChartColumn),
         "update_metric" => ("Change metric", IconName::Pencil),

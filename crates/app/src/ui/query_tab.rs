@@ -1233,7 +1233,7 @@ impl QueryTab {
         let fix = ai.then(|| {
             Button::new("fix-ai")
                 .small()
-                .icon(IconName::Sparkles)
+                .icon(IconName::MessageSquareText)
                 .label("Fix with AI")
                 .tooltip("Ask the assistant why it failed, and for a query that works")
                 .on_click(cx.listener(|this, _, _, cx| this.ask_fix(cx)))
@@ -1522,7 +1522,7 @@ impl QueryTab {
                             Button::new("explain-ai")
                                 .ghost()
                                 .small()
-                                .icon(IconName::Sparkles)
+                                .icon(IconName::MessageSquareText)
                                 .tooltip_with_action("Explain the query with AI", &ExplainWithAi, Some("QueryTab"))
                                 .on_click(cx.listener(|this, _, _, cx| this.ask_explain(cx))),
                         )
@@ -1532,7 +1532,7 @@ impl QueryTab {
                             Button::new("format")
                                 .ghost()
                                 .small()
-                                .icon(IconName::WandSparkles)
+                                .icon(IconName::ListIndentIncrease)
                                 .tooltip_with_action("Format SQL", &FormatSql, Some("QueryTab"))
                                 .on_click(cx.listener(|this, _, window, cx| this.format(window, cx))),
                         )
@@ -1552,7 +1552,7 @@ impl QueryTab {
                             Button::new("export")
                                 .ghost()
                                 .small()
-                                .icon(IconName::Download)
+                                .icon(IconName::Upload)
                                 .tooltip_with_action("Export result", &ExportData, Some("QueryTab"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     if let Some(source) = this.export_source(None, cx) {

@@ -8,7 +8,7 @@ use std::rc::Rc;
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         h_flex, v_flex,
     },
@@ -195,6 +195,15 @@ impl Edits {
             }
             Edits::Structure(view) => format!("{} structure", view.read(cx).table().display_name()),
             Edits::Tables(_) => "Tables".to_string(),
+        }
+    }
+
+    fn icon(&self) -> IconName {
+        match self {
+            Edits::Table(_) => IconName::Table,
+            Edits::Query(_) => IconName::SquareTerminal,
+            Edits::Structure(_) => IconName::TableProperties,
+            Edits::Tables(_) => IconName::Database,
         }
     }
 
@@ -443,7 +452,8 @@ impl Render for ChangesPreview {
                             h_flex()
                                 .gap_2()
                                 .text_sm()
-                                .child(div().font_medium().child(name))
+                                .child(Icon::new(tab.icon()).size(px(14.)).flex_shrink_0().text_color(muted))
+                                .child(div().font_medium().child(name.clone()))
                                 .child(div().text_xs().text_color(muted).child(format!(
                                     "{count} change{}",
                                     if count == 1 { "" } else { "s" }
@@ -501,10 +511,11 @@ impl Render for ChangesPreview {
                                             Button::new(("leave-out", group * 100_000 + ix))
                                                 .ghost()
                                                 .xsmall()
-                                                .icon(IconName::Close)
-                                                // Focus starts on Commit, not on the first ×.
+                                                .icon(IconName::Undo2)
+                                                // Focus starts on Commit.
                                                 .tab_stop(false)
-                                                .tooltip("Leave out this change")
+                                                .accessibility_label(format!("Revert change {} in {name}", ix + 1))
+                                                .tooltip("Revert this change")
                                                 .on_click(cx.listener(move |_, _, _, cx| {
                                                     tab.revert(change, cx);
                                                     cx.notify();

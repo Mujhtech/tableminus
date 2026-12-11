@@ -193,7 +193,7 @@ impl Driver {
         }
     }
 
-    /// The two-letter badge shown next to a connection.
+    /// A compact identifier for the engine.
     pub fn short(self) -> &'static str {
         match self {
             Driver::Sqlite => "SL",

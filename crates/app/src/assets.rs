@@ -1,9 +1,16 @@
-//! The bundled assets, with the Lucide icons drawn lighter.
+//! The app's interface glyphs, database engine marks and agent client logos.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeSet};
 
 use anyhow::Result;
 use gpui_kit::{AssetSource, SharedString, assets::AllAssets};
+use rust_embed::RustEmbed;
+
+#[derive(RustEmbed)]
+#[folder = "../../assets/icons"]
+#[prefix = "icons/"]
+#[include = "**/*.svg"]
+struct InterfaceIcons;
 
 /// Lucide draws its 24-unit icons with 2-unit strokes, which at 14–16 points
 /// reads heavier than the text beside it. 1.6 matches the UI font's weight,
@@ -14,6 +21,9 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(icon) = InterfaceIcons::get(path) {
+            return Ok(Some(icon.data));
+        }
         let data = AllAssets.load(path)?;
         if !(path.starts_with("icons/") && path.ends_with(".svg")) {
             return Ok(data);
@@ -22,7 +32,13 @@ impl AssetSource for Assets {
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        AllAssets.list(path)
+        let mut paths: BTreeSet<_> = AllAssets.list(path)?.into_iter().collect();
+        paths.extend(
+            InterfaceIcons::iter()
+                .filter(|name| name.starts_with(path))
+                .map(|name| SharedString::from(name.into_owned())),
+        );
+        Ok(paths.into_iter().collect())
     }
 }
 
@@ -38,11 +54,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn icons_are_drawn_lighter() {
-        let svg = Assets.load("icons/table.svg").unwrap().unwrap();
-        let svg = std::str::from_utf8(&svg).unwrap();
-        assert!(svg.contains(STROKE) && !svg.contains("stroke-width=\"2\""));
-        // Anything else comes through as bundled.
-        assert_eq!(lighten(b"<svg stroke-width=\"1\"/>"), None);
+    fn app_icons_take_precedence_and_custom_paths_are_listed() {
+        for path in ["icons/table.svg", "icons/engines/sqlite.svg"] {
+            let icon = InterfaceIcons::get(path).unwrap();
+            assert_eq!(Assets.load(path).unwrap().unwrap(), icon.data);
+            assert_eq!(Assets.list(path).unwrap(), vec![SharedString::from(path)]);
+        }
+    }
+
+    #[test]
+    fn other_toolkit_icons_keep_their_lighter_stroke() {
+        let svg = Assets.load("icons/accessibility.svg").unwrap().unwrap();
+        assert!(std::str::from_utf8(&svg).unwrap().contains(STROKE));
+        assert!(Assets.load("").unwrap().is_none());
     }
 }

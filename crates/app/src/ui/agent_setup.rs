@@ -6,9 +6,8 @@
 use std::path::PathBuf;
 
 use gpui_kit::{
-    assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+        ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         h_flex, v_flex,
     },
@@ -124,12 +123,14 @@ fn tilde(path: &std::path::Path, home: &std::path::Path) -> String {
     }
 }
 
-fn icon(client: Client) -> IconName {
+fn logo_path(client: Client) -> &'static str {
     match client {
-        Client::ClaudeCode | Client::Codex | Client::Gemini => IconName::SquareTerminal,
-        Client::Cursor => IconName::MousePointer2,
-        Client::Windsurf => IconName::Wind,
-        Client::Copilot => IconName::Github,
+        Client::ClaudeCode => "icons/clients/claude-code.svg",
+        Client::Codex => "icons/clients/codex.svg",
+        Client::Cursor => "icons/clients/cursor.svg",
+        Client::Windsurf => "icons/clients/windsurf.svg",
+        Client::Copilot => "icons/clients/copilot.svg",
+        Client::Gemini => "icons/clients/gemini-cli.svg",
     }
 }
 
@@ -142,7 +143,6 @@ impl Render for AgentSetup {
         let current = |added: &str, sent: &Option<String>| added == url && (token.is_none() || *sent == token);
         let theme = cx.theme();
         let (muted, border, fill) = (theme.muted_foreground, theme.border, theme.foreground.opacity(0.025));
-        let (foreground, tile) = (theme.foreground, theme.secondary);
         let (success, warning, danger) = (theme.success, theme.warning, theme.danger);
         let statuses = self.statuses.clone().unwrap_or_default();
         let rows: Vec<AnyElement> = statuses.into_iter().enumerate().map(|(ix, (client, status))| {
@@ -193,14 +193,16 @@ impl Render for AgentSetup {
                 .when(ix > 0, |this| this.border_t_1().border_color(border))
                 .child(
                     div()
-                        .size(px(28.))
+                        .size(px(24.))
                         .flex_shrink_0()
-                        .rounded(px(7.))
+                        .rounded(px(6.))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(tile)
-                        .child(Icon::new(icon(client)).small().text_color(if installed { foreground } else { muted })),
+                        .bg(white())
+                        .border_1()
+                        .border_color(black().opacity(0.10))
+                        .child(img(logo_path(client)).size(px(18.)).object_fit(ObjectFit::Contain)),
                 )
                 .child(
                     v_flex()
@@ -231,5 +233,22 @@ impl Render for AgentSetup {
             .child(div().px_1().text_xs().text_color(muted).child(
                 "Add writes TableMinus into the agent's own MCP settings; everything else in them stays as it was.",
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Client, logo_path};
+    use crate::assets::Assets;
+    use gpui_kit::AssetSource;
+    use std::collections::HashSet;
+
+    #[test]
+    fn every_client_has_a_distinct_bundled_logo() {
+        let paths = Client::ALL.map(logo_path);
+        assert_eq!(paths.iter().collect::<HashSet<_>>().len(), paths.len());
+        for path in paths {
+            assert!(Assets.load(path).unwrap().is_some(), "missing client logo {path}");
+        }
     }
 }

@@ -56,7 +56,7 @@ use super::{
 use super::changes::{Edits, TableOp, TableOps};
 use super::plural;
 use super::sql_dialog::{Batch, Stopped};
-use crate::state::AppState;
+use crate::{agents::Working, state::AppState};
 
 pub enum WorkspaceEvent {
     Disconnect,
@@ -127,7 +127,7 @@ impl TabItem {
             TabItem::Query(_) => IconName::SquareTerminal,
             TabItem::Diagram(_) => IconName::Network,
             TabItem::Migrate(_) => IconName::ArrowRightLeft,
-            TabItem::Metrics(_) => IconName::ChartPie,
+            TabItem::Metrics(_) => IconName::LayoutDashboard,
             TabItem::Processes(_) => IconName::Activity,
             TabItem::Users(_) => IconName::Users,
         }
@@ -280,6 +280,30 @@ enum MenuStatus {
     Failing(SharedString),
 }
 
+const AGENT_PULSE_MIN: f32 = 0.9;
+
+fn agent_status_icon(working: &Working, background: Hsla, min_opacity: f32, cx: &App) -> Icon {
+    let theme = cx.theme();
+    let (glyph, mut ink) = if working.asking {
+        (IconName::Hourglass, theme.warning)
+    } else {
+        (IconName::Bot, theme.primary)
+    };
+    // Keep the small glyph legible on the address tint and the muted menu row.
+    let luminance = |color: Hsla| {
+        let rgb = color.to_rgb();
+        let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+    };
+    let backdrop = luminance(background);
+    let stroke = luminance(background.blend(ink.opacity(min_opacity)));
+    if (stroke.max(backdrop) + 0.05) / (stroke.min(backdrop) + 0.05) < 3.0 {
+        let shade = if theme.is_dark() { white() } else { black() };
+        ink = ink.blend(shade.opacity(0.32));
+    }
+    Icon::new(glyph).size(px(16.)).text_color(ink)
+}
+
 /// The address's menu, as the workspace last saw things.
 #[derive(Clone)]
 struct AddressMenu {
@@ -288,6 +312,7 @@ struct AddressMenu {
     driver: Driver,
     id: u64,
     status: MenuStatus,
+    agent: Option<Working>,
     /// A request runs, which Stop asks the server to end.
     running: bool,
     reconnecting: bool,
@@ -376,6 +401,14 @@ impl AddressMenu {
                     .child(status)
                     .when_some(error, |d, error| {
                         d.child(div().text_xs().text_color(muted).line_clamp(4).child(error))
+                    })
+                    .when_some(self.agent.as_ref(), |d, agent| {
+                        d.child(
+                            h_flex()
+                                .gap_2()
+                                .child(agent_status_icon(agent, theme.muted, 1., cx).flex_shrink_0())
+                                .child(div().flex_1().min_w_0().child(agent.describe())),
+                        )
                     }),
             )
             .child(
@@ -1264,19 +1297,19 @@ impl Workspace {
             })
             // An agent at work here, in the other slot: agents share the
             // window's connection, so a statement of yours may wait for
-            // one of theirs. It pulses while it works, and turns orange
-            // while it waits for you to allow a change.
+            // one of theirs. The hourglass matches Agent Activity's
+            // “Waiting for you” status.
             .when_some(working.as_ref(), |d, working| {
-                let icon = Icon::new(IconName::Bot).size(px(16.));
-                let icon = if working.asking {
-                    icon.text_color(theme.warning).into_any_element()
-                } else {
+                let animate = !working.asking && !cx.reduce_motion();
+                let background = tag_color.map_or(theme.background, |tint| theme.title_bar.blend(tint.opacity(0.08)));
+                let icon = agent_status_icon(working, background, if animate { AGENT_PULSE_MIN } else { 1. }, cx);
+                let icon = if animate {
                     let pulse = Animation::new(std::time::Duration::from_millis(1600))
                         .repeat()
-                        .with_easing(pulsating_between(0.35, 1.));
-                    icon.text_color(theme.primary)
-                        .with_animation("address-agent", pulse, |icon, t| icon.opacity(t))
-                        .into_any_element()
+                        .with_easing(pulsating_between(AGENT_PULSE_MIN, 1.));
+                    icon.with_animation("address-agent", pulse, |icon, t| icon.opacity(t)).into_any_element()
+                } else {
+                    icon.into_any_element()
                 };
                 d.child(div().absolute().left(px(9.)).top_0().bottom_0().flex().items_center().child(icon))
             })
@@ -1327,11 +1360,10 @@ impl Workspace {
                 MenuStatus::Failing(failure.clone())
             } else if self.checking {
                 MenuStatus::Working("Checking the connection…".into())
-            } else if let Some(working) = &working {
-                MenuStatus::Working(working.describe().into())
             } else {
                 MenuStatus::Fine
             },
+            agent: working,
             running: self.console.is_busy(),
             reconnecting: self.reconnecting,
         };
@@ -2676,6 +2708,8 @@ impl Workspace {
         let warning = cx.theme().warning;
         let count = h_flex()
             .id("pending-count")
+            .role(Role::Button)
+            .aria_label(format!("Preview {pending} pending change{}", plural(pending)))
             .h(px(24.))
             .px_2p5()
             .gap_1p5()
@@ -2686,7 +2720,7 @@ impl Workspace {
             .text_xs()
             .font_medium()
             .whitespace_nowrap()
-            .child(div().size(px(6.)).rounded_full().bg(warning))
+            .child(Icon::new(IconName::ClipboardList).size(px(14.)).flex_shrink_0().text_color(warning))
             .child(format!("{pending} change{}", plural(pending)))
             .tooltip(move |window, cx| {
                 let tables = tables.clone();
@@ -2780,14 +2814,14 @@ impl Workspace {
                     .child(
                         Button::new("disconnect")
                             .ghost()
-                            .icon(IconName::Plug)
-                            .tooltip("Back to connections")
+                            .icon(IconName::Unplug)
+                            .tooltip("Close this connection")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::Disconnect))),
                     )
                     .child(
                         Button::new("another")
                             .ghost()
-                            .icon(IconName::PlugZap)
+                            .icon(IconName::Plug)
                             .tooltip_with_action("Open another connection", &OpenConnection, None)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::OpenAnother))),
                     )
@@ -2795,6 +2829,7 @@ impl Workspace {
                         Button::new("new-query")
                             .ghost()
                             .icon(IconName::SquareTerminal)
+                            .accessibility_label("New SQL query")
                             .when(!compact, |button| button.label("SQL"))
                             .tooltip_with_action("New query", &NewQuery, Some("Workspace"))
                             .on_click(cx.listener(|this, _, window, cx| this.new_query("", window, cx))),
@@ -2803,7 +2838,7 @@ impl Workspace {
                         Button::new("open")
                             .ghost()
                             .icon(IconName::Search)
-                            .tooltip_with_action("Open table", &QuickOpen, Some("Workspace"))
+                            .tooltip_with_action("Find a database object", &QuickOpen, Some("Workspace"))
                             .on_click(cx.listener(|this, _, window, cx| this.quick_open(window, cx))),
                     )
                     .when(driver.has_foreign_keys(), |bar| {
@@ -2818,7 +2853,8 @@ impl Workspace {
                     .child(
                         Button::new("metrics")
                             .ghost()
-                            .icon(IconName::ChartPie)
+                            .icon(IconName::LayoutDashboard)
+                            .accessibility_label("Metrics board")
                             .tooltip_with_action("Metrics board", &ShowMetrics, Some("Workspace"))
                             .on_click(cx.listener(|this, _, window, cx| this.open_metrics(window, cx))),
                     )
@@ -2839,7 +2875,11 @@ impl Workspace {
                                 .ghost()
                                 .icon(IconName::Database)
                                 // The address names it too.
-                                .when(!compact, |button| button.label(database))
+                            .when_else(
+                                compact,
+                                |button| button.accessibility_label("Switch database"),
+                                |button| button.label(database),
+                            )
                                 .loading(self.switching)
                                 .tooltip_with_action("Switch database", &SwitchDatabase, Some("Workspace"))
                                 .on_click(cx.listener(|this, _, window, cx| this.database_picker(window, cx))),
@@ -2872,7 +2912,7 @@ impl Workspace {
                                 .on_click(cx.listener(|this, _, window, cx| this.restore(window, cx))),
                         )
                     })
-                    .children(self.render_agents_button(cx))
+                    .child(self.render_agents_button(cx))
                     // The three panels, as in TablePlus and Zed.
                     .child(div().w(px(1.)).h(px(16.)).mx_1().bg(cx.theme().border))
                     .child(
@@ -2908,7 +2948,7 @@ impl Workspace {
                     .child(
                         Button::new("assistant")
                             .ghost()
-                            .icon(IconName::Sparkles)
+                            .icon(IconName::MessageSquareText)
                             .selected(self.show_inspector && self.show_assistant)
                             .tooltip_with_action("Assistant", &ToggleAssistant, Some("Workspace"))
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_assistant(window, cx))),
@@ -2916,44 +2956,43 @@ impl Workspace {
             )
     }
 
-    /// While the MCP server runs: agents' activity, with a dot when one is
-    /// connected (accent while it works, orange while it waits for you).
-    fn render_agents_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    /// Agent Activity stays accessible while MCP is off so it can be enabled there.
+    fn render_agents_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let activity = crate::agents::activity(cx);
         let activity = activity.read(cx);
-        activity.url.as_ref()?;
         let ((connected, busy), asking) = (activity.connected(), activity.asking());
         let theme = cx.theme();
-        let (dot, tooltip) = match () {
+        let (dot, tooltip) = match (&activity.url, &activity.error) {
+            (None, Some(_)) => (Some(theme.danger), "Agent Activity — MCP server failed to start"),
+            (None, None) => (None, "Open Agent Activity to turn on MCP"),
             _ if asking > 0 => (Some(theme.warning), "An agent is waiting for you"),
             _ if busy => (Some(theme.primary), "Agents are working"),
             _ if connected > 0 => (Some(theme.green), "Agents are connected"),
-            _ => (None, "Agent activity"),
+            _ => (None, "Agent Activity"),
         };
-        Some(
-            div()
-                .relative()
-                .child(
-                    Button::new("agents")
-                        .ghost()
-                        .icon(IconName::Bot)
-                        .tooltip_with_action(tooltip, &ShowAgents, None)
-                        .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowAgents), cx)),
+        div()
+            .relative()
+            .child(
+                Button::new("agents")
+                    .ghost()
+                    .icon(IconName::Bot)
+                    .accessibility_label("Agent Activity")
+                    .tooltip_with_action(tooltip, &ShowAgents, None)
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowAgents), cx)),
+            )
+            .when_some(dot, |this, color| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(4.))
+                        .right(px(4.))
+                        .size(px(7.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.title_bar)
+                        .bg(color),
                 )
-                .when_some(dot, |this, color| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .top(px(4.))
-                            .right(px(4.))
-                            .size(px(7.))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(theme.title_bar)
-                            .bg(color),
-                    )
-                }),
-        )
+            })
     }
 
     /// Whether a fold of the sidebar's tree is open: `open` unless the user
@@ -3108,7 +3147,6 @@ impl Workspace {
         let writable = self.db.can_edit();
         let diagram = table.kind == TableKind::Table && self.config.driver.has_foreign_keys();
         let views = writable && tm_schema::makes_views(self.db.dialect());
-        // Marked to drop: struck through; to empty: in amber.
         let marked = self.table_ops.read(cx).pending(&table);
         let (danger, warning) = (cx.theme().danger, cx.theme().warning);
         h_flex()
@@ -3144,6 +3182,16 @@ impl Workspace {
                     .when(marked == Some(false), |d| d.text_color(warning))
                     .child(table.name.clone()),
             )
+            .when_some(marked, |row, drop| {
+                let (icon, color, status) = if drop {
+                    (IconName::Trash, danger, "Marked to drop on commit")
+                } else {
+                    (IconName::ListMinus, warning, "Marked to empty on commit")
+                };
+                row.child(Icon::new(icon).size(px(14.)).flex_shrink_0().text_color(color))
+                    .aria_description(status)
+                    .tooltip(move |window, cx| Tooltip::new(status).build(window, cx))
+            })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if event.modifiers().secondary(cx) {
                     this.open_table_in_new_tab(table.clone(), window, cx);
@@ -3301,7 +3349,7 @@ impl Workspace {
                     .cursor_pointer()
                     .hover(|d| d.bg(cx.theme().list_hover))
                     .child(
-                        Icon::new(IconName::Star)
+                        Icon::new(IconName::StarFill)
                             .small()
                             .text_color(cx.theme().yellow),
                     )
@@ -3317,8 +3365,8 @@ impl Workspace {
                         Button::new(("delete-favorite", ix))
                             .ghost()
                             .xsmall()
-                            .icon(IconName::X)
-                            .tooltip("Remove")
+                            .icon(IconName::Trash)
+                            .tooltip("Delete saved query")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 AppState::store(cx).delete_favorite(id).ok();
@@ -3394,8 +3442,8 @@ impl Workspace {
                     .child(
                         Button::new("new-table")
                             .ghost()
-                            .xsmall()
-                            .icon(IconName::Plus)
+                            .small()
+                            .icon(IconName::Grid2x2Plus)
                             .tooltip_with_action("New table", &NewTable, Some("Workspace"))
                             .on_click(cx.listener(|this, _, window, cx| this.new_table(window, cx))),
                     ),
@@ -3499,6 +3547,7 @@ impl Workspace {
                 .ghost()
                 .xsmall()
                 .icon(IconName::X)
+                .tooltip("Close tab")
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     this.close_tab(ix, window, cx);

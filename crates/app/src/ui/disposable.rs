@@ -242,7 +242,15 @@ impl Render for DisposableForm {
         let engines = TabBar::new("disposable-engine")
             .segmented()
             .small()
-            .children(Engine::ALL.map(|engine| Tab::new().label(engine.driver().label())))
+            .children(Engine::ALL.map(|engine| {
+                let driver = engine.driver();
+                Tab::new().aria_label(driver.label()).child(
+                    h_flex()
+                        .gap_1p5()
+                        .child(super::connections::driver_badge(driver, 16., cx))
+                        .child(driver.label()),
+                )
+            }))
             .selected_index(Engine::ALL.iter().position(|e| *e == self.engine).unwrap_or(0))
             .when(!busy, |bar| {
                 bar.on_click(cx.listener(|this, ix: &usize, window, cx| this.set_engine(Engine::ALL[*ix], window, cx)))

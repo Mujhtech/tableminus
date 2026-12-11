@@ -38,39 +38,6 @@ fn path_id(path: &str) -> u64 {
     })
 }
 
-/// The badge colour of each engine, close to its own branding.
-pub fn driver_color(driver: Driver, _: &App) -> Hsla {
-    // Deep enough for white letters, and apart from one another.
-    rgb(match driver {
-        Driver::Sqlite => 0x0f80cc,
-        Driver::Postgres => 0x336791,
-        Driver::Mysql => 0x00758f,
-        Driver::Cockroach => 0x6933ff,
-        Driver::DuckDb => 0xa68b00,
-        Driver::ClickHouse => 0xd38b00,
-        Driver::Cassandra => 0x1b6a8f,
-        Driver::Redis => 0xd82c20,
-        Driver::Valkey => 0x5a5fd8,
-        Driver::Mongo => 0x13894c,
-        Driver::BigQuery => 0x3b78e7,
-        Driver::Snowflake => 0x1d9bd1,
-        Driver::D1 => 0xe5711a,
-        Driver::SqlServer => 0xa91d22,
-        Driver::Oracle => 0xc74634,
-        Driver::Redshift => 0x6a3fd0,
-        Driver::Greenplum => 0x2e7d43,
-        Driver::SingleStore => 0x8a1fd1,
-        Driver::Libsql => 0x14857a,
-        Driver::Elasticsearch => 0x00799d,
-        Driver::InfluxDb => 0x5146c4,
-        Driver::DynamoDb => 0x3b48cc,
-        Driver::Athena => 0x7b3fe4,
-        Driver::Vertica => 0x1f5fa8,
-    })
-    .into()
-}
-
-/// The engine's coloured two-letter badge, `size` points square.
 /// A connection's tag as a small tinted chip, the same in the list and in
 /// the title bar's address.
 pub fn tag_chip(label: &str, color: Hsla) -> Div {
@@ -85,19 +52,59 @@ pub fn tag_chip(label: &str, color: Hsla) -> Div {
         .child(label.to_uppercase())
 }
 
+fn driver_mark(driver: Driver) -> (&'static str, u32, u32) {
+    match driver {
+        Driver::Sqlite => ("icons/engines/sqlite.svg", 0x146190, 0x85caff),
+        Driver::Postgres => ("icons/engines/postgres.svg", 0x345d84, 0x9bc8f3),
+        Driver::Mysql => ("icons/engines/mysql.svg", 0x086477, 0x76d2e3),
+        Driver::Cockroach => ("icons/engines/cockroach.svg", 0x6041a3, 0xbba1ff),
+        Driver::DuckDb => ("icons/engines/duckdb.svg", 0x735600, 0xf4d64d),
+        Driver::ClickHouse => ("icons/engines/clickhouse.svg", 0x7e5100, 0xffc952),
+        Driver::Cassandra => ("icons/engines/cassandra.svg", 0x276075, 0x8fd2e5),
+        Driver::Redis => ("icons/engines/redis.svg", 0xa52e26, 0xff9990),
+        Driver::Valkey => ("icons/engines/valkey.svg", 0x364e9c, 0xa1b3ff),
+        Driver::Mongo => ("icons/engines/mongo.svg", 0x19653c, 0x77d79a),
+        Driver::BigQuery => ("icons/engines/bigquery.svg", 0x3056a8, 0x9cbfff),
+        Driver::Snowflake => ("icons/engines/snowflake.svg", 0x11617c, 0x82d7f4),
+        Driver::D1 => ("icons/engines/d1.svg", 0x914511, 0xffb473),
+        Driver::SqlServer => ("icons/engines/sqlserver.svg", 0x95364a, 0xf49aaa),
+        Driver::Oracle => ("icons/engines/oracle.svg", 0x9c3730, 0xffa393),
+        Driver::Redshift => ("icons/engines/redshift.svg", 0x5b3fb8, 0xbaa7ff),
+        Driver::Greenplum => ("icons/engines/greenplum.svg", 0x2c6e3a, 0x8fdc9e),
+        Driver::SingleStore => ("icons/engines/singlestore.svg", 0x7b2aa8, 0xdca3ff),
+        Driver::Libsql => ("icons/engines/libsql.svg", 0x17786c, 0x7fe3d4),
+        Driver::Elasticsearch => ("icons/engines/elasticsearch.svg", 0x0b6e8a, 0x7fd6ef),
+        Driver::InfluxDb => ("icons/engines/influxdb.svg", 0x4b3fb0, 0xb0a8ff),
+        Driver::DynamoDb => ("icons/engines/dynamodb.svg", 0x3b48cc, 0x9aa5ff),
+        Driver::Athena => ("icons/engines/athena.svg", 0x7b3fe4, 0xc4a6ff),
+        Driver::Vertica => ("icons/engines/vertica.svg", 0x1f5fa8, 0x8fc0ff),
+    }
+}
+
+fn driver_symbol(driver: Driver, cx: &App) -> (Icon, Hsla) {
+    let (mark, light_ink, dark_ink) = driver_mark(driver);
+    let ink: Hsla = rgb(if cx.theme().is_dark() { dark_ink } else { light_ink }).into();
+    (Icon::empty().path(mark).text_color(ink), ink)
+}
+
+pub(super) fn driver_icon(driver: Driver, cx: &App) -> Icon {
+    driver_symbol(driver, cx).0
+}
+
+/// The same engine mark appears in the picker, saved connections and compact session tabs.
 pub fn driver_badge(driver: Driver, size: f32, cx: &App) -> Div {
+    let (icon, ink) = driver_symbol(driver, cx);
     div()
         .size(px(size))
         .flex_shrink_0()
         .rounded(px((size * 0.24).round()))
-        .bg(driver_color(driver, cx))
-        .text_color(white())
-        .text_size(px((size * 0.42).round()))
-        .font_semibold()
+        .bg(cx.theme().background.blend(ink.opacity(0.10)))
+        .border_1()
+        .border_color(ink.opacity(0.18))
         .flex()
         .items_center()
         .justify_center()
-        .child(driver.short())
+        .child(icon.size(px((size * 0.82).round())))
 }
 
 /// The app icon, as drawn by `scripts/make-icon.swift`.
@@ -122,7 +129,24 @@ fn file_driver(path: &str) -> Driver {
     }
 }
 
-type EngineSelect = SelectState<Vec<SharedString>>;
+#[derive(Clone)]
+struct EngineItem(Driver);
+
+impl SelectItem for EngineItem {
+    type Value = Driver;
+
+    fn title(&self) -> SharedString {
+        self.0.label().into()
+    }
+
+    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        h_flex().gap_2().child(driver_badge(self.0, 18., cx)).child(self.title())
+    }
+
+    fn value(&self) -> &Driver {
+        &self.0
+    }
+}
 
 /// A tag in the form's menu, beside the dot of its colour.
 #[derive(Clone)]
@@ -165,7 +189,7 @@ enum Control {
     Text(Entity<InputState>),
     /// A menu of the spec's choices. `values` are theirs in its order, and
     /// last the value the form opened with when it is none of them.
-    Choice(Entity<EngineSelect>, Vec<String>),
+    Choice(Entity<SelectState<Vec<SharedString>>>, Vec<String>),
 }
 
 struct Form {
@@ -175,7 +199,7 @@ struct Form {
     /// their values from here.
     base: ConnectionConfig,
     driver: Driver,
-    engine: Entity<EngineSelect>,
+    engine: Entity<SelectState<Vec<EngineItem>>>,
     tag: Entity<SelectState<Vec<TagItem>>>,
     use_ssh: bool,
     name: Entity<InputState>,
@@ -269,6 +293,7 @@ pub struct ConnectionsView {
     picker: Option<Driver>,
     /// The picker's search, which also takes its arrow keys and Enter.
     picker_search: Entity<InputState>,
+    picker_scroll: ScrollHandle,
     /// The highlighted connection in the list.
     selected: Option<u64>,
     status: Option<(bool, SharedString)>,
@@ -304,10 +329,16 @@ impl ConnectionsView {
         let subscriptions = vec![
             cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify()),
             // The pick stays among the engines the search leaves.
-            cx.subscribe(&picker_search, |this, _, _: &InputEvent, cx| {
+            cx.subscribe(&picker_search, |this, _, event: &InputEvent, cx| {
+                if !matches!(event, InputEvent::Change) {
+                    return;
+                }
                 let engines = this.picker_engines(cx);
                 if let Some(picked) = this.picker.filter(|picked| !engines.contains(picked)) {
                     this.picker = Some(engines.first().copied().unwrap_or(picked));
+                }
+                if let Some(index) = engines.iter().position(|driver| Some(*driver) == this.picker) {
+                    this.picker_scroll.scroll_to_item(index / PICKER_COLUMNS);
                 }
                 cx.notify();
             }),
@@ -348,6 +379,7 @@ impl ConnectionsView {
             form: None,
             picker: None,
             picker_search,
+            picker_scroll: ScrollHandle::new(),
             selected: None,
             status: None,
             connecting: None,
@@ -478,20 +510,17 @@ impl ConnectionsView {
             inputs.push((spec, Control::Text(field(value, &placeholder, masked, window, cx))));
         }
         let ssh = config.ssh.clone().unwrap_or_default();
-        let labels: Vec<SharedString> = Driver::ALL.iter().map(|d| SharedString::from(d.label())).collect();
         let selected = Driver::ALL.iter().position(|d| *d == driver).unwrap_or(0);
         let engine = cx.new(|cx| {
-            SelectState::new(labels, Some(IndexPath::default().row(selected)), window, cx).searchable(true)
+            SelectState::new(Driver::ALL.map(EngineItem).to_vec(), Some(IndexPath::default().row(selected)), window, cx)
+                .searchable(true)
         });
         let subscription = cx.subscribe_in(
             &engine,
             window,
-            |this, _, event: &SelectEvent<Vec<SharedString>>, window, cx| {
-                let SelectEvent::Confirm(Some(label)) = event else {
-                    return;
-                };
-                if let Some(driver) = Driver::ALL.into_iter().find(|d| d.label() == label.as_ref()) {
-                    this.set_driver(driver, window, cx);
+            |this, _, event: &SelectEvent<Vec<EngineItem>>, window, cx| {
+                if let SelectEvent::Confirm(Some(driver)) = event {
+                    this.set_driver(*driver, window, cx);
                 }
             },
         );
@@ -1049,6 +1078,10 @@ impl ConnectionsView {
                     .child(
                         link("export-connections", IconName::Upload, "Export connections…".into(), cx)
                             .on_click(cx.listener(|this, _, _, cx| this.export_connections(cx))),
+                    )
+                    .child(
+                        link("agent-activity", IconName::Bot, "Agent Activity".into(), cx)
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(super::actions::ShowAgents), cx)),
                     ),
             )
     }
@@ -1160,6 +1193,7 @@ impl ConnectionsView {
         self.form = None;
         self.status = None;
         self.picker = Some(self.picker.unwrap_or(Driver::Postgres));
+        self.picker_scroll.set_offset(Point::default());
         self.picker_search.update(cx, |search, cx| {
             search.set_value("", window, cx);
             search.focus(window, cx);
@@ -1208,8 +1242,9 @@ impl ConnectionsView {
             _ => return,
         };
         cx.stop_propagation();
-        if let Some(driver) = next.and_then(|ix| engines.get(ix)) {
-            self.picker = Some(*driver);
+        if let Some(ix) = next.filter(|&ix| ix < engines.len()) {
+            self.picker = Some(engines[ix]);
+            self.picker_scroll.scroll_to_item(ix / PICKER_COLUMNS);
             cx.notify();
         }
     }
@@ -1258,7 +1293,7 @@ impl ConnectionsView {
                         .cursor_pointer()
                         .hover(|d| d.bg(cx.theme().list_hover))
                         .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall())
-                        .child(Icon::new(if open { IconName::FolderOpen } else { IconName::Folder }).xsmall())
+                        .child(Icon::new(if open { IconName::FolderOpen } else { IconName::Folder }).small())
                         .child(div().flex_1().child(group.clone()))
                         .child(div().font_normal().child(count.to_string()))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(&key, cx)))
@@ -1551,12 +1586,15 @@ impl ConnectionsView {
         let query = self.picker_search.read(cx).value().trim().to_string();
         let url_typed = !self.url.read(cx).value().trim().is_empty();
         let muted = cx.theme().muted_foreground;
-        // Three rows' height, so the sheet keeps its size while searching.
-        let grid_height = 3. * PICKER_TILE.1 + 2. * 4.;
+        // Keep the search results on a stable grid. Short windows scroll the rows.
+        let rows = Driver::ALL.len().div_ceil(PICKER_COLUMNS) as f32;
+        let grid_height = rows * PICKER_TILE.1 + (rows - 1.) * 4.;
         v_flex()
+            .min_h_0()
             .capture_key_down(cx.listener(Self::picker_key))
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .px_5()
                     .pt_5()
                     .pb_4()
@@ -1575,14 +1613,17 @@ impl ConnectionsView {
                 v_flex()
                     .id("picker-grid")
                     .px_5()
-                    .min_h(px(grid_height))
+                    .h(px(grid_height))
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.picker_scroll)
                     .gap_1()
                     .when(engines.is_empty(), |d| {
                         let none = format!("No engine matches \u{201c}{query}\u{201d}");
                         d.items_center().justify_center().child(div().text_sm().text_color(muted).child(none))
                     })
                     .children(engines.chunks(PICKER_COLUMNS).map(|row| {
-                        h_flex().gap_1().children(row.iter().map(|driver| tile(*driver, cx)))
+                        h_flex().flex_shrink_0().gap_1().children(row.iter().map(|driver| tile(*driver, cx)))
                     })),
             )
             .when_some(self.status.clone().filter(|(ok, _)| !ok), |d, (_, message)| {
@@ -1591,6 +1632,7 @@ impl ConnectionsView {
             })
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .mt_4()
                     .px_5()
                     .py_3()
@@ -1979,5 +2021,23 @@ impl Render for ConnectionsView {
             .child(self.render_sidebar(cx))
             .child(self.render_list(cx))
             .children(sheet)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Driver, driver_mark};
+    use crate::assets::Assets;
+    use gpui_kit::AssetSource;
+    use std::collections::HashSet;
+
+    #[test]
+    fn every_engine_has_a_distinct_bundled_mark() {
+        let mut paths = HashSet::new();
+        for driver in Driver::ALL {
+            let (path, _, _) = driver_mark(driver);
+            assert!(paths.insert(path), "shared engine mark {path}");
+            assert!(Assets.load(path).unwrap().is_some(), "missing engine mark {path}");
+        }
     }
 }

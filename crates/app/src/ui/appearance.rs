@@ -15,7 +15,7 @@ use std::{
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, StyledExt as _, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariant, ButtonVariants as _},
         color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect},
         dialog::DialogButtonProps,
@@ -596,20 +596,23 @@ impl AppearancePane {
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
         let appearance_ix = APPEARANCES.iter().position(|a| *a == settings.appearance).unwrap_or(0);
+        let mode_tab = |label: &'static str, icon| {
+            Tab::new().aria_label(label).child(h_flex().gap_1().child(Icon::new(icon).size(px(14.))).child(label))
+        };
         let appearance = TabBar::new("appearance")
             .segmented()
             .small()
-            .child(Tab::new().label("System"))
-            .child(Tab::new().label("Light"))
-            .child(Tab::new().label("Dark"))
+            .child(mode_tab("System", IconName::Monitor))
+            .child(mode_tab("Light", IconName::Sun))
+            .child(mode_tab("Dark", IconName::Moon))
             .selected_index(appearance_ix)
             .on_click(cx.listener(|this, ix: &usize, window, cx| this.change(|s| s.appearance = APPEARANCES[*ix], window, cx)));
         let dark = self.gallery_dark;
         let mode = TabBar::new("gallery-mode")
             .segmented()
             .small()
-            .child(Tab::new().label("Light Mode"))
-            .child(Tab::new().label("Dark Mode"))
+            .child(mode_tab("Light Mode", IconName::Sun))
+            .child(mode_tab("Dark Mode", IconName::Moon))
             .selected_index(dark as usize)
             .on_click(cx.listener(|this, ix: &usize, _, cx| {
                 this.gallery_dark = *ix == 1;
@@ -669,18 +672,34 @@ impl AppearancePane {
                                         .tooltip("Add themes from JSON files")
                                         .on_click(cx.listener(|this, _, window, cx| this.add_themes(window, cx))),
                                 )
-                                .child(Button::new("theme-menu").ghost().small().icon(IconName::Ellipsis).dropdown_menu({
-                                    let weak = cx.entity().downgrade();
-                                    move |menu, _, _| {
-                                        let (weak, weak2, chosen) = (weak.clone(), weak.clone(), chosen.clone());
-                                        menu.item(PopupMenuItem::new(format!("Export “{chosen}”…")).on_click(move |_, window, cx| {
-                                            weak.update(cx, |this, cx| this.export(chosen.clone(), window, cx)).ok();
-                                        }))
-                                        .item(PopupMenuItem::new("Show Themes Folder").on_click(move |_, window, cx| {
-                                            weak2.update(cx, |this, cx| this.show_in_finder(None, window, cx)).ok();
-                                        }))
-                                    }
-                                })),
+                                .child(
+                                    Button::new("theme-menu")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Ellipsis)
+                                        .accessibility_label("Theme actions")
+                                        .tooltip("Theme actions")
+                                        .dropdown_menu({
+                                            let weak = cx.entity().downgrade();
+                                            move |menu, _, _| {
+                                                let (export_view, folder_view, chosen) = (weak.clone(), weak.clone(), chosen.clone());
+                                                menu.item(
+                                                    PopupMenuItem::new(format!("Export “{chosen}”…"))
+                                                        .icon(IconName::FileDown)
+                                                        .on_click(move |_, window, cx| {
+                                                            export_view.update(cx, |this, cx| this.export(chosen.clone(), window, cx)).ok();
+                                                        }),
+                                                )
+                                                .item(
+                                                    PopupMenuItem::new("Show Themes Folder")
+                                                        .icon(IconName::FolderOpen)
+                                                        .on_click(move |_, window, cx| {
+                                                            folder_view.update(cx, |this, cx| this.show_in_finder(None, window, cx)).ok();
+                                                        }),
+                                                )
+                                            }
+                                        }),
+                                ),
                         )
                         .child(div().flex().flex_wrap().gap_3().children(cards)),
                 ),
@@ -787,12 +806,14 @@ impl AppearancePane {
             .cursor_pointer()
             .child(div().p(px(2.)).rounded(px(9.)).border_2().border_color(ring).child(picture))
             .child(
-                div()
+                h_flex()
+                    .justify_center()
+                    .gap_1()
                     .text_xs()
-                    .text_center()
                     .when(selected, |d| d.font_semibold())
                     .when(!selected, |d| d.text_color(theme.muted_foreground))
-                    .child(name.clone()),
+                    .when(selected, |d| d.child(Icon::new(IconName::Check).size(px(12.)).text_color(theme.primary).flex_shrink_0()))
+                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone())),
             )
             .on_click(cx.listener({
                 let name = name.clone();
@@ -801,22 +822,22 @@ impl AppearancePane {
             .context_menu({
                 let weak = cx.entity().downgrade();
                 move |menu, _, _| {
-                    let item = |label: &'static str, act: fn(&mut Self, String, Option<PathBuf>, &mut Window, &mut Context<Self>)| {
+                    let item = |label: &'static str, icon, act: fn(&mut Self, String, Option<PathBuf>, &mut Window, &mut Context<Self>)| {
                         let (weak, name, file) = (weak.clone(), name.to_string(), file.clone());
-                        PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        PopupMenuItem::new(label).icon(icon).on_click(move |_, window, cx| {
                             weak.update(cx, |this, cx| act(this, name.clone(), file.clone(), window, cx)).ok();
                         })
                     };
                     let menu = menu
-                        .item(item("Duplicate…", |this, name, _, window, cx| this.save_as(name, window, cx)))
-                        .item(item("Export…", |this, name, _, window, cx| this.export(name, window, cx)));
+                        .item(item("Duplicate…", IconName::Copy, |this, name, _, window, cx| this.save_as(name, window, cx)))
+                        .item(item("Export…", IconName::FileDown, |this, name, _, window, cx| this.export(name, window, cx)));
                     if file.is_none() {
                         return menu;
                     }
-                    menu.item(item("Rename…", |this, name, _, window, cx| this.rename(name, window, cx)))
-                        .item(item("Show in Finder", |this, _, file, window, cx| this.show_in_finder(file, window, cx)))
+                    menu.item(item("Rename…", IconName::Pencil, |this, name, _, window, cx| this.rename(name, window, cx)))
+                        .item(item("Show in Finder", IconName::FolderOpen, |this, _, file, window, cx| this.show_in_finder(file, window, cx)))
                         .separator()
-                        .item(item("Delete…", |this, name, _, window, cx| this.delete(name, window, cx)))
+                        .item(item("Delete…", IconName::Trash, |this, name, _, window, cx| this.delete(name, window, cx)).danger())
                 }
             })
             .into_any_element()
@@ -910,6 +931,7 @@ impl AppearancePane {
                             .ghost()
                             .xsmall()
                             .icon(IconName::RotateCcw)
+                            .accessibility_label(format!("Reset {} colour", role.label))
                             .tooltip("Use the theme's colour")
                             .on_click(cx.listener(move |this, _, window, cx| this.set_color(key, None, window, cx))),
                     )
@@ -1073,7 +1095,7 @@ fn interface_preview(p: &Palette) -> AnyElement {
                         .child(div().px_2().child(text("Structure", p.secondary_text))),
                 )
                 .child(div().flex_1())
-                .child(text("●", p.icon)),
+                .child(Icon::new(IconName::Table).size(px(14.)).text_color(c(p.icon))),
         )
         .child(
             h_flex()

@@ -202,6 +202,7 @@ impl ConsolePanel {
                 .ghost()
                 .xsmall()
                 .icon(IconName::SquareTerminal)
+                .accessibility_label("Open statement in a query tab")
                 .tooltip("Open in a query tab")
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenStatement(sql.clone()))))
         });
@@ -211,7 +212,8 @@ impl ConsolePanel {
                 .ghost()
                 .xsmall()
                 .icon(IconName::Copy)
-                .tooltip("Copy")
+                .accessibility_label("Copy console entry")
+                .tooltip("Copy this entry")
                 .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
         };
         h_flex()

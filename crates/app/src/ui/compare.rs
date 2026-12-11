@@ -233,6 +233,7 @@ impl CompareView {
             Status::Drop => theme.danger,
         };
         let kind = if diff.object.kind == TableKind::View { "view" } else { "table" };
+        let name = diff.object.display_name();
         v_flex()
             .px_2()
             .py_1p5()
@@ -244,12 +245,13 @@ impl CompareView {
                     .gap_2()
                     .child(
                         Checkbox::new(("compare-pick", ix))
+                            .accessibility_label(format!("Include SQL to {} {kind} {name}", diff.status.label().to_ascii_lowercase()))
                             .checked(on)
                             .disabled(diff.statements().next().is_none())
                             .on_click(cx.listener(move |this, on: &bool, window, cx| this.toggle(ix, *on, window, cx))),
                     )
                     .child(div().w(px(48.)).text_sm().text_color(color).child(diff.status.label()))
-                    .child(div().flex_1().min_w_0().truncate().text_sm().child(diff.object.display_name()))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().child(name))
                     .child(div().text_xs().text_color(theme.muted_foreground).child(kind)),
             )
             .children(diff.details.iter().map(|line| {
@@ -299,6 +301,7 @@ impl Render for CompareView {
                     .primary()
                     .small()
                     .label("Compare")
+                    .loading(reading)
                     .disabled(reading || self.other.is_none())
                     .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
             );

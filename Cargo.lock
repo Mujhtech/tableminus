@@ -9099,6 +9099,7 @@ dependencies = [
  "gpui-kit",
  "jiff",
  "lsp-types",
+ "rust-embed",
  "serde",
  "serde_json",
  "tm-ai",

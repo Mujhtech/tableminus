@@ -1057,7 +1057,7 @@ impl TableTab {
                     Button::new("insert")
                         .ghost()
                         .small()
-                        .icon(IconName::Plus)
+                        .icon(IconName::ListPlus)
                         .tooltip_with_action("Insert row", &InsertRow, Some("TableTab"))
                         .on_click(cx.listener(|this, _, window, cx| this.insert_row(window, cx))),
                 )
@@ -1065,8 +1065,8 @@ impl TableTab {
                     Button::new("delete")
                         .ghost()
                         .small()
-                        .icon(IconName::Minus)
-                        .tooltip_with_action("Delete row", &DeleteRows, Some("TableTab"))
+                        .icon(IconName::ListMinus)
+                        .tooltip_with_action("Delete selected row", &DeleteRows, Some("TableTab"))
                         .on_click(cx.listener(|this, _, window, cx| this.delete_rows(window, cx))),
                 )
             })
@@ -1084,7 +1084,7 @@ impl TableTab {
                 Button::new("export")
                     .ghost()
                     .small()
-                    .icon(IconName::Download)
+                    .icon(IconName::Upload)
                     .tooltip_with_action("Export", &ExportData, Some("TableTab"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         export::open_dialog(this.export_source(None, cx), window, cx)
@@ -1105,7 +1105,7 @@ impl TableTab {
                 Button::new("ask")
                     .ghost()
                     .small()
-                    .icon(IconName::Sparkles)
+                    .icon(IconName::MessageSquareText)
                     .tooltip("Ask AI about this table")
                     .on_click(cx.listener(|this, _, _, cx| {
                         let condition = this.condition(cx);
@@ -1156,6 +1156,7 @@ impl TableTab {
                         .ghost()
                         .small()
                         .icon(IconName::ChevronLeft)
+                        .tooltip("Previous page")
                         .disabled(!has_prev)
                         .on_click(cx.listener(|this, _, window, cx| {
                             let page = this.page.saturating_sub(1);
@@ -1176,6 +1177,7 @@ impl TableTab {
                         .ghost()
                         .small()
                         .icon(IconName::ChevronRight)
+                        .tooltip("Next page")
                         .disabled(!has_next)
                         .on_click(cx.listener(|this, _, window, cx| {
                             let page = this.page + 1;
