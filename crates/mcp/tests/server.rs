@@ -303,7 +303,10 @@ fn resources_prompts_and_completions() {
 
     // Prompts name the connection as it's saved.
     let prompts = rpc(port, &session, "prompts/list", json!({}))["result"]["prompts"].clone();
-    assert_eq!(prompts.as_array().unwrap().len(), 3);
+    assert_eq!(prompts.as_array().unwrap().len(), 4);
+    let board = rpc(port, &session, "prompts/get", json!({ "name": "build_dashboard", "arguments": { "connection": "Shop", "focus": "sales" } }));
+    let text = board["result"]["messages"][0]["content"]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("\"Shop\" database (SQLite), about sales.") && text.contains("add_metric"), "{text}");
     let args = json!({ "connection": "shop", "question": "Which order is biggest?" });
     let prompt = rpc(port, &session, "prompts/get", json!({ "name": "answer_question", "arguments": args }));
     let text = prompt["result"]["messages"][0]["content"]["text"].as_str().unwrap().to_string();

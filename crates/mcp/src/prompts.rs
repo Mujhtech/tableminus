@@ -16,7 +16,7 @@ struct Prompt {
 
 const CONNECTION: (&str, &str, bool) = ("connection", "A connection saved in TableMinus.", true);
 
-const PROMPTS: [Prompt; 3] = [
+const PROMPTS: [Prompt; 4] = [
     Prompt {
         name: "explore_database",
         title: "Explore a database",
@@ -34,6 +34,12 @@ const PROMPTS: [Prompt; 3] = [
         title: "Make a query faster",
         description: "Why a query is slow, from its plan and the tables' indexes, and a faster query or an index.",
         arguments: &[CONNECTION, ("sql", "The query.", true)],
+    },
+    Prompt {
+        name: "build_dashboard",
+        title: "Build a metrics board",
+        description: "A board of the figures and charts worth watching in a connection's data, for the user to keep open.",
+        arguments: &[CONNECTION, ("focus", "What to watch, such as sales or signups; what matters most when not given.", false)],
     },
 ];
 
@@ -87,6 +93,17 @@ pub(crate) fn get(state: &State, params: &Value) -> Result<Value, (i64, String)>
              need with list_tables and describe_table, then write one read-only query in {engine}'s dialect and run \
              it with run_query, with a LIMIT if it could return many rows. Give the answer, then the query you ran.",
             argument("question").unwrap_or_default()
+        ),
+        "build_dashboard" => format!(
+            "Build a metrics board in TableMinus for the \"{connection}\" database ({engine}){}. Learn its schema \
+             (the resource {schema}, or list_tables and describe_table), look at a few rows with run_query to see what \
+             the data is like, and check list_boards so you don't repeat what is there. Then pick five to eight \
+             things worth watching: totals and counts as scoreboards, how something changes over time as a line or \
+             bar chart, how a whole splits up as a pie, and the latest or largest rows as a table. Add each with \
+             add_metric, all on one new board named for what it shows, each with a short title. Every query must \
+             only read and be quick to run again: aggregate, and LIMIT a table's rows. Change nothing in the \
+             database. Then say what you put on the board.",
+            argument("focus").map(|focus| format!(", about {focus}")).unwrap_or_default()
         ),
         _ => format!(
             "This query on the \"{connection}\" database ({engine}) in TableMinus is slow:\n\n```sql\n{}\n```\n\n\
