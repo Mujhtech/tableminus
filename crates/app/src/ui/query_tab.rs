@@ -1736,7 +1736,12 @@ impl Render for QueryTab {
                                 .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
                                     this.before_enter(enter, window, cx)
                                 }))
-                                .child(Editor::new(&self.editor).bordered(false).h_full()),
+                                .child(
+                                    Editor::new(&self.editor)
+                                        .bordered(false)
+                                        .h_full()
+                                        .line_height(relative(crate::state::Look::get(cx).line_height)),
+                                ),
                         ),
                     )
                     .child(resizable_panel().child(self.render_results(cx))),

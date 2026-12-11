@@ -1,5 +1,6 @@
-//! Preferences (⌘,), in panes: General (appearance and theme, font size,
-//! rows per page, history), Editor (how the SQL editor helps while
+//! Preferences (⌘,), in panes: General (startup, notifications, rows per
+//! page, history), Appearance (themes, fonts and colours; see
+//! [`super::appearance`]), Editor (how the SQL editor helps while
 //! typing), Security (safe mode), AI (the assistant's
 //! provider, key, address and model) and Agents (the local MCP server).
 //! Changes apply at once and are saved; API keys go to the keychain.
@@ -30,37 +31,16 @@ use super::toast::{Toast, ToastExt as _};
 use tm_ai::{Client, Provider};
 use tm_core::{ParamStyle, SafeMode};
 use tm_store::{
-    AgentChanges, Appearance, CompleteKey, CsvDelimiter, CsvQuoting, DataFolder, DecimalMark, LineBreak, Moved, Settings,
+    AgentChanges, CompleteKey, CsvDelimiter, CsvQuoting, DataFolder, DecimalMark, LineBreak, Moved, Settings,
 };
 
 use super::actions::{self, SHORTCUTS, Shortcut};
-use crate::{
-    state::AppState,
-    themes::{self, Palette},
-};
-
-/// A theme's colours in small squares: background, sidebar, accent and
-/// two of its syntax colours.
-fn swatches(p: &Palette, cx: &App) -> impl IntoElement {
-    let mut colors = vec![p.background, p.raised, p.blue];
-    if let Some(syntax) = &p.syntax {
-        colors.extend([syntax.keyword, syntax.string]);
-    } else {
-        colors.extend([p.red, p.foreground]);
-    }
-    h_flex().gap_0p5().children(colors.into_iter().map(|c| {
-        div()
-            .size(px(12.))
-            .rounded(px(3.))
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(rgb(c))
-    }))
-}
+use crate::state::AppState;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     General,
+    Appearance,
     Connections,
     Editor,
     Table,
@@ -74,6 +54,7 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Page::General => "General",
+            Page::Appearance => "Appearance",
             Page::Connections => "Connections",
             Page::Editor => "Editor",
             Page::Table => "Table",
@@ -89,7 +70,6 @@ pub struct SettingsView {
     page: Page,
     page_size: Entity<InputState>,
     query_rows: Entity<InputState>,
-    font_size: Entity<InputState>,
     query_timeout: Entity<InputState>,
     estimate_over: Entity<InputState>,
     agents_port: Entity<InputState>,
@@ -97,6 +77,8 @@ pub struct SettingsView {
     agents_logins: Entity<InputState>,
     /// The agents on this Mac, on the Agents pane.
     agent_setup: Entity<super::agent_setup::AgentSetup>,
+    /// The Appearance pane, once shown.
+    appearance: Option<Entity<super::appearance::AppearancePane>>,
     ai_key: Entity<InputState>,
     ai_url: Entity<InputState>,
     ai_model: Entity<InputState>,
@@ -123,8 +105,6 @@ pub const WIDTH: f32 = 680.;
 /// Its height as it opens, on General (each page then fits its own).
 pub const START_HEIGHT: f32 = 561.;
 
-const APPEARANCES: [Appearance; 3] = [Appearance::System, Appearance::Light, Appearance::Dark];
-
 impl SettingsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = AppState::settings(cx);
@@ -138,7 +118,6 @@ impl SettingsView {
         };
         let page_size = number(settings.page_size.to_string(), window, cx);
         let query_rows = number(settings.query_rows.to_string(), window, cx);
-        let font_size = number(settings.font_size.to_string(), window, cx);
         let query_timeout = number(settings.query_timeout.to_string(), window, cx);
         let estimate_over = number(settings.estimate_rows_over.to_string(), window, cx);
         let agents_port = cx.new(|cx| InputState::new(window, cx).default_value(settings.agents.port.to_string()));
@@ -175,10 +154,6 @@ impl SettingsView {
                 let f = commit(|s, v| s.query_rows = v.parse().unwrap_or(s.query_rows));
                 move |this, input, event, window, cx| f(this, input.clone(), event, window, cx)
             }),
-            cx.subscribe_in(&font_size, window, {
-                let f = commit(|s, v| s.font_size = v.parse().unwrap_or(s.font_size));
-                move |this, input, event, window, cx| f(this, input.clone(), event, window, cx)
-            }),
             cx.subscribe_in(&query_timeout, window, {
                 let f = commit(|s, v| s.query_timeout = v.parse().unwrap_or(s.query_timeout));
                 move |this, input, event, window, cx| f(this, input.clone(), event, window, cx)
@@ -205,11 +180,6 @@ impl SettingsView {
                 // is no limit.
                 let step = |s: u64| if up { (s / 30 + 1) * 30 } else { s.saturating_sub(1) / 30 * 30 };
                 this.change(|s| s.query_timeout = step(s.query_timeout), window, cx);
-            }),
-            cx.subscribe_in(&font_size, window, |this, _, event: &NumberInputEvent, window, cx| {
-                let NumberInputEvent::Step(action) = event;
-                let up = *action == StepAction::Increment;
-                this.change(|s| s.font_size = if up { s.font_size + 1 } else { s.font_size.saturating_sub(1) }, window, cx);
             }),
             cx.subscribe_in(&page_size, window, |this, _, event: &NumberInputEvent, window, cx| {
                 let NumberInputEvent::Step(action) = event;
@@ -247,12 +217,12 @@ impl SettingsView {
             page: Page::General,
             page_size,
             query_rows,
-            font_size,
             query_timeout,
             estimate_over,
             agents_port,
             agents_logins,
             agent_setup: cx.new(super::agent_setup::AgentSetup::new),
+            appearance: None,
             ai_key,
             ai_url,
             ai_model,
@@ -421,7 +391,6 @@ impl SettingsView {
         let saved = AppState::settings(cx);
         self.page_size.update(cx, |input, cx| input.set_value(saved.page_size.to_string(), window, cx));
         self.query_rows.update(cx, |input, cx| input.set_value(saved.query_rows.to_string(), window, cx));
-        self.font_size.update(cx, |input, cx| input.set_value(saved.font_size.to_string(), window, cx));
         self.query_timeout.update(cx, |input, cx| input.set_value(saved.query_timeout.to_string(), window, cx));
         self.estimate_over.update(cx, |input, cx| input.set_value(saved.estimate_rows_over.to_string(), window, cx));
         self.agents_port.update(cx, |input, cx| input.set_value(saved.agents.port.to_string(), window, cx));
@@ -436,6 +405,11 @@ impl Render for SettingsView {
         let settings = AppState::settings(cx);
         let sections = match self.page {
             Page::General => self.general(&settings, cx),
+            Page::Appearance => {
+                // Made as it is first shown: it measures every font.
+                let pane = self.appearance.get_or_insert_with(|| cx.new(|cx| super::appearance::AppearancePane::new(window, cx)));
+                vec![pane.clone().into_any_element()]
+            }
             Page::Connections => self.connections(&settings, cx),
             Page::Editor => self.editor(&settings, cx),
             Page::Table => self.table(&settings, cx),
@@ -521,7 +495,7 @@ const MIN_HEIGHT: f32 = 500.;
 
 /// A setting: its name and what it does on the left, its control on the
 /// right, as the Mac's own settings show them.
-struct Row {
+pub(super) struct Row {
     title: SharedString,
     description: Option<(SharedString, Option<Hsla>)>,
     /// Shown in place of a description.
@@ -530,11 +504,11 @@ struct Row {
 }
 
 impl Row {
-    fn new(title: impl Into<SharedString>) -> Self {
+    pub(super) fn new(title: impl Into<SharedString>) -> Self {
         Self { title: title.into(), description: None, detail: None, control: None }
     }
 
-    fn description(mut self, text: impl Into<SharedString>) -> Self {
+    pub(super) fn description(mut self, text: impl Into<SharedString>) -> Self {
         self.description = Some((text.into(), None));
         self
     }
@@ -551,7 +525,7 @@ impl Row {
         self
     }
 
-    fn control(mut self, control: impl IntoElement) -> Self {
+    pub(super) fn control(mut self, control: impl IntoElement) -> Self {
         self.control = Some(control.into_any_element());
         self
     }
@@ -568,7 +542,7 @@ fn masked(token: &str) -> String {
     }
 }
 
-fn section(heading: Option<&'static str>, rows: Vec<Row>, cx: &App) -> AnyElement {
+pub(super) fn section(heading: Option<&'static str>, rows: Vec<Row>, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let (muted, border) = (theme.muted_foreground, theme.border);
     v_flex()
@@ -617,7 +591,7 @@ impl SettingsView {
             let selected = self.page == page;
             v_flex()
                 .id(page.title())
-                .w(px(72.))
+                .w(px(68.))
                 .pt_1()
                 .pb_1()
                 .gap_0p5()
@@ -657,6 +631,7 @@ impl SettingsView {
                         .gap_1()
                         .pb_2()
                         .child(pane(Page::General, IconName::Settings, cx))
+                        .child(pane(Page::Appearance, IconName::Palette, cx))
                         .child(pane(Page::Connections, IconName::Database, cx))
                         .child(pane(Page::Editor, IconName::SquareCode, cx))
                         .child(pane(Page::Table, IconName::Table, cx))
@@ -674,30 +649,8 @@ impl SettingsView {
     }
 
     fn general(&self, settings: &Settings, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let appearance_ix = APPEARANCES.iter().position(|a| *a == settings.appearance).unwrap_or(0);
-        let appearance = TabBar::new("appearance")
-            .segmented()
-            .small()
-            .child(Tab::new().label("System"))
-            .child(Tab::new().label("Light"))
-            .child(Tab::new().label("Dark"))
-            .selected_index(appearance_ix)
-            .on_click(cx.listener(|this, ix: &usize, window, cx| {
-                this.change(|s| s.appearance = APPEARANCES[*ix], window, cx)
-            }));
         let switch = Self::switch;
         vec![
-            section(
-                Some("Display"),
-                vec![
-                    Row::new("Appearance").control(appearance),
-                    Row::new("Theme").control(self.theme_menu(settings, cx)),
-                    Row::new("Font size")
-                        .description("Points, for the grid and the SQL editor")
-                        .control(Self::number(&self.font_size, 104.)),
-                ],
-                cx,
-            ),
             section(
                 Some("Startup"),
                 vec![Row::new("Reopen connections at startup")
@@ -1597,49 +1550,5 @@ impl SettingsView {
                 .into_any_element(),
         );
         sections
-    }
-
-    /// The theme in use, and a menu of them all, each with its colours in
-    /// the current appearance.
-    fn theme_menu(&self, settings: &Settings, cx: &mut Context<Self>) -> AnyElement {
-        let dark = cx.theme().is_dark();
-        let current = themes::find(&settings.theme).name;
-        let view = cx.entity().downgrade();
-        h_flex()
-            .gap_2()
-            .child(swatches(&themes::find(current).palette(dark), cx))
-            .child(
-                Button::new("theme")
-                    .outline()
-                    .small()
-                    .label(current)
-                    .dropdown_caret(true)
-                    .dropdown_menu(move |menu, _, _| {
-                        themes::THEMES.iter().fold(menu, |menu, theme| {
-                            let view = view.clone();
-                            let palette = theme.palette(dark);
-                            menu.item(
-                                PopupMenuItem::element(move |_, cx| {
-                                    h_flex()
-                                        .gap_3()
-                                        .justify_between()
-                                        .w(px(190.))
-                                        .child(theme.name)
-                                        .child(swatches(&palette, cx))
-                                })
-                                .checked(theme.name == current)
-                                .on_click(move |_, window, cx| {
-                                    view.update(cx, |this, cx| {
-                                        let mut settings = AppState::settings(cx);
-                                        settings.theme = theme.name.to_string();
-                                        this.save(settings, window, cx);
-                                    })
-                                    .ok();
-                                }),
-                            )
-                        })
-                    }),
-            )
-            .into_any_element()
     }
 }

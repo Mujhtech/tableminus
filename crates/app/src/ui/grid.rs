@@ -397,7 +397,7 @@ impl ResultGrid {
             .bg(cx.theme().tokens.table_head)
             .border_r_1()
             .border_color(cx.theme().table_row_border)
-            .text_color(cx.theme().muted_foreground)
+            .text_color(cx.theme().table_head_foreground)
             .when(row, |d| {
                 d.child((self.first_row + row_ix + 1).to_string())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1178,9 +1178,11 @@ impl TableDelegate for ResultGrid {
         };
         // The rows the grid draws past its last one, to fill the space.
         let filler = row_ix >= self.rows_count(cx);
-        // Pending rows in yellow, as in TablePlus: a new row all over, an
-        // edited one faintly (its changed cells stronger).
-        let pending = cx.theme().warning;
+        // Pending rows as Preferences colour them (yellow, as in
+        // TablePlus): a new row all over, an edited one faintly (its changed
+        // cells stronger), a deleted one struck through.
+        let look = &crate::state::Look::get(cx).palette;
+        let (inserted_bg, modified, deleted_bg) = (rgb(look.inserted), rgb(look.modified), rgb(look.deleted));
         // Picked rows look selected, as the table draws its own selected
         // one (the row clicked last); under the cells, over the stripes.
         let picked = self.is_picked(row_ix) && self.picked_at != Some(row_ix);
@@ -1234,8 +1236,8 @@ impl TableDelegate for ResultGrid {
                     cx.notify();
                 }
             })))
-            .when(inserted && !self.quiet_inserts, |d| d.bg(pending.opacity(0.22)))
-            .when(updated && !deleted, |d| d.bg(pending.opacity(0.08)))
+            .when(inserted && !self.quiet_inserts, |d| d.bg(inserted_bg.opacity(0.22)))
+            .when(updated && !deleted, |d| d.bg(modified.opacity(0.08)))
             .when_some(self.adds_rows().filter(|_| filler), |d, add| {
                 d.on_mouse_down(MouseButton::Left, move |event, window, cx| {
                     if event.click_count == 2 {
@@ -1244,7 +1246,7 @@ impl TableDelegate for ResultGrid {
                 })
             })
             .when(deleted, |d| {
-                d.bg(cx.theme().danger.opacity(0.14))
+                d.bg(deleted_bg.opacity(0.14))
                     .text_color(cx.theme().muted_foreground)
                     .line_through()
             })
@@ -1294,6 +1296,8 @@ impl TableDelegate for ResultGrid {
             .as_ref()
             .is_some_and(|c| c.is_modified(row_ix, col_ix));
         let numeric = self.current_ref(row_ix, col_ix).is_some_and(Value::is_numeric);
+        let look = &crate::state::Look::get(cx).palette;
+        let (null_text, number_text, changed) = (rgb(look.null_text), rgb(look.number_text), rgb(look.modified));
         div()
             .size_full()
             .px_2()
@@ -1301,9 +1305,9 @@ impl TableDelegate for ResultGrid {
             .items_center()
             .overflow_hidden()
             .whitespace_nowrap()
-            .when(numeric, |d| d.justify_end())
-            .when(muted, |d| d.italic().text_color(cx.theme().muted_foreground))
-            .when(modified, |d| d.bg(cx.theme().warning.opacity(0.25)))
+            .when(numeric, |d| d.justify_end().text_color(number_text))
+            .when(muted, |d| d.italic().text_color(null_text))
+            .when(modified, |d| d.bg(changed.opacity(0.25)))
             .child(div().flex_1().overflow_hidden().text_ellipsis().child(text))
             .when_some(
                 self.follow
@@ -1419,9 +1423,12 @@ fn row_label(texts: impl Iterator<Item = SharedString>) -> Option<SharedString> 
 /// like TablePlus. Focus shows in the selected cell, not as a ring around
 /// the whole grid.
 pub fn data_table(state: &Entity<TableState<ResultGrid>>, cx: &App) -> impl IntoElement {
-    // Text at the "Font size" preference, rows just tall enough for it:
-    // 24 points at the default 13, as compact as TablePlus's.
+    // Text at the "Font size" preference, in the grid's font, and rows as
+    // tall as the density asks: 24 points at the default 13, as compact as
+    // TablePlus's.
     let text = crate::state::data_font_size(cx);
+    let look = crate::state::Look::get(cx);
+    let (font, padding, cell_text) = (look.grid_font.clone(), look.row_padding, rgb(look.palette.cell_text));
     // For the cell right-clicked or selected, or its row's first with bytes.
     let target = |state: &Entity<TableState<ResultGrid>>, test: fn(&ResultGrid, usize, usize) -> bool, cx: &App| {
         let state = state.read(cx);
@@ -1431,6 +1438,8 @@ pub fn data_table(state: &Entity<TableState<ResultGrid>>, cx: &App) -> impl Into
     let (save, load) = (state.downgrade(), state.downgrade());
     div()
         .size_full()
+        .font_family(font)
+        .text_color(cell_text)
         .text_size(text)
         .on_action(move |_: &SaveCellToFile, window, cx| {
             let Some(state) = save.upgrade() else {
@@ -1456,7 +1465,7 @@ pub fn data_table(state: &Entity<TableState<ResultGrid>>, cx: &App) -> impl Into
             .focus_ring(false)
             .stripe(true)
             .bordered(false)
-            .with_size(gpui_kit::component::Size::Size(text + px(11.)))
+            .with_size(gpui_kit::component::Size::Size(text + padding))
             .header_row_height(text + px(13.)),
     )
 }

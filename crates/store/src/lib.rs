@@ -102,8 +102,15 @@ impl UiState {
 #[serde(default)]
 pub struct Settings {
     pub appearance: Appearance,
-    /// The theme's name; its light or dark variant follows `appearance`.
+    /// The theme in light mode, by name (its light variant).
     pub theme: String,
+    /// The theme in dark mode (its dark variant); empty: `theme`'s.
+    pub dark_theme: String,
+    /// The fonts of the interface, the grid and the SQL editor.
+    pub fonts: Fonts,
+    /// Colours changed in Preferences → Appearance: `#rrggbb` by role, by
+    /// theme variant (`Name/light`, `Name/dark`).
+    pub colors: BTreeMap<String, BTreeMap<String, String>>,
     /// Rows per page in table tabs.
     pub page_size: usize,
     /// The most rows of a result a query tab reads; 0 reads them all.
@@ -117,7 +124,8 @@ pub struct Settings {
     /// Confirm an UPDATE or DELETE without WHERE even where the
     /// connection's safe mode wouldn't ask.
     pub warn_without_where: bool,
-    /// Editor and grid font size, in points.
+    /// The grid's font size, in points (and the editor's, unless
+    /// `fonts.editor_size` gives its own).
     pub font_size: u8,
     /// Save queries that are run to the History list.
     pub record_history: bool,
@@ -161,6 +169,48 @@ pub struct Settings {
     /// Where disposable databases run: a Docker context (or `ssh://`
     /// address) naming another machine; empty: this Mac.
     pub disposable_host: String,
+}
+
+/// The fonts of Preferences → Appearance. An empty family is the default
+/// one: the system's for the interface, the interface's for the grid, the
+/// system's monospaced one for the editor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Fonts {
+    pub interface: String,
+    /// The interface's body text, in points.
+    pub interface_size: u8,
+    pub grid: String,
+    /// How much room a grid row gives its text.
+    pub density: Density,
+    pub editor: String,
+    /// Points; 0: the grid's size.
+    pub editor_size: u8,
+    /// The editor's line height, in tenths of its font size.
+    pub line_height: u8,
+}
+
+impl Default for Fonts {
+    fn default() -> Self {
+        Self {
+            interface: String::new(),
+            interface_size: 13,
+            grid: String::new(),
+            density: Density::Regular,
+            editor: String::new(),
+            editor_size: 0,
+            line_height: 15,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Density {
+    Compact,
+    #[default]
+    Regular,
+    Spacious,
 }
 
 /// How the SQL editor helps while typing, indents and runs.
@@ -391,6 +441,9 @@ impl Default for Settings {
         Self {
             appearance: Appearance::System,
             theme: "TableMinus".into(),
+            dark_theme: String::new(),
+            fonts: Fonts::default(),
+            colors: BTreeMap::new(),
             page_size: 300,
             query_rows: 1000,
             always_confirm: false,
@@ -426,6 +479,11 @@ impl Settings {
             self.query_rows = self.query_rows.clamp(10, 10_000_000);
         }
         self.font_size = self.font_size.clamp(9, 24);
+        if self.fonts.editor_size > 0 {
+            self.fonts.editor_size = self.fonts.editor_size.clamp(9, 24);
+        }
+        self.fonts.interface_size = self.fonts.interface_size.clamp(11, 16);
+        self.fonts.line_height = self.fonts.line_height.clamp(10, 25);
         self.editor.indent_width = self.editor.indent_width.clamp(1, 8);
         self.query_timeout = self.query_timeout.min(24 * 60 * 60);
         if self.agents.port < 1024 {
@@ -1335,6 +1393,10 @@ mod tests {
         // A file from an older version, missing fields.
         std::fs::write(dir.path().join(SETTINGS), r#"{"page_size": 50}"#).unwrap();
         assert_eq!(store.settings(), Settings { page_size: 50, ..Settings::default() });
+        // Its font size stays the grid's and the editor's.
+        std::fs::write(dir.path().join(SETTINGS), r#"{"font_size": 16, "theme": "Gruvbox"}"#).unwrap();
+        let old = store.settings();
+        assert_eq!((old.font_size, old.fonts.editor_size, old.dark_theme.as_str()), (16, 0, ""));
     }
 
     #[test]
