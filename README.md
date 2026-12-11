@@ -148,8 +148,9 @@ is sometimes skipped, so start with `wait`.
   documents; ⌘V pastes a value, or a tab-separated block from a
   spreadsheet, into the selected cell; double-click below the last row to
   add one. Edit several tables, then commit them all at once from the
-  toolbar (⌘S), preview the SQL (⌘⇧P) and leave out any change first, or
-  discard them (Undo brings them back). A cell's menu filters by its value
+  toolbar (⌘S), preview the SQL (⌘⇧P, or a click on their count) and leave
+  out any change first, or discard them (Undo brings them back). A cell's
+  menu filters by its value
   (equal, not equal, containing it), and in a foreign key column picks a row
   of the referenced table, searchable by its name. Columns hide from their
   header's menu or the footer's list

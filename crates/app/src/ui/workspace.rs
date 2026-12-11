@@ -15,6 +15,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         h_flex, h_resizable,
         input::{Input, InputEvent, InputState},
+        kbd::Kbd,
         menu::{ContextMenuExt as _, PopupMenuItem},
         popover::{Popover, PopoverState},
         resizable_panel,
@@ -166,7 +167,7 @@ struct CommitPlan {
 }
 
 /// The toolbar count's tooltip: the changes per table, and how they'll go.
-fn pending_summary(tables: &[(String, usize)], how: Option<&'static str>, cx: &App) -> impl IntoElement + use<> {
+fn pending_summary(tables: &[(String, usize)], how: Option<&'static str>, keys: Option<Kbd>, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let (muted, warning) = (theme.muted_foreground, theme.warning);
     v_flex()
@@ -181,7 +182,15 @@ fn pending_summary(tables: &[(String, usize)], how: Option<&'static str>, cx: &A
                 .child(div().text_color(muted).child(format!("{count} change{}", plural(*count))))
         }))
         .when_some(how, |d, how| d.child(div().mt_1().text_color(warning).child(how)))
-        .child(div().mt_1().text_color(muted).child("Click to preview the SQL"))
+        .child(
+            h_flex()
+                .mt_1()
+                .gap_3()
+                .justify_between()
+                .text_color(muted)
+                .child("Click to preview the SQL")
+                .children(keys),
+        )
 }
 
 /// The room kept at each end of the address for its status.
@@ -2677,8 +2686,8 @@ impl Workspace {
 
     /// The toolbar, which is also the window's title bar: it shares its row
     /// with the traffic lights and moves the window from its bare areas.
-    /// Every open table's pending changes, with Preview, Discard and Commit
-    /// for them all. The count says where they are, and opens the preview.
+    /// Every open table's pending changes, with Discard and Commit for them
+    /// all. The count says where they are, and opens the preview (⌘⇧P).
     fn render_pending(&self, pending: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let committing = self.committing;
         let tables: Vec<(String, usize)> = self
@@ -2715,8 +2724,8 @@ impl Workspace {
             .gap_1p5()
             .rounded_full()
             .bg(warning.opacity(0.14))
-            .hover(|d| d.bg(warning.opacity(0.24)))
-            .cursor_pointer()
+            // Like the buttons beside it, it rests while a commit runs.
+            .when(!committing, |d| d.hover(|d| d.bg(warning.opacity(0.24))).cursor_pointer())
             .text_xs()
             .font_medium()
             .whitespace_nowrap()
@@ -2724,7 +2733,11 @@ impl Workspace {
             .child(format!("{pending} change{}", plural(pending)))
             .tooltip(move |window, cx| {
                 let tables = tables.clone();
-                Tooltip::element(move |_, cx| pending_summary(&tables, how, cx)).build(window, cx)
+                Tooltip::element(move |window, cx| {
+                    let keys = Kbd::binding_for_action(&PreviewChanges, Some("Workspace"), window);
+                    pending_summary(&tables, how, keys, cx)
+                })
+                .build(window, cx)
             })
             .on_click(cx.listener(|this, _, window, cx| this.preview_all(window, cx)));
         let commit_tip = if self.config.tag.is_guarded() {
@@ -2740,15 +2753,6 @@ impl Workspace {
             .gap_1()
             .child(count)
             .child(div().w(px(2.)))
-            .child(
-                Button::new("preview-all")
-                    .ghost()
-                    .small()
-                    .label("Preview")
-                    .disabled(committing)
-                    .tooltip_with_action("The SQL, to check or leave changes out", &PreviewChanges, Some("Workspace"))
-                    .on_click(cx.listener(|this, _, window, cx| this.preview_all(window, cx))),
-            )
             .child(
                 Button::new("discard-all")
                     .ghost()
