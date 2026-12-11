@@ -87,9 +87,9 @@ pub enum CallState {
 /// Agents with a call under way on one connection.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Working {
-    /// Their names, first come first.
+    /// Names of agents waiting for approval, or otherwise working, first come first.
     pub agents: Vec<String>,
-    /// One waits for the user to allow a change.
+    /// These agents are waiting for the user to allow a change.
     pub asking: bool,
 }
 
@@ -226,14 +226,17 @@ impl Activity {
     /// when nothing is under way there.
     pub fn working_on(&self, config: &ConnectionConfig) -> Option<Working> {
         let here = |name: &str| name == config.name || (!config.path.is_empty() && name == config.path);
-        let mut working = Working::default();
+        let mut running = Vec::new();
+        let mut waiting = Vec::new();
         for entry in self.calls.iter().filter(|c| c.state.is_running() && c.call.connection.as_deref().is_some_and(here)) {
-            working.asking |= matches!(entry.state, CallState::Asking { .. });
-            if !working.agents.contains(&entry.agent) {
-                working.agents.push(entry.agent.clone());
+            let names = if matches!(entry.state, CallState::Asking { .. }) { &mut waiting } else { &mut running };
+            if !names.contains(&entry.agent) {
+                names.push(entry.agent.clone());
             }
         }
-        (!working.agents.is_empty()).then_some(working)
+        let asking = !waiting.is_empty();
+        let agents = if asking { waiting } else { running };
+        (!agents.is_empty()).then_some(Working { agents, asking })
     }
 
     /// Forget finished calls and agents that left.
@@ -855,14 +858,21 @@ mod tests {
         let shop = ConnectionConfig { name: "Shop".into(), ..ConnectionConfig::new(tm_core::Driver::Postgres) };
         let other = ConnectionConfig { name: "Other".into(), ..shop.clone() };
         assert_eq!(activity.working_on(&shop), None);
-        activity.receive(Message::Event(Event::Started(call(1, false))));
+        activity.receive(Message::Event(Event::Started(call(1, true))));
         let working = activity.working_on(&shop).unwrap();
         assert_eq!(working.describe(), "claude-code is working on this connection");
         assert_eq!(activity.working_on(&other), None, "another connection");
         activity.receive(Message::Event(Event::Started(Call { session: "s2".into(), ..call(2, true) })));
         let (reply, _answer) = mpsc::channel();
         activity.receive(Message::Ask { call: 2, reply, for_session: false });
+        assert_eq!(activity.working_on(&shop).unwrap().describe(), "cursor is waiting for you to allow a change");
+        let (reply, _first_answer) = mpsc::channel();
+        activity.receive(Message::Ask { call: 1, reply, for_session: false });
         assert_eq!(activity.working_on(&shop).unwrap().describe(), "claude-code and cursor are waiting for you to allow a change");
+        activity.answer(2, Reply::Allow);
+        assert_eq!(activity.working_on(&shop).unwrap().describe(), "claude-code is waiting for you to allow a change");
+        activity.answer(1, Reply::Allow);
+        assert_eq!(activity.working_on(&shop).unwrap().describe(), "claude-code and cursor are working on this connection");
         for id in [1, 2] {
             let outcome = Outcome { ok: true, summary: "done".into(), elapsed: Duration::ZERO, preview: None };
             activity.receive(Message::Event(Event::Finished { call: id, outcome }));
