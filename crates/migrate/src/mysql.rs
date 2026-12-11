@@ -66,6 +66,9 @@ pub struct Table {
     pub comment: String,
     /// The server's estimate (exact for MyISAM, a guess for InnoDB).
     pub rows: u64,
+    /// The size of its rows, as the server keeps them (long text stored
+    /// apart included), an estimate too.
+    pub bytes: u64,
     /// The next `AUTO_INCREMENT` value.
     pub auto_increment: Option<u64>,
     pub columns: Vec<Column>,
@@ -196,7 +199,7 @@ pub fn read(db: &dyn Database) -> Result<Catalog> {
     let mut catalog = Catalog { mariadb: version.to_lowercase().contains("mariadb"), database, version, ..Default::default() };
 
     let tables = db.execute(
-        "SELECT TABLE_NAME, TABLE_TYPE, ENGINE, TABLE_ROWS, AUTO_INCREMENT, TABLE_COMMENT \
+        "SELECT TABLE_NAME, TABLE_TYPE, ENGINE, TABLE_ROWS, AUTO_INCREMENT, TABLE_COMMENT, DATA_LENGTH \
          FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME",
     )?;
     let mut index_of = BTreeMap::new();
@@ -213,6 +216,7 @@ pub fn read(db: &dyn Database) -> Result<Catalog> {
             rows: number(&row[3]).unwrap_or(0),
             auto_increment: number(&row[4]),
             comment: text(&row[5]),
+            bytes: number(&row[6]).unwrap_or(0),
             ..Default::default()
         });
     }

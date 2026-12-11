@@ -203,9 +203,13 @@ is sometimes skipped, so start with `wait`.
   `bigint` where the data allows. Migrate makes the tables, copies the rows
   from one snapshot in key order with `COPY`, then adds indexes, foreign
   keys, comments and identities. MySQL compresses what it sends, much
-  faster over a slow link (a checkbox turns that off). Stop keeps a
-  checkpoint; Resume goes on
-  from it, after a restart too. What needs a person (`ON UPDATE` triggers,
+  faster over a slow link (a checkbox turns that off), and several tables
+  copy at once (four by default) from MySQL snapshots of one moment: the
+  binary log stood still while they opened, or a global read lock held
+  writes back for that instant; failing both, one at a time. Each table's
+  log line says how its time split between reading MySQL, converting rows
+  and waiting for PostgreSQL. Stop keeps a checkpoint; Resume goes on from
+  it, after a restart too. What needs a person (`ON UPDATE` triggers,
   full-text indexes, keys that failed) is written out as SQL to review.
   Views, functions, procedures and triggers are translated to PostgreSQL
   (PL/pgSQL bodies, a trigger function per trigger) and made after the

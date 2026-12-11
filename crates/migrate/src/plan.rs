@@ -40,6 +40,8 @@ pub struct Options {
     pub batch_size: usize,
     /// PostgreSQL sessions writing rows at once.
     pub writers: usize,
+    /// Tables copied at once, each on a MySQL session of its own.
+    pub readers: usize,
     /// Ask MySQL to compress what it sends.
     pub compress: bool,
     pub phase: Phase,
@@ -55,6 +57,7 @@ impl Default for Options {
             schema: "public".into(),
             batch_size: 5000,
             writers: 4,
+            readers: 4,
             compress: true,
             phase: Phase::All,
             tables: None,
@@ -108,6 +111,9 @@ pub struct TablePlan {
     pub name: String,
     /// The source's estimate.
     pub rows: u64,
+    /// The source's estimate of its size.
+    #[serde(default)]
+    pub bytes: u64,
     pub columns: Vec<ColumnPlan>,
     /// The primary key's columns, by position in `columns`; empty when the
     /// table has none (it is copied in one pass and can't resume).
@@ -909,6 +915,7 @@ pub fn build(catalog: &Catalog, checks: &Checks, options: &Options, target: &Tar
         plan.tables.push(TablePlan {
             name: name.clone(),
             rows: table.rows,
+            bytes: table.bytes,
             key_types: key.iter().map(|&k| columns[k].source_type.clone()).collect(),
             key,
             columns,

@@ -87,6 +87,7 @@ pub struct MigrateTab {
     schema: Entity<InputState>,
     batch: Entity<InputState>,
     writers: Entity<InputState>,
+    readers: Entity<InputState>,
     casts: Entity<TextareaState>,
     phase: Phase,
     /// Ask MySQL to compress what it sends.
@@ -148,6 +149,7 @@ impl MigrateTab {
         let schema = cx.new(|cx| InputState::new(window, cx).placeholder("public").default_value(schema_name));
         let batch = cx.new(|cx| InputState::new(window, cx).default_value(Options::default().batch_size.to_string()));
         let writers = cx.new(|cx| InputState::new(window, cx).default_value(Options::default().writers.to_string()));
+        let readers = cx.new(|cx| InputState::new(window, cx).default_value(Options::default().readers.to_string()));
         let casts = cx.new(|cx| {
             TextareaState::new(window, cx).auto_grow(3, 8).placeholder("tinyint(1)=smallint\norders.total=numeric(12,2)")
         });
@@ -167,6 +169,11 @@ impl MigrateTab {
                     cx.notify();
                 }
             }),
+            cx.subscribe(&readers, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&casts, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -182,6 +189,7 @@ impl MigrateTab {
             schema,
             batch,
             writers,
+            readers,
             casts,
             phase: Phase::All,
             compress: Options::default().compress,
@@ -249,10 +257,12 @@ impl MigrateTab {
     fn options(&self, cx: &App) -> Options {
         let batch_size = self.batch.read(cx).value().trim().replace([',', '_'], "").parse().unwrap_or(0);
         let writers = self.writers.read(cx).value().trim().parse().unwrap_or(0);
+        let readers = self.readers.read(cx).value().trim().parse().unwrap_or(0);
         Options {
             schema: self.schema_name(cx),
             batch_size: if batch_size == 0 { Options::default().batch_size } else { batch_size.min(1_000_000) },
             writers: if writers == 0 { Options::default().writers } else { writers.min(16) },
+            readers: if readers == 0 { Options::default().readers } else { readers.min(16) },
             compress: self.compress,
             phase: self.phase,
             tables: (!self.excluded.is_empty())
@@ -322,6 +332,7 @@ impl MigrateTab {
             };
             self.batch.update(cx, |input, cx| input.set_value(options.batch_size.to_string(), window, cx));
             self.writers.update(cx, |input, cx| input.set_value(options.writers.to_string(), window, cx));
+            self.readers.update(cx, |input, cx| input.set_value(options.readers.to_string(), window, cx));
             self.compress = options.compress;
             self.casts.update(cx, |input, cx| input.set_value(options.casts.clone(), window, cx));
         }
@@ -357,7 +368,8 @@ impl MigrateTab {
                 use anyhow::Context as _;
                 // Each holds one session: the snapshot and the temporary
                 // tables of a run live in it.
-                let source = tm_connect::session(&source).context("connecting to MySQL")?;
+                let reading = source;
+                let source = tm_connect::session(&reading).context("connecting to MySQL")?;
                 let config = target;
                 let target = tm_connect::session(&config).context("connecting to PostgreSQL")?;
                 let plan = match reuse {
@@ -394,8 +406,15 @@ impl MigrateTab {
                     Phase::SchemaOnly => Vec::new(),
                     _ => (1..plan.options.writers).map_while(|_| tm_connect::session(&config).ok()).collect(),
                 };
+                // More MySQL sessions, copying other tables at once. A
+                // rows-only run fills parents first, a table at a time.
+                let readers: Vec<_> = match plan.options.phase {
+                    Phase::All => (1..plan.options.readers).map_while(|_| tm_connect::session(&reading).ok()).collect(),
+                    _ => Vec::new(),
+                };
                 let job = Run {
                     source: source.as_ref(),
+                    readers: readers.iter().map(|r| r.as_ref()).collect(),
                     target: target.as_ref(),
                     writers: writers.iter().map(|w| w.as_ref()).collect(),
                     plan: &plan,
@@ -684,6 +703,12 @@ impl MigrateTab {
                             .gap_2()
                             .child(div().w(px(110.)).text_xs().child("Writing sessions"))
                             .child(div().w(px(90.)).child(Input::new(&self.writers).small().disabled(busy))),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().w(px(110.)).text_xs().child("Tables at once"))
+                            .child(div().w(px(90.)).child(Input::new(&self.readers).small().disabled(busy))),
                     )
                     .child(
                         Checkbox::new("migrate-compress")

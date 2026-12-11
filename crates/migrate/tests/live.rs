@@ -31,6 +31,17 @@ fn mysql(database: &str) -> std::sync::Arc<dyn Database> {
     tm_connect::session(&config).unwrap()
 }
 
+/// A session on `database` that asks for compression, as a migration's do.
+fn compressed(database: &str) -> std::sync::Arc<dyn Database> {
+    let mut config = ConnectionConfig::new(Driver::Mysql);
+    config.host = "127.0.0.1".into();
+    config.port = port("TM_LIVE_MYSQL_PORT");
+    config.user = "root".into();
+    config.database = database.into();
+    config.options.insert("compress".into(), "true".into());
+    tm_connect::session(&config).unwrap()
+}
+
 fn postgres() -> std::sync::Arc<dyn Database> {
     let mut config = ConnectionConfig::new(Driver::Postgres);
     config.host = "127.0.0.1".into();
@@ -200,6 +211,7 @@ fn migrates_and_resumes() {
     let extra = writers(&options);
     let job = Run {
         source: source.as_ref(),
+        readers: Vec::new(),
         target: target.as_ref(),
         writers: extra.iter().map(|w| w.as_ref()).collect(),
         plan: &plan,
@@ -238,6 +250,7 @@ fn migrates_and_resumes() {
     let extra = writers(&checkpoint.options);
     let job = Run {
         source: source.as_ref(),
+        readers: Vec::new(),
         target: target.as_ref(),
         writers: extra.iter().map(|w| w.as_ref()).collect(),
         plan: &plan,
@@ -349,6 +362,7 @@ fn copies_a_large_table() {
         let extra = writers(&options);
         let job = Run {
             source: source.as_ref(),
+            readers: Vec::new(),
             target: target.as_ref(),
             writers: extra.iter().map(|w| w.as_ref()).collect(),
             plan: &plan,
@@ -393,6 +407,7 @@ fn keeps_enum_labels_case() {
     let extra = writers(&options);
     let job = Run {
         source: source.as_ref(),
+        readers: Vec::new(),
         target: target.as_ref(),
         writers: extra.iter().map(|w| w.as_ref()).collect(),
         plan: &plan,
@@ -410,4 +425,78 @@ fn keeps_enum_labels_case() {
     assert_eq!(one(target.as_ref(), added), Value::Text("ACTIVE".into()), "the default");
     admin.execute("DROP DATABASE tm_enum").unwrap();
     target.execute("DROP SCHEMA wallets CASCADE").unwrap();
+}
+
+#[test]
+#[ignore = "needs MySQL and PostgreSQL servers"]
+fn copies_tables_at_once_and_resumes() {
+    let admin = mysql("");
+    admin.execute("DROP DATABASE IF EXISTS tm_lanes").unwrap();
+    admin.execute("CREATE DATABASE tm_lanes CHARACTER SET utf8mb4").unwrap();
+    let source = compressed("tm_lanes");
+    let status_of = |db: &dyn Database, name: &str| {
+        let result = db.execute(&format!("SHOW SESSION STATUS LIKE '{name}'")).unwrap();
+        result.rows.into_iter().next().and_then(|row| row.into_iter().nth(1)).unwrap()
+    };
+    assert_eq!(status_of(source.as_ref(), "Compression"), Value::from("ON"));
+    let mariadb = matches!(one(source.as_ref(), "SELECT VERSION()"), Value::Text(v) if v.to_lowercase().contains("mariadb"));
+    source
+        .execute(if mariadb { "SET SESSION max_recursive_iterations = 10000" } else { "SET SESSION cte_max_recursion_depth = 10000" })
+        .unwrap();
+    source.execute(FIXTURE).unwrap();
+    let target = postgres();
+    target.execute("DROP SCHEMA IF EXISTS lanes CASCADE").unwrap();
+    let options = Options { schema: "lanes".into(), batch_size: 100, readers: 3, ..Default::default() };
+    let (scans, never) = (&mut Scans::new(), &AtomicBool::new(false));
+    let mut heard = |_: &str, _, _| {};
+    let plan = tm_migrate::prepare(source.as_ref(), target.as_ref(), &options, None, scans, never, &mut heard).unwrap();
+
+    // Stopped part way, with several tables part copied, then resumed.
+    let mut checkpoint = Checkpoint::default();
+    for stop_at in [Some(1000), None] {
+        let source = compressed("tm_lanes");
+        let readers: Vec<_> = (1..options.readers).map(|_| compressed("tm_lanes")).collect();
+        let extra = writers(&options);
+        let (stop, status) = (AtomicBool::new(false), Mutex::new(Status::default()));
+        let job = Run {
+            source: source.as_ref(),
+            readers: readers.iter().map(|r| r.as_ref()).collect(),
+            target: target.as_ref(),
+            writers: extra.iter().map(|w| w.as_ref()).collect(),
+            plan: &plan,
+            stop: &stop,
+            status: &status,
+        };
+        let outcome = run(&job, &mut checkpoint, &mut |c| {
+            if stop_at.is_some_and(|n| c.tables.values().map(|t| t.copied).sum::<u64>() >= n) {
+                stop.store(true, Ordering::SeqCst);
+            }
+        })
+        .unwrap();
+        let status = status.lock().unwrap();
+        assert!(!status.log.iter().any(|l| l.error), "{:#?}", status.log);
+        assert!(status.log.iter().any(|l| l.text.starts_with("Copying 3 tables at once")), "{:#?}", status.log);
+        match stop_at {
+            Some(_) => {
+                assert_eq!(outcome, Outcome::Stopped);
+                let part = checkpoint.tables.values().filter(|t| !t.done && t.copied > 0).count();
+                assert!(part >= 1, "{:#?}", checkpoint.tables);
+            }
+            None => {
+                assert_eq!(outcome, Outcome::Finished);
+                assert!(status.log.iter().any(|l| l.text.starts_with("Copied orders: ")), "{:#?}", status.log);
+            }
+        }
+        for reader in [&source].into_iter().chain(&readers) {
+            assert_eq!(status_of(reader.as_ref(), "Compression"), Value::from("ON"));
+        }
+    }
+    let pg = target.as_ref();
+    for (table, rows) in [("users", 3), ("orders", 2500), ("items", 900), ("log", 1234)] {
+        assert_eq!(one(pg, &format!("SELECT count(*) FROM lanes.{table}")), Value::Int(rows), "{table}");
+    }
+    let sum = "SELECT sum(id)::bigint FROM lanes.orders";
+    assert_eq!(one(pg, sum), one(source.as_ref(), "SELECT CAST(SUM(id) AS SIGNED) FROM orders"));
+    admin.execute("DROP DATABASE tm_lanes").unwrap();
+    pg.execute("DROP SCHEMA lanes CASCADE").unwrap();
 }
