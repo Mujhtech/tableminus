@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 use tm_core::{ConnectionConfig, Database, Driver, TableInfo, TableKind, Tag, Value as Cell, disposable};
 
-use crate::{Call, DatabaseRequest, Event, Host, Metric, Outcome, Preview, http::State};
+use crate::{Board, Call, DatabaseRequest, Event, Host, Metric, Outcome, Preview, http::State};
 
 const TOOLS: [&str; 8] = [
     "list_connections",
@@ -168,7 +168,8 @@ pub(crate) fn list() -> Value {
                 to watch: as a table, one figure (a scoreboard), or a bar, line or pie chart. The query may only \
                 read. It runs once first, and nothing is added if it fails. The user allows it in TableMinus. A \
                 chart takes its first column as the x axis (a pie's labels) and the next as its values; a \
-                scoreboard shows the first row's first column, with the next under it. x and y choose others.",
+                scoreboard shows the first row's first column, with the next under it. x and y choose others. \
+                The same metric added to a board again adds nothing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -477,6 +478,23 @@ fn add_metric(
             None => return Err("refresh_seconds is 1, 5, 10, 30, 60, 300, 600 or 1800.".into()),
         },
     };
+    let (board, title) = (text("board"), text("title"));
+    // Asked again (a retry, say): it is there already.
+    let boards = host.boards(config).unwrap_or_default();
+    if let Some(on) = board_named(&boards, &board)
+        && let Some(there) = on.metrics.iter().find(|m| {
+            m.kind == kind && m.sql.trim() == sql && (title.is_empty() || m.title == title)
+        })
+    {
+        let payload = json!({
+            "board": on.name,
+            "kind": there.kind,
+            "title": there.title,
+            "already_there": true,
+            "note": "The same metric is on this board already, so nothing was added.",
+        });
+        return Ok(Answer { payload, summary: format!("Already on {}", on.name), preview: None });
+    }
     let db = host.open(config).map_err(|err| format!("Couldn't connect to {}: {}", config.name, tm_core::error_text(&err)))?;
     let tried = Instant::now();
     let (rows, _) = db
@@ -493,12 +511,27 @@ fn add_metric(
     }
     // A chart's values are the column after its labels, unless y says.
     let labels = if x.is_empty() { &columns[0] } else { &x };
-    if matches!(kind.as_str(), "bar" | "line" | "pie") && y.is_empty() && columns.iter().all(|c| c == labels) {
-        let what = metric_kind(&kind).to_ascii_lowercase();
-        return Err(format!("A {what} needs a column of labels and one of values; its query returns only {}.", listed()));
+    if matches!(kind.as_str(), "bar" | "line" | "pie") {
+        if y.is_empty() && columns.iter().all(|c| c == labels) {
+            let what = metric_kind(&kind).to_ascii_lowercase();
+            return Err(format!("A {what} needs a column of labels and one of values; its query returns only {}.", listed()));
+        }
+        // Text charts as nothing: each value column needs numbers (a pie
+        // uses its first).
+        let values: Vec<&String> = if y.is_empty() { columns.iter().find(|c| *c != labels).into_iter().collect() } else { y.iter().collect() };
+        let charted = if kind == "pie" { &values[..1] } else { &values[..] };
+        for name in charted {
+            let Some(ix) = columns.iter().position(|c| c == *name) else { continue };
+            let mut filled = rows.rows.iter().filter_map(|row| row.get(ix)).filter(|v| !matches!(v, Cell::Null)).peekable();
+            if filled.peek().is_some() && filled.all(|v| v.as_f64().is_none()) {
+                return Err(format!(
+                    "Its column \"{name}\" holds no numbers to chart: x takes the labels, y the columns of numbers."
+                ));
+            }
+        }
     }
-    let metric = Metric { kind, title: text("title"), sql, x, y, refresh };
-    let board = host.add_metric(call, config, &text("board"), &metric)?;
+    let metric = Metric { kind, title, sql, x, y, refresh };
+    let board = host.add_metric(call, config, &board, &metric)?;
     // The time taken is the query's, not the user's to answer.
     *start = Instant::now().checked_sub(took).unwrap_or_else(Instant::now);
     let sample: Vec<Value> =
@@ -518,6 +551,15 @@ fn add_metric(
         }
     };
     Ok(Answer { payload, summary, preview: None })
+}
+
+/// The board `add_metric` puts a metric on, when there is one: by name,
+/// then ignoring case; the first when no name is given.
+fn board_named<'a>(boards: &'a [Board], name: &str) -> Option<&'a Board> {
+    match name {
+        "" => boards.first(),
+        name => boards.iter().find(|b| b.name == name).or_else(|| boards.iter().find(|b| b.name.eq_ignore_ascii_case(name))),
+    }
 }
 
 /// What an `add_metric` call puts where, for the user to allow.

@@ -390,6 +390,7 @@ fn agents_put_metrics_on_boards() {
         (json!({ "sql": "SELECT nope FROM nowhere" }), "Its query failed, so nothing was added"),
         (json!({ "sql": "SELECT total FROM orders" }), "needs a column of labels and one of values"),
         (json!({ "y": ["missing"] }), "no column \"missing\": it returns \"note\", \"total\""),
+        (json!({ "x": "total", "y": "note" }), "column \"note\" holds no numbers to chart"),
         (json!({ "refresh_seconds": 7 }), "refresh_seconds is 1, 5"),
     ] {
         let (text, error) = call(port, &session, "add_metric", metric(extra));
@@ -412,6 +413,12 @@ fn agents_put_metrics_on_boards() {
     });
     let told = told.unwrap();
     assert_eq!(told, "-- Bar chart \"Totals\" on Sales, every 30 seconds\nSELECT note, total FROM orders ORDER BY id");
+
+    // Asked again: there already, and the app isn't asked.
+    let asked = metric(json!({ "title": "Totals", "board": "sales", "y": "total", "refresh_seconds": 30 }));
+    let (text, error) = call(port, &session, "add_metric", asked);
+    assert!(!error && text.contains("\"already_there\":true"), "{text}");
+    assert_eq!(host.boards.lock().unwrap()[1].metrics.len(), 1);
 
     let (text, _) = call(port, &session, "list_boards", json!({ "connection": "Shop" }));
     let boards: Value = serde_json::from_str(&text).unwrap();
