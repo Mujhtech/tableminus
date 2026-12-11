@@ -249,6 +249,36 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     channel(16) | channel(8) | channel(0)
 }
 
+/// A see-through colour that looks like `color` over `background`: the
+/// most transparent one (so what's under it shows the most), its opacity
+/// at most `max_alpha`.
+pub fn see_through(color: u32, background: u32, max_alpha: f32) -> (u32, f32) {
+    let channels = |c: u32| [16, 8, 0].map(|shift| ((c >> shift) & 0xff) as f32);
+    let (wanted, under) = (channels(color), channels(background));
+    // Each channel can only reach the wanted value from the background at
+    // an opacity of at least this much, with the colour at 0 or 255.
+    let alpha = wanted
+        .iter()
+        .zip(&under)
+        .map(|(&w, &b)| match w.total_cmp(&b) {
+            std::cmp::Ordering::Greater => (w - b) / (255. - b),
+            std::cmp::Ordering::Less => (b - w) / b,
+            std::cmp::Ordering::Equal => 0.,
+        })
+        .fold(0., f32::max)
+        .min(max_alpha);
+    if alpha <= 0. {
+        return (color, 0.);
+    }
+    let tint = wanted
+        .iter()
+        .zip(&under)
+        .zip([16, 8, 0])
+        .map(|((&w, &b), shift)| ((b + (w - b) / alpha).round().clamp(0., 255.) as u32) << shift)
+        .fold(0, |c, channel| c | channel);
+    (tint, alpha)
+}
+
 /// `#rrggbb`.
 pub fn hex(color: u32) -> String {
     format!("#{color:06x}")
@@ -996,13 +1026,40 @@ pub static THEMES: [Theme; 10] = [
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{BASE, Palette, ROLES, THEMES, builtin, changes_key, hex, load, mix, new_file, palette, parse, parse_hex, to_json, unique_name};
+    use super::{BASE, Palette, ROLES, THEMES, builtin, changes_key, hex, load, mix, new_file, palette, parse, parse_hex, see_through, to_json, unique_name};
 
     #[test]
     fn mixes_colours() {
         assert_eq!(mix(0x000000, 0xffffff, 0.5), 0x808080);
         assert_eq!(mix(0x102030, 0x102030, 0.7), 0x102030);
         assert_eq!(mix(0xff0000, 0x0000ff, 1.0), 0x0000ff);
+    }
+
+    #[test]
+    fn see_through_colours_look_as_chosen() {
+        let over = |(tint, alpha): (u32, f32), background: u32| {
+            let channel = |shift: u32| {
+                let (t, b) = (((tint >> shift) & 0xff) as f32, ((background >> shift) & 0xff) as f32);
+                ((b + (t - b) * alpha).round() as u32) << shift
+            };
+            channel(16) | channel(8) | channel(0)
+        };
+        let near = |a: u32, b: u32| [16, 8, 0].iter().all(|s| ((a >> s) & 0xff).abs_diff((b >> s) & 0xff) <= 2);
+        // Every theme's selected row, over its background, in both modes:
+        // what was chosen, yet faint enough for a cell's text to show.
+        for theme in builtin() {
+            for dark in [false, true] {
+                let p = theme.palette(dark).unwrap();
+                let (tint, alpha) = see_through(p.selection, p.background, 0.5);
+                assert!(alpha > 0. && alpha < 0.4, "{} {dark}: {alpha}", theme.name);
+                let shown = over((tint, alpha), p.background);
+                assert!(near(shown, p.selection), "{} {dark}: {shown:06x} for {:06x}", theme.name, p.selection);
+            }
+        }
+        // A strong colour is held to the most opacity allowed, in its hue.
+        let (tint, alpha) = see_through(0x0000ff, 0xffffff, 0.5);
+        assert_eq!((tint, alpha), (0x0000ff, 0.5));
+        assert_eq!(see_through(0x808080, 0x808080, 0.5).1, 0.);
     }
 
     #[test]

@@ -309,7 +309,11 @@ fn palette(theme: &mut Theme, p: &Palette) {
     theme.table_head = hex(p.header);
     theme.table_head_foreground = hex(p.header_text);
     theme.table_hover = hex(p.row_hover);
-    theme.table_active = hex(p.selection);
+    // The table paints a selected cell's colour over the cell, its text and
+    // the editor typing in it, so it's see-through (as before themes),
+    // looking as chosen over the background.
+    let (tint, alpha) = themes::see_through(p.selection, p.background, 0.5);
+    theme.table_active = hex(tint).opacity(alpha);
     theme.table_active_border = hex(p.selection_border);
     // Stripes already part the rows: their lines stay faint.
     theme.table_row_border = hex(p.row_line);
