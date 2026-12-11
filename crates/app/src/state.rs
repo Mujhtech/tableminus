@@ -4,7 +4,10 @@ use std::{path::PathBuf, sync::Arc};
 
 use gpui_kit::{
     App, Global, Hsla, Pixels, SharedString, Window,
-    component::{Theme, ThemeMode, highlighter::SyntaxColors},
+    component::{
+        Theme, ThemeMode,
+        highlighter::{LanguageRegistry, SyntaxColors},
+    },
     px, rgb,
 };
 use tm_store::{Appearance, Density, Settings, Store};
@@ -32,6 +35,7 @@ impl AppState {
         }
         let settings = store.settings();
         apply_connections(&settings);
+        tune_sql_highlights();
         let themes = themes::load(&store.dir().join(themes::FOLDER));
         cx.set_global(AppState { store, settings, themes, connections: 0 });
     }
@@ -73,6 +77,23 @@ impl AppState {
         cx.global_mut::<AppState>().themes = themes;
         apply_appearance(None, cx);
         cx.refresh_windows();
+    }
+}
+
+/// The SQL grammar's highlights call every literal a string before their
+/// own rules for numbers are reached, so numbers and NULL took a theme's
+/// string colour. Numbers, NULL, TRUE and FALSE are matched first here.
+fn tune_sql_highlights() {
+    const LITERAL: &str = "(literal) @string";
+    const FIRST: &str = r#"((literal) @number (#match? @number "^[-+]?([0-9]+\\.?[0-9]*|\\.[0-9]+)$"))
+((literal) @constant (#match? @constant "^(?i:null)$"))
+((literal) @boolean (#match? @boolean "^(?i:true|false)$"))
+"#;
+    let registry = LanguageRegistry::singleton();
+    let Some(mut sql) = registry.language("sql") else { return };
+    if sql.highlights.contains(LITERAL) && !sql.highlights.contains(FIRST) {
+        sql.highlights = sql.highlights.replacen(LITERAL, &format!("{FIRST}{LITERAL}"), 1).into();
+        registry.register("sql", &sql);
     }
 }
 
@@ -343,7 +364,20 @@ fn syntax_colors(p: &Palette) -> SyntaxColors {
 
 #[cfg(test)]
 mod tests {
-    use super::syntax_colors;
+    use gpui_kit::component::highlighter::LanguageRegistry;
+
+    use super::{syntax_colors, tune_sql_highlights};
+
+    #[test]
+    fn sql_numbers_and_null_are_matched_before_strings() {
+        tune_sql_highlights();
+        tune_sql_highlights();
+        let query = LanguageRegistry::singleton().language("sql").unwrap().highlights;
+        let at = |pattern: &str| query.find(pattern).unwrap_or_else(|| panic!("{pattern}"));
+        assert!(at("((literal) @number") < at("(literal) @string"));
+        assert!(at("@constant \"^(?i:null)$\"") < at("(literal) @string"));
+        assert_eq!(query.matches("((literal) @boolean").count(), 1, "tuned once");
+    }
     use crate::themes::builtin;
 
     #[test]
