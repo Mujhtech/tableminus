@@ -2416,6 +2416,7 @@ impl Workspace {
         self._subscriptions.push(cx.subscribe_in(&tab, window, |this, tab, event, window, cx| match event {
             QueryTabEvent::Saved => this.load_saved(cx),
             QueryTabEvent::Edited => this.tabs_changed(cx),
+            QueryTabEvent::SchemaChanged => this.load_tables(cx),
             QueryTabEvent::Ask(ask) => {
                 let ask = ask.clone();
                 this.show_inspector = true;

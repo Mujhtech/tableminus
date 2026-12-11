@@ -312,6 +312,13 @@ pub fn is_read_only(sql: &str, dialect: Dialect) -> bool {
     })
 }
 
+/// True when `statement` makes, changes or drops something a database
+/// lists (a table, view, function, schema…): `CREATE`, `ALTER`, `DROP` or
+/// `RENAME`, so the list wants reading again after it runs.
+pub fn changes_schema(statement: &str, dialect: Dialect) -> bool {
+    dialect.is_sql() && matches!(words(statement, dialect).first().map(String::as_str), Some("CREATE" | "ALTER" | "DROP" | "RENAME"))
+}
+
 /// True when `statement` is one query that only reads rows: SELECT, VALUES,
 /// TABLE, or a WITH of them, with no INSERT, UPDATE, DELETE, MERGE or INTO
 /// in it (so not `SELECT … INTO` or `… FOR UPDATE` either). Its rows can be
@@ -668,6 +675,18 @@ mod tests {
             texts(r"SELECT 'a\';b'; SELECT `x;y`; # c;", Dialect::Mysql),
             vec![r"SELECT 'a\';b'", "SELECT `x;y`"]
         );
+    }
+
+    #[test]
+    fn tells_statements_that_change_what_a_database_lists() {
+        let d = Dialect::Postgres;
+        assert!(changes_schema("-- A view\ncreate view v as select 1", d));
+        assert!(changes_schema("ALTER TABLE t ADD c int", d));
+        assert!(changes_schema("DROP FUNCTION f(int)", d));
+        assert!(changes_schema("RENAME TABLE a TO b", Dialect::Mysql));
+        assert!(!changes_schema("SELECT 'CREATE'", d));
+        assert!(!changes_schema("INSERT INTO t VALUES (1)", d));
+        assert!(!changes_schema("db.users.drop()", Dialect::Mongo));
     }
 
     #[test]

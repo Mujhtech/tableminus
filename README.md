@@ -173,7 +173,8 @@ is sometimes skipped, so start with `wait`.
 - **SQL tabs**: highlighted editor, run statement under cursor (⌘↩) or all
   (⌘⇧↩), one result tab per statement, EXPLAIN (⌘⇧E), format (⌘I), comment
   lines out or back in (⌘/), cancel (⌘.), save to favourites (⌘⇧S); open and
-  save `.sql` files (⌘O, ⌘S, ⌥⇧⌘S)
+  save `.sql` files (⌘O, ⌘S, ⌥⇧⌘S). The sidebar reads the database again
+  after a statement that creates, alters, renames or drops something
 - **Server**: ⌘K creates databases and schemas from the name typed, and drops
   them; File → Process List shows the server's sessions (PostgreSQL, MySQL
   and MariaDB, SQL Server, ClickHouse), refreshed every two seconds, to

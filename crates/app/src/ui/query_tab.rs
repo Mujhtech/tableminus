@@ -53,6 +53,9 @@ pub enum QueryTabEvent {
     Ask(super::assistant::Ask),
     /// The text changed (the open tabs are remembered with it).
     Edited,
+    /// A statement that ran made, changed or dropped something the
+    /// sidebar lists.
+    SchemaChanged,
 }
 
 impl EventEmitter<QueryTabEvent> for QueryTab {}
@@ -656,6 +659,7 @@ impl QueryTab {
 
         cx.spawn_in(window, async move |this, cx| {
             let (mut outcomes, elapsed) = task.await;
+            let changed = outcomes.iter().any(|(sql, result)| result.is_ok() && tm_sql::changes_schema(sql, dialect));
             this.update_in(cx, |this, window, cx| {
                 this.running = false;
                 this._timeout = Task::ready(());
@@ -671,6 +675,9 @@ impl QueryTab {
                     crate::notify::query_finished(&this.config.name, ok, &summary, elapsed, window, cx);
                 }
                 cx.emit(QueryTabEvent::Saved);
+                if changed {
+                    cx.emit(QueryTabEvent::SchemaChanged);
+                }
                 cx.notify();
             })
             .ok();
