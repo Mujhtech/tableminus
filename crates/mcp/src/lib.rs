@@ -71,9 +71,22 @@ pub trait Host: Send + Sync + 'static {
 
     /// Put `metric` on the connection's board named `board` (the first
     /// when empty, a new one when no board has that name), once the user
-    /// allows it. Returns the board's name.
-    fn add_metric(&self, call: &Call, config: &ConnectionConfig, board: &str, metric: &Metric) -> Result<String, String> {
+    /// allows it.
+    fn add_metric(&self, call: &Call, config: &ConnectionConfig, board: &str, metric: &Metric) -> Result<Placed, String> {
         let _ = (call, config, board, metric);
+        Err("This TableMinus doesn't keep metrics boards.".into())
+    }
+
+    /// Change the metric `id` names as `change` says, once the user
+    /// allows it.
+    fn update_metric(&self, call: &Call, config: &ConnectionConfig, id: &str, change: &MetricChange) -> Result<(), String> {
+        let _ = (call, config, id, change);
+        Err("This TableMinus doesn't keep metrics boards.".into())
+    }
+
+    /// Take the metric `id` names off its board, once the user allows it.
+    fn remove_metric(&self, call: &Call, config: &ConnectionConfig, id: &str) -> Result<(), String> {
+        let _ = (call, config, id);
         Err("This TableMinus doesn't keep metrics boards.".into())
     }
 }
@@ -90,6 +103,9 @@ pub struct Board {
 /// controls too.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Metric {
+    /// What `update_metric` and `remove_metric` know it by; empty in one
+    /// being added.
+    pub id: String,
     /// `table`, `scoreboard`, `bar`, `line` or `pie`; on a board also
     /// `input`, `dropdown`, `button`, `exporter`, `importer` or
     /// `connection`.
@@ -106,6 +122,30 @@ pub struct Metric {
     /// Seconds between runs; `None` runs it only when the board opens and
     /// by its refresh button.
     pub refresh: Option<u32>,
+    /// The agent that added it; empty when the user did.
+    pub added_by: String,
+}
+
+/// Where `add_metric` put a metric.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Placed {
+    /// Its board's name.
+    pub board: String,
+    pub id: String,
+}
+
+/// What `update_metric` changes in a metric: each field that is `Some`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MetricChange {
+    pub kind: Option<String>,
+    pub title: Option<String>,
+    pub sql: Option<String>,
+    /// Empty: the first column again.
+    pub x: Option<String>,
+    /// Empty: the next column again.
+    pub y: Option<Vec<String>>,
+    /// `Some(None)` stops its timed refresh.
+    pub refresh: Option<Option<u32>>,
 }
 
 /// A disposable database an agent asks for (`create_database`).

@@ -255,6 +255,9 @@ pub struct Object {
     /// there (its own when empty).
     pub connection: u64,
     pub database: String,
+    /// The agent that added it, by name, until the user changes it; empty
+    /// when it is the user's, so agents ask before changing it.
+    pub agent: String,
 }
 
 impl Object {
@@ -271,6 +274,66 @@ impl Object {
             ..Default::default()
         }
     }
+}
+
+/// What an agent does to an object it names by [`agent_id`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Edit {
+    Change(Change),
+    Remove,
+}
+
+/// What `update_metric` changes in an object: each field that is `Some`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Change {
+    pub kind: Option<Kind>,
+    /// Empty: its kind's name.
+    pub label: Option<String>,
+    pub query: Option<String>,
+    pub x: Option<String>,
+    pub y: Option<Vec<String>>,
+    pub refresh: Option<Refresh>,
+}
+
+impl Change {
+    pub fn apply(&self, object: &mut Object) {
+        if let Some(kind) = self.kind {
+            // A label that was only its kind's name follows the kind.
+            if object.label == object.kind.label() && self.label.is_none() {
+                object.label = kind.label().to_string();
+            }
+            object.kind = kind;
+        }
+        if let Some(label) = &self.label {
+            object.label = if label.trim().is_empty() { object.kind.label().to_string() } else { label.trim().to_string() };
+        }
+        if let Some(query) = &self.query {
+            object.query = query.clone();
+        }
+        if let Some(x) = &self.x {
+            object.x = x.clone();
+        }
+        if let Some(y) = &self.y {
+            object.y = y.clone();
+        }
+        if let Some(refresh) = self.refresh {
+            object.refresh = refresh;
+        }
+    }
+}
+
+/// What agents know an object by: its board's id and its own, which stay
+/// as they are when boards are renamed or objects move.
+pub fn agent_id(board: &Board, object: &Object) -> String {
+    format!("{}-{}", board.id, object.id)
+}
+
+/// The board (its index) and object an [`agent_id`] names.
+pub fn find_object(boards: &[Board], id: &str) -> Option<(usize, u64)> {
+    let (board, object) = id.trim().split_once('-')?;
+    let (board, object): (u64, u64) = (board.parse().ok()?, object.parse().ok()?);
+    let ix = boards.iter().position(|b| b.id == board)?;
+    boards[ix].object(object).map(|_| (ix, object))
 }
 
 /// A board's width in a window of the default size, in points: what
@@ -363,6 +426,25 @@ impl Board {
     pub fn remove(&mut self, id: u64) {
         self.objects.retain(|o| o.id != id);
         self.links.retain(|l| l.from != id && l.to != id);
+    }
+
+    /// Make every object the user's, as a copy of a board they make is.
+    pub fn yours(&mut self) {
+        for object in &mut self.objects {
+            object.agent.clear();
+        }
+    }
+
+    /// Do `edit` to object `id`, links and all.
+    pub fn edit(&mut self, id: u64, edit: &Edit) {
+        match edit {
+            Edit::Change(change) => {
+                if let Some(object) = self.object_mut(id) {
+                    change.apply(object);
+                }
+            }
+            Edit::Remove => self.remove(id),
+        }
     }
 
     /// The values `id`'s query reads: those of the inputs and dropdowns
@@ -580,6 +662,31 @@ mod tests {
         assert_eq!(score(&mut boards, "Sales"), (1, 1));
         assert_eq!((boards.boards[1].name.as_str(), Kind::named("bar")), ("Sales", Some(Kind::Bar)));
         assert!(Kind::ALL.iter().all(|kind| Kind::named(kind.name()) == Some(*kind)));
+    }
+
+    #[test]
+    fn agents_name_objects_and_change_them() {
+        let mut boards = Boards::default();
+        let (ix, id) = boards.add("Sales", Object::new(0, Kind::Bar, (0., 0.)), DEFAULT_WIDTH);
+        let named = agent_id(&boards.boards[ix], boards.boards[ix].object(id).unwrap());
+        assert_eq!(find_object(&boards.boards, &named), Some((ix, id)));
+        for wrong in ["", "7", "x-1", &format!("{}-9", boards.boards[ix].id)] {
+            assert_eq!(find_object(&boards.boards, wrong), None, "{wrong}");
+        }
+        // Its label was its kind's name, so it follows the kind.
+        let board = &mut boards.boards[ix];
+        let change = Change { kind: Some(Kind::Line), refresh: Some(Refresh::Every(60)), ..Default::default() };
+        board.edit(id, &Edit::Change(change));
+        let object = board.object(id).unwrap();
+        assert_eq!((object.kind, object.label.as_str(), object.refresh), (Kind::Line, "Line Chart", Refresh::Every(60)));
+        board.edit(id, &Edit::Change(Change { label: Some("Daily".into()), kind: Some(Kind::Bar), ..Default::default() }));
+        assert_eq!(board.object(id).unwrap().label, "Daily");
+        assert_eq!(board.object(id).unwrap().agent, "");
+        board.object_mut(id).unwrap().agent = "Claude Code".into();
+        board.yours();
+        assert_eq!(board.object(id).unwrap().agent, "");
+        board.edit(id, &Edit::Remove);
+        assert!(board.objects.is_empty());
     }
 
     #[test]

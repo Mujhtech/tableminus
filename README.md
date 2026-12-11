@@ -233,7 +233,10 @@ is sometimes skipped, so start with `wait`.
   connection's metrics boards too (add_metric), as a table, a scoreboard or
   a bar, line or pie chart: the query is tried first, it asks as a change
   does (except that Allow adds it on Production too, since it only reads),
-  and an open board shows it at once; list_boards reads what is there.
+  and an open board shows it at once; list_boards reads what is there, and
+  update_metric and remove_metric change or remove a metric by its id. A
+  metric you made or changed yourself changes only when you allow it, each
+  time.
   Agents can also read the connections, a connection's schema and a table's
   structure as `tableminus://` resources, and pick prompts that set them to
   work (explore_database, answer_question, optimize_query,

@@ -158,16 +158,16 @@ pub fn boards_of(config: &ConnectionConfig, cx: &App) -> Vec<Board> {
 /// Put `object`, an agent's, on `config`'s board named `board` (see
 /// [`Boards::add`]): through each Metrics tab open on them, so it shows at
 /// once and their saves keep it; else into the saved boards. Returns the
-/// board's name.
-pub fn add_for_agent(config: &ConnectionConfig, board: &str, object: Object, cx: &mut App) -> Result<String, String> {
+/// board's name and the object's [`agent_id`](metrics::agent_id).
+pub fn add_for_agent(config: &ConnectionConfig, board: &str, object: Object, cx: &mut App) -> Result<(String, String), String> {
     let tabs = open_on(config, cx);
     if tabs.is_empty() {
         let store = AppState::store(cx);
         let key = super::assistant::chat_key(config);
         let mut boards: Boards = store.metrics_boards(&key);
-        let (ix, _) = boards.add(board, object, metrics::DEFAULT_WIDTH);
+        let (ix, id) = boards.add(board, object, metrics::DEFAULT_WIDTH);
         store.save_metrics_boards(&key, &boards).map_err(|err| format!("Couldn't save the board: {err:#}"))?;
-        return Ok(boards.boards[ix].name.clone());
+        return Ok(placed(&boards.boards[ix], id));
     }
     let mut name = None;
     for (window, tab) in tabs {
@@ -176,6 +176,40 @@ pub fn add_for_agent(config: &ConnectionConfig, board: &str, object: Object, cx:
         name = name.or(added.ok());
     }
     name.ok_or_else(|| "Couldn't reach the Metrics tab.".into())
+}
+
+/// A board's name, and the agent id of its object `id`.
+fn placed(board: &Board, id: u64) -> (String, String) {
+    (board.name.clone(), board.object(id).map(|object| metrics::agent_id(board, object)).unwrap_or_default())
+}
+
+/// Do an agent's `edit` to the object `id` names on `config`'s boards:
+/// through each Metrics tab open on them, else in the saved boards.
+pub fn edit_for_agent(config: &ConnectionConfig, id: &str, edit: &metrics::Edit, cx: &mut App) -> Result<(), String> {
+    let gone = || format!("No metric has the id \"{id}\" now.");
+    let tabs = open_on(config, cx);
+    if tabs.is_empty() {
+        let store = AppState::store(cx);
+        let key = super::assistant::chat_key(config);
+        let mut boards: Boards = store.metrics_boards(&key);
+        let (ix, object) = metrics::find_object(&boards.boards, id).ok_or_else(gone)?;
+        boards.boards[ix].edit(object, edit);
+        return store.save_metrics_boards(&key, &boards).map_err(|err| format!("Couldn't save the board: {err:#}"));
+    }
+    let mut done = false;
+    for (window, tab) in tabs {
+        let edited = window.update(cx, |_, window, cx| tab.update(cx, |tab, cx| tab.edit_for_agent(id, edit, window, cx)));
+        done |= edited.unwrap_or(false);
+    }
+    if done { Ok(()) } else { Err(gone()) }
+}
+
+/// What the user changes on an agent's object is theirs from then on, so
+/// agents ask before changing it again.
+fn yours_if_changed(object: &mut Object, was: &Object) {
+    if *object != *was {
+        object.agent.clear();
+    }
 }
 
 impl MetricsTab {
@@ -618,8 +652,9 @@ impl MetricsTab {
     }
 
     /// Put an agent's object on the board named `board`, running it when
-    /// that board is the one shown. Returns the board's name.
-    fn add_for_agent(&mut self, board: &str, object: Object, window: &mut Window, cx: &mut Context<Self>) -> String {
+    /// that board is the one shown. Returns the board's name and the
+    /// object's agent id.
+    fn add_for_agent(&mut self, board: &str, object: Object, window: &mut Window, cx: &mut Context<Self>) -> (String, String) {
         // As wide as the canvas shows, once it has been drawn.
         let width = f32::from(self.canvas.get().size.width);
         let width = if width > 0. { width } else { metrics::DEFAULT_WIDTH };
@@ -632,7 +667,36 @@ impl MetricsTab {
         }
         self.save(cx);
         cx.notify();
-        self.boards[ix].name.clone()
+        placed(&self.boards[ix], id)
+    }
+
+    /// Do an agent's `edit` to the object `id` names, running it again
+    /// when it is on the board shown. Whether it was there.
+    fn edit_for_agent(&mut self, id: &str, edit: &metrics::Edit, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((ix, object)) = metrics::find_object(&self.boards, id) else { return false };
+        self.boards[ix].edit(object, edit);
+        match edit {
+            metrics::Edit::Remove => {
+                self.live.remove(&object);
+                if self.selected == Some(object) {
+                    self.select(None, window, cx);
+                }
+            }
+            metrics::Edit::Change(_) => {
+                if ix == self.active {
+                    self.make_live(object, window, cx);
+                    self.refresh(object, cx);
+                }
+                // Its settings show what it was: shown afresh.
+                if self.selected == Some(object) {
+                    self.selected = None;
+                    self.select(Some(object), window, cx);
+                }
+            }
+        }
+        self.save(cx);
+        cx.notify();
+        true
     }
 
     fn add(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
@@ -692,12 +756,14 @@ impl MetricsTab {
             self.reconnect(id, cx);
         }
         if let Some(object) = self.board_mut().object_mut(id) {
+            let was = object.clone();
             object.label = label;
             object.query = query;
             if object.kind.holds_value() {
                 object.variable = if variable.is_empty() { "input".into() } else { variable };
             }
             object.values = values;
+            yours_if_changed(object, &was);
         }
         self.save(cx);
         self.refresh(id, cx);
@@ -706,7 +772,9 @@ impl MetricsTab {
 
     fn change(&mut self, id: u64, change: impl FnOnce(&mut Object), cx: &mut Context<Self>) {
         if let Some(object) = self.board_mut().object_mut(id) {
+            let was = object.clone();
             change(object);
+            yours_if_changed(object, &was);
         }
         self.save(cx);
         cx.notify();
@@ -739,6 +807,7 @@ impl MetricsTab {
         let mut copy = self.boards[ix].clone();
         copy.id = tm_store::new_id();
         copy.name = format!("{} copy", copy.name);
+        copy.yours();
         self.boards.insert(ix + 1, copy);
         self.save(cx);
         self.show_board(ix + 1, window, cx);
@@ -812,6 +881,7 @@ impl MetricsTab {
         match read {
             Ok(mut board) => {
                 board.id = tm_store::new_id();
+                board.yours();
                 self.boards.push(board);
                 self.save(cx);
                 self.show_board(self.boards.len() - 1, window, cx);

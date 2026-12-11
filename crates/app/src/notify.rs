@@ -80,7 +80,8 @@ pub fn agent_asks(call: &tm_mcp::Call, agent: &str, cx: &mut App) {
     }
     let (title, body) = asked(call, agent);
     // A metric only reads, Production or not.
-    let actions = if (call.tag.is_guarded() && call.tool != "add_metric") || call.elsewhere.is_some() {
+    let board = matches!(call.tool.as_str(), "add_metric" | "update_metric" | "remove_metric");
+    let actions = if (call.tag.is_guarded() && !board) || call.elsewhere.is_some() {
         Vec::new()
     } else {
         vec![
@@ -106,11 +107,18 @@ fn asked(call: &tm_mcp::Call, agent: &str) -> (String, String) {
         // it is.
         "create_database" => (format!("{agent} asks for a disposable database"), one_line(subject, 200)),
         "drop_database" => (format!("{agent} asks to remove {connection}"), "Its data goes with it".into()),
-        // What it is and where, then its SQL.
-        "add_metric" => {
+        // What it is and where, then its SQL; for a change or removal,
+        // what happens to which.
+        "add_metric" | "update_metric" | "remove_metric" => {
             let (what, sql) = subject.split_once('\n').unwrap_or((subject, ""));
             let what = what.trim_start_matches("--").trim();
-            (format!("{agent} asks to add to the boards of {connection}"), one_line(&format!("{what}: {sql}"), 200))
+            match call.tool.as_str() {
+                "add_metric" => {
+                    (format!("{agent} asks to add to the boards of {connection}"), one_line(&format!("{what}: {sql}"), 200))
+                }
+                "update_metric" => (format!("{agent} asks to change a metric on the boards of {connection}"), one_line(what, 200)),
+                _ => (format!("{agent} asks to remove a metric from the boards of {connection}"), one_line(what, 200)),
+            }
         }
         _ => (format!("{agent} asks to change {connection}"), one_line(subject, 200)),
     }
@@ -148,6 +156,9 @@ mod tests {
         let database = call("create_database", "A disposable PostgreSQL database for a day, with the tables of Shop (no rows)");
         assert_eq!(asked(&database, "Claude").0, "Claude asks for a disposable database");
         assert_eq!(asked(&call("run_query", "DELETE FROM orders"), "Claude").0, "Claude asks to change Shop");
+        let removal = call("remove_metric", "-- Remove your bar chart \"Sales\" from Board 1\nSELECT day, sum(total) FROM orders");
+        let told = ("Claude asks to remove a metric from the boards of Shop".into(), "Remove your bar chart \"Sales\" from Board 1".into());
+        assert_eq!(asked(&removal, "Claude"), told);
     }
 
     #[test]

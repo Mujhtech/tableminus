@@ -9,7 +9,7 @@ use std::{
 use anyhow::Result;
 use serde_json::{Value, json};
 use tm_core::{ConnectionConfig, Database, Driver, disposable};
-use tm_mcp::{Board, Call, DatabaseRequest, Event, Host, Metric, Server, Tailnet};
+use tm_mcp::{Board, Call, DatabaseRequest, Event, Host, Metric, MetricChange, Placed, Server, Tailnet};
 
 struct TestHost {
     db: Arc<dyn Database>,
@@ -70,7 +70,7 @@ impl Host for TestHost {
         Ok(self.boards.lock().unwrap().clone())
     }
 
-    fn add_metric(&self, _: &Call, _: &ConnectionConfig, board: &str, metric: &Metric) -> Result<String, String> {
+    fn add_metric(&self, _: &Call, _: &ConnectionConfig, board: &str, metric: &Metric) -> Result<Placed, String> {
         if !self.allow {
             return Err("The user declined.".into());
         }
@@ -78,12 +78,40 @@ impl Host for TestHost {
         let ix = match boards.iter().position(|b| b.name == board || board.is_empty()) {
             Some(ix) => ix,
             None => {
-                boards.push(Board { name: board.into(), metrics: Vec::new() });
+                let name = if board.is_empty() { "Board 1".into() } else { board.into() };
+                boards.push(Board { name, metrics: Vec::new() });
                 boards.len() - 1
             }
         };
-        boards[ix].metrics.push(metric.clone());
-        Ok(boards[ix].name.clone())
+        let id = format!("{ix}-{}", boards[ix].metrics.len() + 1);
+        boards[ix].metrics.push(Metric { id: id.clone(), added_by: "Claude Code".into(), ..metric.clone() });
+        Ok(Placed { board: boards[ix].name.clone(), id })
+    }
+
+    fn update_metric(&self, _: &Call, _: &ConnectionConfig, id: &str, change: &MetricChange) -> Result<(), String> {
+        let mut boards = self.boards.lock().unwrap();
+        let metric = boards.iter_mut().flat_map(|b| &mut b.metrics).find(|m| m.id == id).ok_or("gone")?;
+        if let Some(sql) = &change.sql {
+            metric.sql = sql.clone();
+        }
+        if let Some(kind) = &change.kind {
+            metric.kind = kind.clone();
+        }
+        // As the app does, an untitled metric is named for its kind.
+        if let Some(title) = &change.title {
+            metric.title = if title.is_empty() { format!("{} chart", metric.kind) } else { title.clone() };
+        }
+        if let Some(refresh) = change.refresh {
+            metric.refresh = refresh;
+        }
+        Ok(())
+    }
+
+    fn remove_metric(&self, _: &Call, _: &ConnectionConfig, id: &str) -> Result<(), String> {
+        for board in self.boards.lock().unwrap().iter_mut() {
+            board.metrics.retain(|m| m.id != id);
+        }
+        Ok(())
     }
 }
 
@@ -219,7 +247,9 @@ fn an_agent_reads_a_database() {
         "create_database",
         "drop_database",
         "list_boards",
-        "add_metric"
+        "add_metric",
+        "update_metric",
+        "remove_metric"
     ]);
 
     let (text, _) = call(port, &session, "list_connections", json!({}));
@@ -426,6 +456,8 @@ fn agents_put_metrics_on_boards() {
     let (text, _) = call(port, &session, "list_boards", json!({ "connection": "Shop" }));
     let boards: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(boards[1], json!({ "name": "Sales", "metrics": [{
+        "id": "1-1",
+        "added_by": "Claude Code",
         "kind": "bar",
         "title": "Totals",
         "sql": "SELECT note, total FROM orders ORDER BY id",
@@ -439,6 +471,64 @@ fn agents_put_metrics_on_boards() {
     let (text, error) = call(server.port(), &session, "add_metric", metric(json!({})));
     assert!(error && text.contains("declined"), "{text}");
     assert!(host.boards.lock().unwrap().is_empty());
+}
+
+#[test]
+fn agents_change_and_remove_metrics() {
+    let (server, host) = start(true);
+    let port = server.port();
+    let session = initialize(port);
+    let added = json!({ "connection": "Shop", "kind": "bar", "title": "Totals", "sql": "SELECT note, total FROM orders" });
+    let (text, _) = call(port, &session, "add_metric", added);
+    let id = serde_json::from_str::<Value>(&text).unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(id, "0-1");
+    // The user's own input field, which agents leave alone.
+    host.boards.lock().unwrap()[0].metrics.push(Metric { id: "0-2".into(), kind: "input".into(), title: "Who".into(), ..Default::default() });
+
+    let change = |extra: Value| {
+        let mut args = json!({ "connection": "Shop", "id": id });
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        args
+    };
+    for (args, told) in [
+        (change(json!({})), "Say what to change"),
+        (change(json!({ "id": "9-9", "title": "x" })), "No metric has the id \"9-9\""),
+        (change(json!({ "id": "0-2", "title": "x" })), "\"Who\" (input) isn't a table, scoreboard or chart"),
+        (change(json!({ "sql": "UPDATE orders SET total = 0" })), "may only read"),
+        (change(json!({ "sql": "SELECT note FROM orders" })), "needs a column of labels"),
+        (change(json!({ "kind": "gauge" })), "not \"gauge\""),
+        (change(json!({ "refresh_seconds": 7 })), "refresh_seconds is 0 (no timed refresh), 1"),
+    ] {
+        let (text, error) = call(port, &session, "update_metric", args);
+        assert!(error && text.contains(told), "{text}");
+    }
+    assert_eq!(host.boards.lock().unwrap()[0].metrics[0].title, "Totals");
+
+    let (text, error) = call(port, &session, "update_metric", change(json!({ "kind": "line", "title": "Totals by note", "refresh_seconds": 60 })));
+    assert!(!error, "{text}");
+    let changed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!((&changed["kind"], &changed["title"], &changed["columns"]), (&json!("line"), &json!("Totals by note"), &json!(["note", "total"])));
+    let told = host.events.lock().unwrap().iter().rev().find_map(|e| match e {
+        Event::Started(call) if call.tool == "update_metric" => call.subject.clone(),
+        _ => None,
+    });
+    let want = "-- Change bar chart \"Totals\" on Board 1: into a line chart, titled \"Totals by note\", every minute\nSELECT note, total FROM orders";
+    assert_eq!(told.as_deref(), Some(want));
+    let metric = host.boards.lock().unwrap()[0].metrics[0].clone();
+    assert_eq!((metric.kind.as_str(), metric.title.as_str(), metric.refresh), ("line", "Totals by note", Some(60)));
+    // A query that reads a control's value isn't tried, as only its board
+    // puts the value in.
+    let (text, error) = call(port, &session, "update_metric", change(json!({ "sql": "SELECT note, total FROM orders WHERE note = '$who'" })));
+    assert!(!error && text.contains("wasn't tried"), "{text}");
+    // The title it tells is the one the app gave.
+    let (text, error) = call(port, &session, "update_metric", change(json!({ "title": "" })));
+    assert!(!error && text.contains("\"title\":\"line chart\""), "{text}");
+
+    let (text, error) = call(port, &session, "remove_metric", json!({ "connection": "Shop", "id": "0-2" }));
+    assert!(error && text.contains("(input) isn't"), "{text}");
+    let (text, error) = call(port, &session, "remove_metric", json!({ "connection": "Shop", "id": id }));
+    assert!(!error && text.contains("\"removed\":\"line chart\""), "{text}");
+    assert_eq!(host.boards.lock().unwrap()[0].metrics.len(), 1);
 }
 
 #[test]

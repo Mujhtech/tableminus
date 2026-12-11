@@ -8,9 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 use tm_core::{ConnectionConfig, Database, Driver, TableInfo, TableKind, Tag, Value as Cell, disposable};
 
-use crate::{Board, Call, DatabaseRequest, Event, Host, Metric, Outcome, Preview, http::State};
+use crate::{Board, Call, DatabaseRequest, Event, Host, Metric, MetricChange, Outcome, Preview, http::State};
 
-const TOOLS: [&str; 8] = [
+const TOOLS: [&str; 10] = [
     "list_connections",
     "list_tables",
     "describe_table",
@@ -19,6 +19,8 @@ const TOOLS: [&str; 8] = [
     "drop_database",
     "list_boards",
     "add_metric",
+    "update_metric",
+    "remove_metric",
 ];
 /// Rows sent back when the agent doesn't say, and at most.
 const DEFAULT_ROWS: usize = 100;
@@ -50,6 +52,7 @@ const PREVIEW_CELL: usize = 200;
 pub(crate) fn list() -> Value {
     let connection = json!({ "type": "string", "description": "A connection's name from list_connections (or its id)." });
     let reads = json!({ "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false });
+    let metric_id = json!({ "type": "string", "description": "The metric's id, from list_boards or add_metric." });
     json!([
         {
             "name": "list_connections",
@@ -157,7 +160,8 @@ pub(crate) fn list() -> Value {
             "name": "list_boards",
             "title": "List metrics boards",
             "description": "A connection's metrics boards in TableMinus: each board's name and what is on it (its \
-                kind, title, SQL and the columns it charts).",
+                id, kind, title, SQL, the columns it charts, and the agent that added it, left out when it is the \
+                user's).",
             "inputSchema": { "type": "object", "properties": { "connection": connection }, "required": ["connection"] },
             "annotations": reads,
         },
@@ -169,7 +173,8 @@ pub(crate) fn list() -> Value {
                 read. It runs once first, and nothing is added if it fails. The user allows it in TableMinus. A \
                 chart takes its first column as the x axis (a pie's labels) and the next as its values; a \
                 scoreboard shows the first row's first column, with the next under it. x and y choose others. \
-                The same metric added to a board again adds nothing.",
+                The same metric added to a board again adds nothing. Returns its id, for update_metric and \
+                remove_metric.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -203,6 +208,53 @@ pub(crate) fn list() -> Value {
             },
             "annotations": {
                 "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false,
+            },
+        },
+        {
+            "name": "update_metric",
+            "title": "Change a metric",
+            "description": "Change a table, scoreboard or chart on a metrics board in TableMinus, by its id: its \
+                kind, title, SQL, columns or refresh. Leave out what stays. What it shows is tried as add_metric \
+                tries a new one, and nothing changes if that fails. The user allows it in TableMinus; one the user \
+                made or changed always asks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": connection,
+                    "id": metric_id,
+                    "kind": { "type": "string", "enum": METRICS.map(|(kind, _)| kind) },
+                    "title": { "type": "string" },
+                    "sql": { "type": "string", "description": "A query that only reads, in the connection's dialect." },
+                    "x": { "type": "string", "description": "As in add_metric; empty for the first column again." },
+                    "y": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "As in add_metric; empty for the next column again.",
+                    },
+                    "refresh_seconds": {
+                        "type": "integer",
+                        "enum": std::iter::once(0).chain(REFRESH).collect::<Vec<u64>>(),
+                        "description": "Run it again this often; 0 stops its timed refresh.",
+                    },
+                },
+                "required": ["connection", "id"],
+            },
+            "annotations": {
+                "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false,
+            },
+        },
+        {
+            "name": "remove_metric",
+            "title": "Remove a metric",
+            "description": "Take a table, scoreboard or chart off a metrics board in TableMinus, by its id. The \
+                user allows it in TableMinus; one the user made or changed always asks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "connection": connection, "id": metric_id },
+                "required": ["connection", "id"],
+            },
+            "annotations": {
+                "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false,
             },
         },
     ])
@@ -255,6 +307,7 @@ pub(crate) fn perform(state: &State, session: &str, name: &str, args: &Value) ->
         "create_database" => Some(database_subject(args, config)),
         // What it is and where it goes, as a comment above its SQL.
         "add_metric" => sql.map(|sql| format!("-- {}\n{sql}", metric_subject(args))),
+        "update_metric" | "remove_metric" => config.and_then(|config| change_subject(host, config, name, args)),
         _ => None,
     };
     let call = Call {
@@ -310,6 +363,12 @@ fn run(
     }
     if call.tool == "add_metric" {
         return add_metric(host, call, config, args, start);
+    }
+    if call.tool == "update_metric" {
+        return update_metric(host, call, config, args, start);
+    }
+    if call.tool == "remove_metric" {
+        return remove_metric(host, call, config, args, start);
     }
     if call.tool == "drop_database" {
         if disposable::container_of(config).is_none() {
@@ -418,7 +477,7 @@ fn list_boards(host: &dyn Host, config: &ConnectionConfig) -> Result<Answer, Str
                 .metrics
                 .iter()
                 .map(|metric| {
-                    let mut about = json!({ "kind": metric.kind, "title": metric.title });
+                    let mut about = json!({ "id": metric.id, "kind": metric.kind, "title": metric.title });
                     if !metric.sql.trim().is_empty() {
                         about["sql"] = json!(metric.sql);
                     }
@@ -430,6 +489,9 @@ fn list_boards(host: &dyn Host, config: &ConnectionConfig) -> Result<Answer, Str
                     }
                     if let Some(seconds) = metric.refresh {
                         about["refresh_seconds"] = json!(seconds);
+                    }
+                    if !metric.added_by.is_empty() {
+                        about["added_by"] = json!(metric.added_by);
                     }
                     about
                 })
@@ -449,35 +511,14 @@ fn add_metric(
     start: &mut Instant,
 ) -> Result<Answer, String> {
     let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_string();
-    let kind = text("kind").to_ascii_lowercase();
-    if !METRICS.iter().any(|(name, _)| *name == kind) {
-        return Err(match kind.as_str() {
-            "" => "Name its kind: table, scoreboard, bar, line or pie.".to_string(),
-            _ => format!("A metric is a table, scoreboard, bar, line or pie, not \"{kind}\"."),
-        });
-    }
+    let kind = kind_arg(args)?.ok_or("Name its kind: table, scoreboard, bar, line or pie.")?;
     let sql = text("sql");
     if sql.is_empty() {
         return Err("Give the SQL it shows.".into());
     }
-    if !tm_sql::is_read_only(&sql, config.driver.dialect()) {
-        return Err("A metric's query runs each time its board refreshes, so it may only read.".into());
-    }
-    let x = text("x");
-    // One column may come as a string.
-    let y: Vec<String> = match args.get("y") {
-        Some(Value::String(column)) => vec![column.trim().to_string()],
-        Some(Value::Array(columns)) => columns.iter().filter_map(Value::as_str).map(|c| c.trim().to_string()).collect(),
-        _ => Vec::new(),
-    };
-    let y: Vec<String> = y.into_iter().filter(|c| !c.is_empty()).collect();
-    let refresh = match args.get("refresh_seconds") {
-        None | Some(Value::Null) => None,
-        Some(seconds) => match seconds.as_u64().filter(|s| REFRESH.contains(s)) {
-            Some(seconds) => Some(seconds as u32),
-            None => return Err("refresh_seconds is 1, 5, 10, 30, 60, 300, 600 or 1800.".into()),
-        },
-    };
+    reads(&sql, config)?;
+    let (x, y) = (text("x"), columns_arg(args).unwrap_or_default());
+    let refresh = refresh_arg(args, false)?.flatten();
     let (board, title) = (text("board"), text("title"));
     // Asked again (a retry, say): it is there already.
     let boards = host.boards(config).unwrap_or_default();
@@ -488,6 +529,7 @@ fn add_metric(
     {
         let payload = json!({
             "board": on.name,
+            "id": there.id,
             "kind": there.kind,
             "title": there.title,
             "already_there": true,
@@ -495,53 +537,20 @@ fn add_metric(
         });
         return Ok(Answer { payload, summary: format!("Already on {}", on.name), preview: None });
     }
-    let db = host.open(config).map_err(|err| format!("Couldn't connect to {}: {}", config.name, tm_core::error_text(&err)))?;
-    let tried = Instant::now();
-    let (rows, _) = db
-        .execute_limited(&sql, TRY_ROWS)
-        .map_err(|err| format!("Its query failed, so nothing was added: {}", tm_core::error_text(&err)))?;
-    let took = tried.elapsed();
-    let columns = &rows.columns;
-    if columns.is_empty() {
-        return Err("Its query returns no rows, so there would be nothing to show.".into());
-    }
-    let listed = || columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
-    if let Some(missing) = std::iter::once(&x).chain(&y).find(|c| !c.is_empty() && !columns.contains(c)) {
-        return Err(format!("Its query has no column \"{missing}\": it returns {}.", listed()));
-    }
-    // A chart's values are the column after its labels, unless y says.
-    let labels = if x.is_empty() { &columns[0] } else { &x };
-    if matches!(kind.as_str(), "bar" | "line" | "pie") {
-        if y.is_empty() && columns.iter().all(|c| c == labels) {
-            let what = metric_kind(&kind).to_ascii_lowercase();
-            return Err(format!("A {what} needs a column of labels and one of values; its query returns only {}.", listed()));
-        }
-        // Text charts as nothing: each value column needs numbers (a pie
-        // uses its first).
-        let values: Vec<&String> = if y.is_empty() { columns.iter().find(|c| *c != labels).into_iter().collect() } else { y.iter().collect() };
-        let charted = if kind == "pie" { &values[..1] } else { &values[..] };
-        for name in charted {
-            let Some(ix) = columns.iter().position(|c| c == *name) else { continue };
-            let mut filled = rows.rows.iter().filter_map(|row| row.get(ix)).filter(|v| !matches!(v, Cell::Null)).peekable();
-            if filled.peek().is_some() && filled.all(|v| v.as_f64().is_none()) {
-                return Err(format!(
-                    "Its column \"{name}\" holds no numbers to chart: x takes the labels, y the columns of numbers."
-                ));
-            }
-        }
-    }
-    let metric = Metric { kind, title, sql, x, y, refresh };
-    let board = host.add_metric(call, config, &board, &metric)?;
+    let tried = try_metric(host, config, &kind, &sql, &x, &y, "nothing was added")?;
+    let metric = Metric { kind, title, sql, x, y, refresh, ..Default::default() };
+    let placed = host.add_metric(call, config, &board, &metric)?;
     // The time taken is the query's, not the user's to answer.
-    *start = Instant::now().checked_sub(took).unwrap_or_else(Instant::now);
-    let sample: Vec<Value> =
-        rows.rows.iter().take(SAMPLE_ROWS).map(|row| Value::Array(row.iter().map(cell).collect())).collect();
+    *start = Instant::now().checked_sub(tried.took).unwrap_or_else(Instant::now);
+    let board = placed.board;
     let mut payload = json!({
         "board": board,
+        "id": placed.id,
         "kind": metric.kind,
-        "columns": rows.columns,
-        "first_rows": sample,
-        "note": "It is on the board in TableMinus, under Metrics in the connection's window.",
+        "columns": tried.rows.columns,
+        "first_rows": sample(&tried.rows),
+        "note": "It is on the board in TableMinus, under Metrics in the connection's window. update_metric and \
+            remove_metric change it by its id.",
     });
     let summary = match metric.title.as_str() {
         "" => format!("Added a {} to {board}", metric_kind(&metric.kind).to_ascii_lowercase()),
@@ -551,6 +560,220 @@ fn add_metric(
         }
     };
     Ok(Answer { payload, summary, preview: None })
+}
+
+/// Change a metric by its id. What changes is tried as `add_metric`
+/// tries a new one; then the app changes it.
+fn update_metric(
+    host: &dyn Host,
+    call: &Call,
+    config: &ConnectionConfig,
+    args: &Value,
+    start: &mut Instant,
+) -> Result<Answer, String> {
+    let (board, current) = find_metric(host, config, args)?;
+    let text = |key: &str| args.get(key).and_then(Value::as_str).map(|t| t.trim().to_string());
+    let change = MetricChange {
+        kind: kind_arg(args)?,
+        title: text("title"),
+        sql: text("sql"),
+        x: text("x"),
+        y: columns_arg(args),
+        refresh: refresh_arg(args, true)?,
+    };
+    if change == MetricChange::default() {
+        return Err("Say what to change: kind, title, sql, x, y or refresh_seconds.".into());
+    }
+    if change.sql.as_deref() == Some("") {
+        return Err("Give the SQL it shows, or leave sql out to keep it.".into());
+    }
+    // As it would be.
+    let kind = change.kind.clone().unwrap_or_else(|| current.kind.clone());
+    let sql = change.sql.clone().unwrap_or_else(|| current.sql.clone());
+    let x = change.x.clone().unwrap_or_else(|| current.x.clone());
+    let y = change.y.clone().unwrap_or_else(|| current.y.clone());
+    if change.sql.is_some() {
+        reads(&sql, config)?;
+    }
+    // What it shows changes: tried, unless its query reads values only its
+    // board puts in.
+    let shown = change.kind.is_some() || change.sql.is_some() || change.x.is_some() || change.y.is_some();
+    let tried = match shown && !reads_controls(&sql) {
+        true => Some(try_metric(host, config, &kind, &sql, &x, &y, "nothing was changed")?),
+        false => None,
+    };
+    host.update_metric(call, config, &current.id, &change)?;
+    let took = tried.as_ref().map_or(Duration::ZERO, |tried| tried.took);
+    *start = Instant::now().checked_sub(took).unwrap_or_else(Instant::now);
+    // As the app has it now: a title left empty, or only its kind's name,
+    // follows its kind.
+    let title = match find_metric(host, config, args) {
+        Ok((_, now)) => now.title,
+        Err(_) => change.title.clone().filter(|t| !t.is_empty()).unwrap_or(current.title),
+    };
+    let mut payload = json!({ "board": board, "id": current.id, "kind": kind, "title": title });
+    match &tried {
+        Some(tried) => {
+            payload["columns"] = json!(tried.rows.columns);
+            payload["first_rows"] = json!(sample(&tried.rows));
+        }
+        None if shown => {
+            payload["note"] = json!("Its query reads linked controls' values ($name), which only its board puts in, \
+                so it wasn't tried.");
+        }
+        None => {}
+    }
+    Ok(Answer { payload, summary: format!("Changed \"{title}\" on {board}"), preview: None })
+}
+
+/// Take a metric off its board, by its id.
+fn remove_metric(
+    host: &dyn Host,
+    call: &Call,
+    config: &ConnectionConfig,
+    args: &Value,
+    start: &mut Instant,
+) -> Result<Answer, String> {
+    let (board, metric) = find_metric(host, config, args)?;
+    host.remove_metric(call, config, &metric.id)?;
+    *start = Instant::now();
+    let payload = json!({ "removed": metric.title, "id": metric.id, "board": board });
+    Ok(Answer { payload, summary: format!("Removed \"{}\" from {board}", metric.title), preview: None })
+}
+
+/// The `kind` an agent gives, when it gives one: one of [`METRICS`].
+fn kind_arg(args: &Value) -> Result<Option<String>, String> {
+    let kind = args.get("kind").and_then(Value::as_str).map(str::trim).unwrap_or_default().to_ascii_lowercase();
+    match kind.as_str() {
+        "" => Ok(None),
+        known if METRICS.iter().any(|(name, _)| *name == known) => Ok(Some(kind)),
+        other => Err(format!("A metric is a table, scoreboard, bar, line or pie, not \"{other}\".")),
+    }
+}
+
+/// The `y` columns, when given; one may come as a string.
+fn columns_arg(args: &Value) -> Option<Vec<String>> {
+    let columns: Vec<String> = match args.get("y")? {
+        Value::String(column) => vec![column.clone()],
+        Value::Array(columns) => columns.iter().filter_map(Value::as_str).map(String::from).collect(),
+        _ => return None,
+    };
+    Some(columns.into_iter().map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect())
+}
+
+/// `refresh_seconds`, when given: one of [`REFRESH`], or 0 (`Some(None)`)
+/// to stop a timed refresh where `stop` allows it.
+fn refresh_arg(args: &Value, stop: bool) -> Result<Option<Option<u32>>, String> {
+    match args.get("refresh_seconds") {
+        None | Some(Value::Null) => Ok(None),
+        Some(seconds) => match seconds.as_u64() {
+            Some(0) if stop => Ok(Some(None)),
+            Some(seconds) if REFRESH.contains(&seconds) => Ok(Some(Some(seconds as u32))),
+            _ if stop => Err("refresh_seconds is 0 (no timed refresh), 1, 5, 10, 30, 60, 300, 600 or 1800.".into()),
+            _ => Err("refresh_seconds is 1, 5, 10, 30, 60, 300, 600 or 1800.".into()),
+        },
+    }
+}
+
+/// A metric's query has to only read: its board runs it again and again.
+fn reads(sql: &str, config: &ConnectionConfig) -> Result<(), String> {
+    match tm_sql::is_read_only(sql, config.driver.dialect()) {
+        true => Ok(()),
+        false => Err("A metric's query runs each time its board refreshes, so it may only read.".into()),
+    }
+}
+
+/// Whether `sql` reads a linked control's value (`$name`), which only its
+/// board puts in.
+fn reads_controls(sql: &str) -> bool {
+    sql.match_indices('$').any(|(at, _)| sql[at + 1..].starts_with(|c: char| c.is_alphabetic() || c == '_'))
+}
+
+/// A metric's query, tried: its first rows, and how long it took.
+struct Tried {
+    rows: tm_core::QueryResult,
+    took: Duration,
+}
+
+/// Try a `kind` metric reading `sql` and charting `x` and `y`: the query
+/// has to run and have the columns asked for, with numbers where they are
+/// charted. `Err` says why, and that `undone` (nothing was added, say).
+fn try_metric(
+    host: &dyn Host,
+    config: &ConnectionConfig,
+    kind: &str,
+    sql: &str,
+    x: &str,
+    y: &[String],
+    undone: &str,
+) -> Result<Tried, String> {
+    let db = host.open(config).map_err(|err| format!("Couldn't connect to {}: {}", config.name, tm_core::error_text(&err)))?;
+    let started = Instant::now();
+    let (rows, _) = db
+        .execute_limited(sql, TRY_ROWS)
+        .map_err(|err| format!("Its query failed, so {undone}: {}", tm_core::error_text(&err)))?;
+    let took = started.elapsed();
+    let columns = &rows.columns;
+    if columns.is_empty() {
+        return Err("Its query returns no rows, so there would be nothing to show.".into());
+    }
+    let listed = || columns.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
+    if let Some(missing) = std::iter::once(x).chain(y.iter().map(String::as_str)).find(|c| !c.is_empty() && !columns.iter().any(|n| n == c)) {
+        return Err(format!("Its query has no column \"{missing}\": it returns {}.", listed()));
+    }
+    // A chart's values are the column after its labels, unless y says.
+    let labels = if x.is_empty() { columns[0].as_str() } else { x };
+    if matches!(kind, "bar" | "line" | "pie") {
+        if y.is_empty() && columns.iter().all(|c| c == labels) {
+            let what = metric_kind(kind).to_ascii_lowercase();
+            return Err(format!("A {what} needs a column of labels and one of values; its query returns only {}.", listed()));
+        }
+        // Text charts as nothing: each value column needs numbers (a pie
+        // uses its first).
+        let values: Vec<&str> = match y.is_empty() {
+            true => columns.iter().map(String::as_str).find(|c| *c != labels).into_iter().collect(),
+            false => y.iter().map(String::as_str).collect(),
+        };
+        let charted = if kind == "pie" { &values[..1] } else { &values[..] };
+        for name in charted {
+            let Some(ix) = columns.iter().position(|c| c == name) else { continue };
+            let mut filled = rows.rows.iter().filter_map(|row| row.get(ix)).filter(|v| !matches!(v, Cell::Null)).peekable();
+            if filled.peek().is_some() && filled.all(|v| v.as_f64().is_none()) {
+                return Err(format!(
+                    "Its column \"{name}\" holds no numbers to chart: x takes the labels, y the columns of numbers."
+                ));
+            }
+        }
+    }
+    Ok(Tried { rows, took })
+}
+
+/// A query's first rows as JSON, for an agent to see what it shows.
+fn sample(rows: &tm_core::QueryResult) -> Vec<Value> {
+    rows.rows.iter().take(SAMPLE_ROWS).map(|row| Value::Array(row.iter().map(cell).collect())).collect()
+}
+
+/// The metric an `id` argument names, with its board's name: only a table,
+/// a scoreboard or a chart.
+fn find_metric(host: &dyn Host, config: &ConnectionConfig, args: &Value) -> Result<(String, Metric), String> {
+    let id = args.get("id").and_then(Value::as_str).map(str::trim).unwrap_or_default();
+    if id.is_empty() {
+        return Err("Give the metric's id: list_boards and add_metric give them.".into());
+    }
+    let boards = host.boards(config)?;
+    let (board, metric) =
+        metric_by_id(&boards, id).ok_or_else(|| format!("No metric has the id \"{id}\"; list_boards gives them."))?;
+    if !METRICS.iter().any(|(name, _)| *name == metric.kind) {
+        return Err(format!(
+            "\"{}\" ({}) isn't a table, scoreboard or chart, which are all update_metric and remove_metric change.",
+            metric.title, metric.kind
+        ));
+    }
+    Ok((board.name.clone(), metric.clone()))
+}
+
+fn metric_by_id<'a>(boards: &'a [Board], id: &str) -> Option<(&'a Board, &'a Metric)> {
+    boards.iter().find_map(|board| board.metrics.iter().find(|m| m.id == id).map(|metric| (board, metric)))
 }
 
 /// The board `add_metric` puts a metric on, when there is one: by name,
@@ -573,14 +796,57 @@ fn metric_subject(args: &Value) -> String {
     if !text("board").is_empty() {
         subject.push_str(&format!(" on {}", text("board")));
     }
-    match args.get("refresh_seconds").and_then(Value::as_u64) {
-        Some(1) => subject.push_str(", every second"),
-        Some(seconds) if seconds < 60 => subject.push_str(&format!(", every {seconds} seconds")),
-        Some(60) => subject.push_str(", every minute"),
-        Some(seconds) => subject.push_str(&format!(", every {} minutes", seconds / 60)),
-        None => {}
+    if let Some(seconds) = args.get("refresh_seconds").and_then(Value::as_u64).filter(|s| *s > 0) {
+        subject.push_str(&format!(", {}", every(seconds)));
     }
     subject
+}
+
+/// What an `update_metric` or `remove_metric` call does to which metric,
+/// for the user to allow: a comment above the SQL it would run.
+fn change_subject(host: &dyn Host, config: &ConnectionConfig, tool: &str, args: &Value) -> Option<String> {
+    let id = args.get("id").and_then(Value::as_str).map(str::trim)?;
+    let boards = host.boards(config).ok()?;
+    let (board, metric) = metric_by_id(&boards, id)?;
+    let whose = if metric.added_by.is_empty() { "your " } else { "" };
+    let what = format!("{whose}{} \"{}\"", metric_kind(&metric.kind).to_ascii_lowercase(), metric.title);
+    let board = &board.name;
+    if tool == "remove_metric" {
+        return Some(format!("-- Remove {what} from {board}\n{}", metric.sql));
+    }
+    let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim);
+    let mut changes = Vec::new();
+    if let Ok(Some(kind)) = kind_arg(args)
+        && kind != metric.kind
+    {
+        changes.push(format!("into a {}", metric_kind(&kind).to_ascii_lowercase()));
+    }
+    if let Some(title) = text("title").filter(|t| *t != metric.title) {
+        changes.push(format!("titled \"{title}\""));
+    }
+    if text("sql").is_some_and(|sql| sql != metric.sql.trim()) {
+        changes.push("new SQL".into());
+    }
+    if text("x").is_some() || columns_arg(args).is_some() {
+        changes.push("other columns".into());
+    }
+    match refresh_arg(args, true) {
+        Ok(Some(Some(seconds))) => changes.push(every(seconds.into())),
+        Ok(Some(None)) => changes.push("no timed refresh".into()),
+        _ => {}
+    }
+    let sql = text("sql").unwrap_or(&metric.sql);
+    Some(format!("-- Change {what} on {board}: {}\n{sql}", changes.join(", ")))
+}
+
+/// "every 30 seconds".
+fn every(seconds: u64) -> String {
+    match seconds {
+        1 => "every second".into(),
+        seconds if seconds < 60 => format!("every {seconds} seconds"),
+        60 => "every minute".into(),
+        seconds => format!("every {} minutes", seconds / 60),
+    }
 }
 
 /// A metric's kind as people say it: "Bar chart".

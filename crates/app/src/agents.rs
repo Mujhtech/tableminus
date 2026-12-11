@@ -12,11 +12,11 @@ use std::{
 use anyhow::{Result, bail};
 use gpui_kit::{App, AppContext as _, Entity, Global};
 use tm_core::{ConnectionConfig, Database};
-use tm_mcp::{Agent, Call, DatabaseRequest, Event, Metric, Outcome};
+use tm_mcp::{Agent, Call, DatabaseRequest, Event, Metric, MetricChange, Outcome, Placed};
 use tm_store::{AgentChanges, AgentSettings, Store};
 
 use crate::{
-    metrics::{Kind, Object, Refresh},
+    metrics::{self, Kind, Object, Refresh},
     state::AppState,
 };
 
@@ -192,7 +192,7 @@ impl Activity {
         reply.send(answer).ok();
         // What a board's allowance covers is told apart from data's.
         let covers = entry.call.connection.clone().map(|name| match entry.call.tool.as_str() {
-            "add_metric" => format!("boards of {name}"),
+            "add_metric" | "update_metric" | "remove_metric" => format!("boards of {name}"),
             _ => name,
         });
         let remembered = (answer == Reply::ForSession && *for_session).then(|| entry.call.session.clone()).zip(covers);
@@ -274,6 +274,47 @@ impl AppHost {
             Ok(reply) => Ok(reply),
             Err(_) => Err("No one answered in TableMinus within two minutes.".into()),
         }
+    }
+
+    /// Whether `call` may change `config`'s boards: as other changes may,
+    /// though as a board only reads, Production too may be allowed for the
+    /// session. What the user made (`theirs`) changes only once they allow
+    /// it, each time.
+    fn allow_board_change(&self, call: &Call, config: &ConnectionConfig, theirs: bool) -> Result<(), String> {
+        let changes = *self.changes.lock().unwrap();
+        if changes == AgentChanges::Never {
+            return Err(READ_ONLY.into());
+        }
+        if theirs {
+            return self.ask_user(call, false).map(|_| ());
+        }
+        // An agent on another machine asks all the same.
+        let key = (call.session.clone(), config.name.clone());
+        match changes {
+            AgentChanges::Allow if call.elsewhere.is_none() => {}
+            _ if self.boards_allowed.lock().unwrap().contains(&key) => {}
+            _ => {
+                if self.ask_user(call, true)? == Reply::ForSession {
+                    self.boards_allowed.lock().unwrap().insert(key);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Do `edit` to the object `id` names on `config`'s boards, once
+    /// allowed.
+    fn edit_metric(&self, call: &Call, config: &ConnectionConfig, id: &str, edit: metrics::Edit) -> Result<(), String> {
+        let (looked, named) = (config.clone(), id.to_string());
+        let theirs = self.on_app(move |cx| {
+            let boards = crate::ui::metrics::boards_of(&looked, cx);
+            let (ix, object) = metrics::find_object(&boards, &named)?;
+            boards[ix].object(object).map(|object| object.agent.is_empty())
+        })?;
+        let theirs = theirs.ok_or_else(|| format!("No metric has the id \"{id}\"; list_boards gives them."))?;
+        self.allow_board_change(call, config, theirs)?;
+        let (config, id) = (config.clone(), id.to_string());
+        self.on_app(move |cx| crate::ui::metrics::edit_for_agent(&config, &id, &edit, cx))?
     }
 
     /// Run `work` on the app's thread, where the connection lists are, and
@@ -429,26 +470,16 @@ impl tm_mcp::Host for AppHost {
     fn boards(&self, config: &ConnectionConfig) -> Result<Vec<tm_mcp::Board>, String> {
         let config = config.clone();
         let boards = self.on_app(move |cx| crate::ui::metrics::boards_of(&config, cx))?;
-        let board = |board: crate::metrics::Board| tm_mcp::Board { name: board.name, metrics: board.objects.iter().map(metric).collect() };
-        Ok(boards.into_iter().map(board).collect())
+        let board = |board: &metrics::Board| tm_mcp::Board {
+            name: board.name.clone(),
+            metrics: board.objects.iter().map(|object| metric(board, object)).collect(),
+        };
+        Ok(boards.iter().map(board).collect())
     }
 
-    fn add_metric(&self, call: &Call, config: &ConnectionConfig, board: &str, metric: &Metric) -> Result<String, String> {
+    fn add_metric(&self, call: &Call, config: &ConnectionConfig, board: &str, metric: &Metric) -> Result<Placed, String> {
         let kind = Kind::named(&metric.kind).filter(|kind| kind.shows_rows()).ok_or("A metric is a table, scoreboard, bar, line or pie.")?;
-        // A board only reads, so even Production may be allowed for the
-        // session; an agent on another machine asks all the same.
-        let changes = *self.changes.lock().unwrap();
-        let key = (call.session.clone(), config.name.clone());
-        match changes {
-            AgentChanges::Never => return Err(READ_ONLY.into()),
-            AgentChanges::Allow if call.elsewhere.is_none() => {}
-            _ if self.boards_allowed.lock().unwrap().contains(&key) => {}
-            _ => {
-                if self.ask_user(call, true)? == Reply::ForSession {
-                    self.boards_allowed.lock().unwrap().insert(key);
-                }
-            }
-        }
+        self.allow_board_change(call, config, false)?;
         let mut object = Object::new(0, kind, (0., 0.));
         if !metric.title.trim().is_empty() {
             object.label = metric.title.trim().to_string();
@@ -457,14 +488,34 @@ impl tm_mcp::Host for AppHost {
         if let Some(seconds) = metric.refresh {
             object.refresh = Refresh::Every(seconds);
         }
+        object.agent = self.agents.lock().unwrap().get(&call.session).cloned().unwrap_or_else(|| "Agent".into());
         let (config, board) = (config.clone(), board.to_string());
-        self.on_app(move |cx| crate::ui::metrics::add_for_agent(&config, &board, object, cx))?
+        let (board, id) = self.on_app(move |cx| crate::ui::metrics::add_for_agent(&config, &board, object, cx))??;
+        Ok(Placed { board, id })
+    }
+
+    fn update_metric(&self, call: &Call, config: &ConnectionConfig, id: &str, change: &MetricChange) -> Result<(), String> {
+        let kind = |name: &str| Kind::named(name).filter(|kind| kind.shows_rows()).ok_or("A metric is a table, scoreboard, bar, line or pie.");
+        let change = metrics::Change {
+            kind: change.kind.as_deref().map(kind).transpose()?,
+            label: change.title.clone(),
+            query: change.sql.clone(),
+            x: change.x.clone(),
+            y: change.y.clone(),
+            refresh: change.refresh.map(|seconds| seconds.map_or(Refresh::Manual, Refresh::Every)),
+        };
+        self.edit_metric(call, config, id, metrics::Edit::Change(change))
+    }
+
+    fn remove_metric(&self, call: &Call, config: &ConnectionConfig, id: &str) -> Result<(), String> {
+        self.edit_metric(call, config, id, metrics::Edit::Remove)
     }
 }
 
 /// An object on a board, as agents read it.
-fn metric(object: &Object) -> Metric {
+fn metric(board: &metrics::Board, object: &Object) -> Metric {
     Metric {
+        id: metrics::agent_id(board, object),
         kind: object.kind.name().into(),
         title: object.label.clone(),
         sql: object.query.clone(),
@@ -474,6 +525,7 @@ fn metric(object: &Object) -> Metric {
             Refresh::Every(seconds) => Some(seconds),
             Refresh::OnEvent | Refresh::Manual => None,
         },
+        added_by: object.agent.clone(),
     }
 }
 
@@ -721,6 +773,44 @@ mod tests {
         let far = Call { elsewhere: Some("on homebox".into()), ..call(2, true) };
         assert_eq!(host.allow_change(&far, &shop), Err("The user declined to run this statement.".into()));
         assert_eq!(user.join().unwrap(), 2);
+    }
+
+    #[test]
+    fn what_the_user_made_on_a_board_always_asks() {
+        let (messages, inbox) = async_channel::unbounded();
+        let host = AppHost {
+            store: Arc::new(Store::at("/nonexistent/tableminus", Box::new(tm_store::MemorySecrets::default()))),
+            messages,
+            open: Mutex::default(),
+            own: Mutex::default(),
+            changes: Mutex::new(AgentChanges::Ask),
+            allowed: Mutex::default(),
+            boards_allowed: Mutex::default(),
+            agents: Mutex::default(),
+        };
+        let shop = ConnectionConfig { name: "Shop".into(), ..ConnectionConfig::new(tm_core::Driver::Sqlite) };
+        // Answered as the user would: each ask's id, and whether it offered
+        // the session.
+        let user = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            while let Ok(Message::Ask { call, reply, for_session }) = inbox.recv_blocking() {
+                asked.push((call, for_session));
+                reply.send(if for_session { Reply::ForSession } else { Reply::Allow }).unwrap();
+            }
+            asked
+        });
+        // Its own: asked once, then allowed for the session.
+        assert_eq!(host.allow_board_change(&call(1, false), &shop, false), Ok(()));
+        assert_eq!(host.allow_board_change(&call(2, false), &shop, false), Ok(()));
+        // The user's: asked each time, with no session to allow, under Allow too.
+        assert_eq!(host.allow_board_change(&call(3, false), &shop, true), Ok(()));
+        *host.changes.lock().unwrap() = AgentChanges::Allow;
+        assert_eq!(host.allow_board_change(&call(4, false), &shop, true), Ok(()));
+        assert_eq!(host.allow_board_change(&call(5, false), &shop, false), Ok(()));
+        *host.changes.lock().unwrap() = AgentChanges::Never;
+        assert_eq!(host.allow_board_change(&call(6, false), &shop, false), Err(READ_ONLY.into()));
+        drop(host);
+        assert_eq!(user.join().unwrap(), [(1, true), (3, false), (4, false)]);
     }
 
     #[test]

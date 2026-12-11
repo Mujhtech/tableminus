@@ -451,7 +451,7 @@ impl AgentsView {
     fn render_ask(&self, entry: &CallEntry, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let id = entry.call.id;
-        let metric = entry.call.tool == "add_metric";
+        let metric = matches!(entry.call.tool.as_str(), "add_metric" | "update_metric" | "remove_metric");
         // A metric only reads, Production or not.
         let production = entry.call.tag.is_guarded() && !metric;
         let for_session = matches!(entry.state, CallState::Asking { for_session: true, .. });
@@ -461,10 +461,12 @@ impl AgentsView {
             "create_database" => ("wants a disposable database", "from"),
             "drop_database" => ("wants to remove a disposable database", ""),
             "add_metric" => ("wants to add to a metrics board", "of"),
+            "update_metric" => ("wants to change a metric on the boards", "of"),
+            "remove_metric" => ("wants to remove a metric from the boards", "of"),
             _ => ("wants to change data", "on"),
         };
         let session_tip = match metric {
-            true => format!("Let {} add to {connection}'s boards until it disconnects", entry.agent),
+            true => format!("Let {} change the boards of {connection} until it disconnects", entry.agent),
             false => format!("Allow {}'s changes on {connection} until it disconnects", entry.agent),
         };
         v_flex()
@@ -516,7 +518,12 @@ impl AgentsView {
                             .child(format!(
                                 "Asked {}. {}",
                                 ago(entry.started),
-                                if metric { "It's added only if you allow it." } else { "It runs only if you allow it." }
+                                match entry.call.tool.as_str() {
+                                    "add_metric" => "It's added only if you allow it.",
+                                    "update_metric" => "It changes only if you allow it.",
+                                    "remove_metric" => "It's removed only if you allow it.",
+                                    _ => "It runs only if you allow it.",
+                                }
                             )),
                     )
                     .child(
@@ -928,6 +935,8 @@ fn tool_name(tool: &str) -> (&'static str, IconName) {
         "drop_database" => ("Remove", IconName::Container),
         "list_boards" => ("List boards", IconName::LayoutDashboard),
         "add_metric" => ("Add metric", IconName::ChartColumn),
+        "update_metric" => ("Change metric", IconName::Pencil),
+        "remove_metric" => ("Remove metric", IconName::Trash),
         _ => ("Tool", IconName::Bot),
     }
 }
