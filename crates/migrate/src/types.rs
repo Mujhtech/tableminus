@@ -318,6 +318,21 @@ pub fn pg_default(raw: &str, extra: &str, pg_type: &str, mariadb: bool) -> Resul
     }))
 }
 
+/// The expression a default computes (`DEFAULT (uuid())`), when it is one
+/// rather than a literal: MySQL marks it `DEFAULT_GENERATED`; MariaDB's
+/// defaults are SQL, and a literal is a string, a number or NULL.
+pub fn default_expression<'a>(raw: &'a str, extra: &str, mariadb: bool) -> Option<&'a str> {
+    let trimmed = raw.trim();
+    let expression = if mariadb {
+        !trimmed.eq_ignore_ascii_case("NULL")
+            && trimmed.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).is_none()
+            && !is_number(trimmed)
+    } else {
+        extra.contains("default_generated")
+    };
+    (expression && !trimmed.is_empty()).then_some(trimmed)
+}
+
 fn is_number(text: &str) -> bool {
     let text = text.strip_prefix(['+', '-']).unwrap_or(text);
     let (mantissa, exponent) = match text.split_once(['e', 'E']) {
@@ -390,6 +405,13 @@ mod tests {
         assert_eq!(maria("current_timestamp()", "TIMESTAMP"), Ok(Some("CURRENT_TIMESTAMP".into())));
         assert_eq!(maria("-1.5e3", "DOUBLE PRECISION"), Ok(Some("-1.5e3".into())));
         assert!(maria("uuid()", "TEXT").is_err());
+        // Which of those are expressions to translate.
+        assert_eq!(default_expression("uuid()", "default_generated", false), Some("uuid()"));
+        assert_eq!(default_expression("0000-00-00", "", false), None, "a literal");
+        assert_eq!(default_expression(" uuid() ", "", true), Some("uuid()"));
+        assert_eq!(default_expression("'2024-03-00'", "", true), None);
+        assert_eq!(default_expression("-1.5e3", "", true), None);
+        assert_eq!(default_expression("NULL", "", true), None);
     }
 
     #[test]

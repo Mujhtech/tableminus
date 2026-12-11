@@ -173,6 +173,28 @@ fn lowercase_type(column_type: &str) -> String {
     out
 }
 
+/// An expression as information_schema shows it. MySQL 8 shows a
+/// generated column's, and an expression default's, with every quote
+/// escaped (`_utf8mb4\'x\'`); then one level of escapes comes off.
+/// MariaDB's, and expressions without strings, are as written.
+fn shown_expression(shown: String) -> String {
+    let chars: Vec<char> = shown.chars().collect();
+    let escaped = chars.contains(&'\'') && chars.iter().enumerate().all(|(i, &c)| c != '\'' || (i > 0 && chars[i - 1] == '\\'));
+    if !escaped {
+        return shown;
+    }
+    let mut out = String::with_capacity(shown.len());
+    let mut chars = chars.into_iter().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && matches!(chars.peek(), Some('\'' | '\\')) {
+            out.extend(chars.next());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn optional(value: &Value) -> Option<String> {
     (!value.is_null()).then(|| text(value))
 }
@@ -233,14 +255,17 @@ pub fn read(db: &dyn Database) -> Result<Catalog> {
         .or_else(|_| db.execute(&columns_sql("''")))?;
     for row in &columns.rows {
         let Some(&ix) = index_of.get(&text(&row[0])) else { continue };
+        let extra = text(&row[5]).to_lowercase();
+        // A literal default is the value itself; an expression is SQL.
+        let default = optional(&row[4]).map(|d| if extra.contains("default_generated") { shown_expression(d) } else { d });
         catalog.tables[ix].columns.push(Column {
             name: text(&row[1]),
             column_type: lowercase_type(&text(&row[2])),
             nullable: text(&row[3]) == "YES",
-            default: optional(&row[4]),
-            extra: text(&row[5]).to_lowercase(),
+            default,
+            extra,
             key: text(&row[6]),
-            generation: text(&row[7]),
+            generation: shown_expression(text(&row[7])),
             comment: text(&row[8]),
         });
     }
@@ -476,6 +501,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn expressions_lose_the_escapes_information_schema_adds() {
+        assert_eq!(
+            shown_expression("(json_unquote(json_extract(`metadata`,_utf8mb4\\'$.flag\\')) = _utf8mb4\\'true\\')".into()),
+            "(json_unquote(json_extract(`metadata`,_utf8mb4'$.flag')) = _utf8mb4'true')"
+        );
+        assert_eq!(shown_expression("concat(_utf8mb4\\'it\\\\\\'s\\')".into()), "concat(_utf8mb4'it\\'s')", "a quote in the string");
+        assert_eq!(shown_expression("concat('it\\'s', `a`)".into()), "concat('it\\'s', `a`)", "as written: MariaDB's");
+        assert_eq!(shown_expression("(`price` * `qty`)".into()), "(`price` * `qty`)");
+    }
 
     #[test]
     fn literals_keep_their_kind() {

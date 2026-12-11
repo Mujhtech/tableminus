@@ -211,9 +211,12 @@ is sometimes skipped, so start with `wait`.
   and waiting for PostgreSQL. Stop keeps a checkpoint; Resume goes on from
   it, after a restart too. What needs a person (`ON UPDATE` triggers,
   full-text indexes, keys that failed) is written out as SQL to review.
-  Views, functions, procedures and triggers are translated to PostgreSQL
-  (PL/pgSQL bodies, a trigger function per trigger) and made after the
-  data; one that can't be is listed with the reason and its MySQL source.
+  A generated column copies MySQL's values, then its SQL there makes it
+  computed again from the expression translated, its indexes with it; an
+  expression default is translated the same way. Views, functions,
+  procedures and triggers are translated to PostgreSQL (PL/pgSQL bodies, a
+  trigger function per trigger) and made after the data; one that can't be
+  is listed with the reason and its MySQL source.
 - **ER diagram** (⌘⇧R, or Show in Diagram on a table): every table as a
   card of its columns, keys marked, joined by its foreign keys in crow's-foot
   notation (a ring where the key may be NULL). It lays itself out with

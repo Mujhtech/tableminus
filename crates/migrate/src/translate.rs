@@ -51,6 +51,14 @@ pub fn view(names: &Names, name: &str, definition: &str) -> Translated {
     }
 }
 
+/// A generated column's expression, or an expression default, as one
+/// expression in PostgreSQL's SQL.
+pub fn column_expression(names: &Names, expression: &str) -> Translated {
+    let mut t = Translator::new(names);
+    let translated = t.expression(&tokens(expression));
+    Translated { statements: vec![translated.trim().to_string()], problems: t.problems() }
+}
+
 /// A function or procedure in PL/pgSQL.
 pub fn routine(names: &Names, routine: &Routine) -> Translated {
     let mut t = Translator::new(names);
@@ -1222,6 +1230,21 @@ mod tests {
         let trigger = Trigger { body: "BEGIN\n  SET @count = @count + 1;\n  REPLACE INTO log VALUES (NEW.id);\nEND".into(), ..trigger };
         let t = super::trigger(&names(), &trigger);
         assert_eq!(t.problems.len(), 2, "{:?}", t.problems);
+    }
+
+    #[test]
+    fn column_expressions_translate_alone() {
+        let names = Names::new("shop", "public", ["metadata", "Price", "qty"].map(String::from));
+        let t = column_expression(&names, "(json_unquote(json_extract(`metadata`,_utf8mb4'$.flag')) = _utf8mb4'true')");
+        assert!(t.problems.is_empty(), "{:?}", t.problems);
+        assert_eq!(
+            t.statements,
+            ["(((jsonb_path_query_first((\"metadata\")::jsonb, ('$.flag')::jsonpath)) #>> '{}') = 'true')"]
+        );
+        let t = column_expression(&names, "(`Price` * `qty`)");
+        assert_eq!(t.statements, ["(\"Price\" * \"qty\")"]);
+        assert_eq!(column_expression(&names, "uuid()").statements, ["gen_random_uuid()::text"]);
+        assert_eq!(column_expression(&names, "(`qty` div 2)").problems, ["integer division (DIV)"]);
     }
 
     #[test]
