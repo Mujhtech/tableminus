@@ -2,18 +2,26 @@
 //! each mode, picked from pictures of them; the fonts of the interface, the
 //! grid and the SQL editor; and every colour, changed by hand over the
 //! theme's, with a picture of what it colours. Changes show at once in
-//! every window.
+//! every window. Themes of one's own are files in the themes folder: added
+//! from elsewhere, saved from one's changes, renamed, exported or deleted.
 
-use std::{cell::OnceCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::OnceCell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, StyledExt as _,
-        button::{Button, ButtonVariants as _},
+        ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, StyledExt as _, WindowExt as _,
+        button::{Button, ButtonVariant, ButtonVariants as _},
         color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect},
+        dialog::DialogButtonProps,
         h_flex,
         input::{InputEvent, InputState, NumberInput, NumberInputEvent, StepAction},
+        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
         searchable_list::{SearchableListItem, SearchableVec},
         select::{Select, SelectEvent, SelectState},
         tab::{Tab, TabBar},
@@ -30,7 +38,7 @@ use super::{
 };
 use crate::{
     state::{AppState, Look, theme_for},
-    themes::{self, Area, Palette, ROLES},
+    themes::{self, Area, Entry, Palette, Pins, ROLES},
 };
 
 const APPEARANCES: [Appearance; 3] = [Appearance::System, Appearance::Light, Appearance::Dark];
@@ -362,17 +370,226 @@ impl AppearancePane {
     }
 
     fn pick_theme(&mut self, name: SharedString, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.change(
-            move |s| {
-                // Picked apart from now on: the dark mode's theme stays as it was.
-                if s.dark_theme.is_empty() {
-                    s.dark_theme = s.theme.clone();
-                }
-                if dark { s.dark_theme = name.to_string() } else { s.theme = name.to_string() }
+        self.change(move |s| set_theme(s, dark, name.to_string()), window, cx);
+    }
+
+    /// Ask for a name and save theme `source`, with one's changes to it, as
+    /// a theme of one's own. Where `source` is in use, the copy takes its
+    /// place, and the changes, now the copy's colours, are let go.
+    fn save_as(&mut self, source: String, window: &mut Window, cx: &mut Context<Self>) {
+        let initial = themes::unique_name(&cx.global::<AppState>().themes, &format!("{source} Custom"), None);
+        let weak = cx.entity().downgrade();
+        let title = if source == theme_for(&AppState::settings(cx), Look::get(cx).dark) { "Save as Theme" } else { "Duplicate Theme" };
+        super::name_dialog::open(
+            title,
+            initial,
+            "Save",
+            None,
+            move |name, _, window, cx| {
+                weak.update(cx, |this, cx| this.save_copy(&source, &name, window, cx)).ok();
             },
             window,
             cx,
         );
+    }
+
+    fn save_copy(&mut self, source: &str, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = AppState::settings(cx);
+        let themes = cx.global::<AppState>().themes.clone();
+        let name = themes::unique_name(&themes, name, None);
+        let (light, dark) = colors_of(&themes, &settings, source);
+        let folder = AppState::themes_folder(cx);
+        if let Err(err) = write_theme(&themes::new_file(&folder, &name), &name, light.as_ref(), dark.as_ref()) {
+            window.push_toast(Toast::error(format!("Could not save the theme: {err}")), cx);
+            return;
+        }
+        AppState::reload_themes(cx);
+        let source = source.to_string();
+        let copy = name.clone();
+        self.change(
+            move |s| {
+                for dark in [false, true] {
+                    if theme_for(s, dark) == source {
+                        set_theme(s, dark, copy.clone());
+                        s.colors.remove(&themes::changes_key(&source, dark));
+                    }
+                }
+            },
+            window,
+            cx,
+        );
+        window.push_toast(Toast::success(format!("Saved “{name}” to the themes folder")), cx);
+    }
+
+    /// Add themes from JSON files elsewhere: copied into the themes folder,
+    /// the last one picked.
+    fn add_themes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Add".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            this.update_in(cx, |this, window, cx| this.add_files(paths, window, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn add_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = AppState::themes_folder(cx);
+        let mut themes = cx.global::<AppState>().themes.clone();
+        let (mut added, mut failed) = (Vec::new(), Vec::new());
+        for path in paths {
+            let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let written = themes::read(&path).and_then(|entry| {
+                let name = themes::unique_name(&themes, &entry.name, None);
+                let to = themes::new_file(&folder, &name);
+                write_theme(&to, &name, entry.light.as_ref(), entry.dark.as_ref())?;
+                Ok(Entry { name, file: Some(to), ..entry })
+            });
+            match written {
+                Ok(entry) => {
+                    themes.push(entry.clone());
+                    added.push(entry);
+                }
+                Err(err) => failed.push(format!("{file}: {err:#}")),
+            }
+        }
+        if let Some(last) = added.last() {
+            AppState::reload_themes(cx);
+            // Shown in the gallery's mode if it has one, else its other.
+            let dark = if last.variant(self.gallery_dark).is_some() { self.gallery_dark } else { !self.gallery_dark };
+            self.gallery_dark = dark;
+            self.pick_theme(last.name.clone().into(), dark, window, cx);
+            let message = match added.len() {
+                1 => format!("Added “{}”", last.name),
+                n => format!("Added {n} themes"),
+            };
+            window.push_toast(Toast::success(message), cx);
+        }
+        if let Some(first) = failed.first() {
+            let more = if failed.len() > 1 { format!(" (and {} more)", failed.len() - 1) } else { String::new() };
+            window.push_toast(Toast::error(format!("Could not add {first}{more}")), cx);
+        }
+    }
+
+    /// Save theme `name`, with one's changes to it, as a JSON file chosen.
+    fn export(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let (light, dark) = colors_of(&cx.global::<AppState>().themes, &AppState::settings(cx), &name);
+        let json = themes::to_json(&name, light.as_ref(), dark.as_ref());
+        let path = cx.prompt_for_new_path(&super::export::dirs_downloads(), Some(&format!("{name}.json")));
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(path))) = path.await else { return };
+            let written = std::fs::write(&path, json);
+            cx.update(|window, cx| match written {
+                Ok(()) => window.push_toast(Toast::success(format!("Exported “{name}”")), cx),
+                Err(err) => window.push_toast(Toast::error(format!("Could not export the theme: {err}")), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn rename(&mut self, old: String, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        super::name_dialog::open(
+            "Rename Theme",
+            old.clone(),
+            "Rename",
+            None,
+            move |name, _, window, cx| {
+                weak.update(cx, |this, cx| this.rename_to(&old, &name, window, cx)).ok();
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn rename_to(&mut self, old: &str, new: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let themes = cx.global::<AppState>().themes.clone();
+        let Some(entry) = themes.iter().find(|t| t.name == old && t.file.is_some()) else { return };
+        let new = themes::unique_name(&themes, new, Some(old));
+        if new == old {
+            return;
+        }
+        let from = entry.file.clone().unwrap_or_default();
+        let to = themes::new_file(&AppState::themes_folder(cx), &new);
+        let renamed = write_theme(&to, &new, entry.light.as_ref(), entry.dark.as_ref()).and_then(|()| Ok(std::fs::remove_file(&from)?));
+        if let Err(err) = renamed {
+            window.push_toast(Toast::error(format!("Could not rename the theme: {err}")), cx);
+            return;
+        }
+        AppState::reload_themes(cx);
+        let (old, new) = (old.to_string(), new.clone());
+        self.change(
+            move |s| {
+                for dark in [false, true] {
+                    if theme_for(s, dark) == old {
+                        set_theme(s, dark, new.clone());
+                    }
+                    if let Some(changes) = s.colors.remove(&themes::changes_key(&old, dark)) {
+                        s.colors.insert(themes::changes_key(&new, dark), changes);
+                    }
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn delete(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (weak, name) = (weak.clone(), name.clone());
+            alert
+                .confirm()
+                .title(format!("Delete “{name}”?"))
+                .description("Its file in the themes folder is deleted too.")
+                .button_props(DialogButtonProps::default().ok_text("Delete").ok_variant(ButtonVariant::Danger))
+                .on_ok(move |_, window, cx| {
+                    let name = name.clone();
+                    weak.update(cx, |this, cx| this.delete_now(&name, window, cx)).ok();
+                    true
+                })
+        });
+    }
+
+    fn delete_now(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let themes = cx.global::<AppState>().themes.clone();
+        let Some(file) = themes.iter().find(|t| t.name == name).and_then(|t| t.file.clone()) else { return };
+        if let Err(err) = std::fs::remove_file(&file) {
+            window.push_toast(Toast::error(format!("Could not delete the theme: {err}")), cx);
+            return;
+        }
+        AppState::reload_themes(cx);
+        let name = name.to_string();
+        self.change(
+            move |s| {
+                for dark in [false, true] {
+                    if theme_for(s, dark) == name {
+                        set_theme(s, dark, themes::DEFAULT.to_string());
+                    }
+                    s.colors.remove(&themes::changes_key(&name, dark));
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Open the themes folder in Finder (made if need be), or show a theme's
+    /// file in it.
+    fn show_in_finder(&mut self, file: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = AppState::themes_folder(cx);
+        match file {
+            Some(file) => cx.reveal_path(&file),
+            None => match std::fs::create_dir_all(&folder) {
+                Ok(()) => cx.open_with_system(&folder),
+                Err(err) => window.push_toast(Toast::error(format!("Could not make the themes folder: {err}")), cx),
+            },
+        }
     }
 
     fn render_themes(&self, settings: &Settings, cx: &mut Context<Self>) -> AnyElement {
@@ -415,8 +632,9 @@ impl AppearancePane {
             let palette = entry.palette(dark)?;
             let name: SharedString = entry.name.clone().into();
             let selected = entry.name == chosen;
-            Some(self.card(name, palette, selected, dark, cx))
+            Some(self.card(name, palette, selected, dark, entry.file.clone(), cx))
         });
+        let cards: Vec<AnyElement> = cards.collect();
         section_box(
             "Theme",
             v_flex()
@@ -441,7 +659,28 @@ impl AppearancePane {
                             h_flex()
                                 .gap_3()
                                 .child(mode)
-                                .child(div().flex_1().text_xs().text_color(muted).child(note)),
+                                .child(div().flex_1().text_xs().text_color(muted).child(note))
+                                .child(
+                                    Button::new("add-theme")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Plus)
+                                        .label("Add Theme…")
+                                        .tooltip("Add themes from JSON files")
+                                        .on_click(cx.listener(|this, _, window, cx| this.add_themes(window, cx))),
+                                )
+                                .child(Button::new("theme-menu").ghost().small().icon(IconName::Ellipsis).dropdown_menu({
+                                    let weak = cx.entity().downgrade();
+                                    move |menu, _, _| {
+                                        let (weak, weak2, chosen) = (weak.clone(), weak.clone(), chosen.clone());
+                                        menu.item(PopupMenuItem::new(format!("Export “{chosen}”…")).on_click(move |_, window, cx| {
+                                            weak.update(cx, |this, cx| this.export(chosen.clone(), window, cx)).ok();
+                                        }))
+                                        .item(PopupMenuItem::new("Show Themes Folder").on_click(move |_, window, cx| {
+                                            weak2.update(cx, |this, cx| this.show_in_finder(None, window, cx)).ok();
+                                        }))
+                                    }
+                                })),
                         )
                         .child(div().flex().flex_wrap().gap_3().children(cards)),
                 ),
@@ -449,8 +688,17 @@ impl AppearancePane {
         )
     }
 
-    /// A theme as a small picture of a window in it, its name under it.
-    fn card(&self, name: SharedString, p: Palette, selected: bool, dark: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// A theme as a small picture of a window in it, its name under it;
+    /// `file` holds it if it is one's own.
+    fn card(
+        &self,
+        name: SharedString,
+        p: Palette,
+        selected: bool,
+        dark: bool,
+        file: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let ring = if selected { theme.primary } else { theme.transparent };
         let c = |color: u32| rgb(color);
@@ -546,7 +794,31 @@ impl AppearancePane {
                     .when(!selected, |d| d.text_color(theme.muted_foreground))
                     .child(name.clone()),
             )
-            .on_click(cx.listener(move |this, _, window, cx| this.pick_theme(name.clone(), dark, window, cx)))
+            .on_click(cx.listener({
+                let name = name.clone();
+                move |this, _, window, cx| this.pick_theme(name.clone(), dark, window, cx)
+            }))
+            .context_menu({
+                let weak = cx.entity().downgrade();
+                move |menu, _, _| {
+                    let item = |label: &'static str, act: fn(&mut Self, String, Option<PathBuf>, &mut Window, &mut Context<Self>)| {
+                        let (weak, name, file) = (weak.clone(), name.to_string(), file.clone());
+                        PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                            weak.update(cx, |this, cx| act(this, name.clone(), file.clone(), window, cx)).ok();
+                        })
+                    };
+                    let menu = menu
+                        .item(item("Duplicate…", |this, name, _, window, cx| this.save_as(name, window, cx)))
+                        .item(item("Export…", |this, name, _, window, cx| this.export(name, window, cx)));
+                    if file.is_none() {
+                        return menu;
+                    }
+                    menu.item(item("Rename…", |this, name, _, window, cx| this.rename(name, window, cx)))
+                        .item(item("Show in Finder", |this, _, file, window, cx| this.show_in_finder(file, window, cx)))
+                        .separator()
+                        .item(item("Delete…", |this, name, _, window, cx| this.delete(name, window, cx)))
+                }
+            })
             .into_any_element()
     }
 
@@ -603,6 +875,16 @@ impl AppearancePane {
             .label("Reset All")
             .disabled(changes.is_empty())
             .on_click(cx.listener(|this, _, window, cx| this.reset_colors(window, cx)));
+        let save_as = Button::new("save-theme")
+            .ghost()
+            .small()
+            .label("Save as Theme…")
+            .disabled(changes.is_empty())
+            .tooltip("Keep these colours as a theme of your own")
+            .on_click(cx.listener({
+                let name = name.clone();
+                move |this, _, window, cx| this.save_as(name.clone(), window, cx)
+            }));
         let mode = if dark { "dark" } else { "light" };
         let rows = ROLES.iter().filter(|r| r.area == self.area).enumerate().map(|(ix, role)| {
             let changed = changes.contains_key(role.key);
@@ -648,7 +930,7 @@ impl AppearancePane {
                         .pt_3()
                         .pb_3()
                         .gap_3()
-                        .child(h_flex().gap_3().child(tabs).child(div().flex_1()).child(reset_all))
+                        .child(h_flex().gap_1().child(tabs).child(div().flex_1()).child(save_as).child(reset_all))
                         .child(
                             div()
                                 .text_xs()
@@ -695,6 +977,36 @@ fn section_box(heading: &'static str, body: impl IntoElement, cx: &App) -> AnyEl
 }
 
 /// One more, or one less.
+/// Use theme `name` in dark mode, else light.
+fn set_theme(settings: &mut Settings, dark: bool, name: String) {
+    // Picked apart from now on: the other mode's theme stays as it was.
+    if settings.dark_theme.is_empty() {
+        settings.dark_theme = settings.theme.clone();
+    }
+    if dark { settings.dark_theme = name } else { settings.theme = name }
+}
+
+/// Theme `name`'s every colour in light and dark mode (those it has), with
+/// one's changes to it.
+fn colors_of(themes: &[Entry], settings: &Settings, name: &str) -> (Option<Pins>, Option<Pins>) {
+    let entry = themes.iter().find(|t| t.name == name);
+    let colors = |dark: bool| {
+        entry?.variant(dark)?;
+        let changes = settings.colors.get(&themes::changes_key(name, dark));
+        Some(themes::palette(themes, name, dark, changes).pins())
+    };
+    (colors(false), colors(true))
+}
+
+/// Write a theme file at `path`, making its folder if need be.
+fn write_theme(path: &Path, name: &str, light: Option<&Pins>, dark: Option<&Pins>) -> anyhow::Result<()> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::write(path, themes::to_json(name, light, dark))?;
+    Ok(())
+}
+
 fn step(n: u8, up: bool) -> u8 {
     if up { n.saturating_add(1) } else { n.saturating_sub(1) }
 }

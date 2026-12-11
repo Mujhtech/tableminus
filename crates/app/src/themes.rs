@@ -8,8 +8,23 @@
 //! A theme gives a few base colours ([`BASE`]). Every other colour of the
 //! [`Palette`] is mixed from them unless something pins it: the theme's
 //! own tuning, or the user in Preferences, whose changes win.
+//!
+//! The user's own themes are JSON files in the themes folder:
+//!
+//! ```json
+//! { "name": "Harbour", "light": { "background": "#ffffff", "accent": "#0a84ff" },
+//!   "dark": { "background": "#1c1c1e", "accent": "#0a84ff" } }
+//! ```
+//!
+//! Either mode may be left out, and any colour: what a file lacks is mixed
+//! from what it gives, or else TableMinus's.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use anyhow::Context as _;
 
 /// Where a colour is used, as Preferences groups them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +157,9 @@ pub const BASE: [&str; 16] = [
 /// leaves a theme's tuned greys behind, which suited the old ones.
 const GREYS_FROM: [&str; 5] = ["background", "text", "secondary_text", "border", "bars"];
 
+/// Colours mixed from no grey, which a theme keeps when the greys change.
+const NOT_GREY: [&str; 5] = ["number_text", "selection_border", "inserted", "modified", "deleted"];
+
 /// Colours pinned, by key.
 pub type Pins = BTreeMap<String, u32>;
 
@@ -216,7 +234,6 @@ impl Palette {
     }
 
     /// Every colour, by key, as a theme file holds them.
-    #[cfg(test)]
     pub fn pins(&self) -> Pins {
         ROLES.iter().filter_map(|role| Some((role.key.to_string(), self.get(role.key)?))).collect()
     }
@@ -389,13 +406,111 @@ pub fn palette(themes: &[Entry], name: &str, dark: bool, changes: Option<&BTreeM
         .collect();
     // New greys leave the theme's tuning of the old ones behind.
     if changes.keys().any(|key| GREYS_FROM.contains(&key.as_str())) {
-        pins.retain(|key, _| BASE.contains(&key.as_str()));
+        pins.retain(|key, _| BASE.contains(&key.as_str()) || NOT_GREY.contains(&key.as_str()));
     }
     pins.extend(changes);
     Palette::resolve(&pins, dark, &fallback(dark))
 }
 
 pub const DEFAULT: &str = "TableMinus";
+
+/// The folder of the user's themes, in TableMinus's own.
+pub const FOLDER: &str = "themes";
+
+/// A theme file as written.
+#[derive(serde::Deserialize)]
+struct File {
+    #[serde(default)]
+    name: String,
+    light: Option<BTreeMap<String, String>>,
+    dark: Option<BTreeMap<String, String>>,
+}
+
+/// Read a theme file. A colour by a name TableMinus doesn't know is passed
+/// over (from a later version, say); a colour it can't read is an error.
+pub fn read(path: &Path) -> anyhow::Result<Entry> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("Could not read {}", path.display()))?;
+    let mut entry = parse(&text)?;
+    if entry.name.is_empty() {
+        entry.name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    }
+    entry.file = Some(path.to_path_buf());
+    Ok(entry)
+}
+
+fn parse(text: &str) -> anyhow::Result<Entry> {
+    let file: File = serde_json::from_str(text).context("Not a theme file")?;
+    let variant = |colors: Option<BTreeMap<String, String>>, mode: &str| -> anyhow::Result<Option<Pins>> {
+        let Some(colors) = colors else { return Ok(None) };
+        let mut pins = Pins::new();
+        for (key, value) in colors {
+            if ROLES.iter().any(|role| role.key == key) {
+                let color = parse_hex(&value).with_context(|| format!("“{value}” for {key} in {mode} mode isn't a colour such as #1d1d1f"))?;
+                pins.insert(key, color);
+            }
+        }
+        Ok(Some(pins))
+    };
+    let (light, dark) = (variant(file.light, "light")?, variant(file.dark, "dark")?);
+    anyhow::ensure!(light.is_some() || dark.is_some(), "The theme has colours for neither light nor dark mode");
+    Ok(Entry { name: file.name.trim().to_string(), light, dark, file: None })
+}
+
+/// A theme file: `name`, and each mode's colours (`#rrggbb` by key) in the
+/// order Preferences shows them.
+pub fn to_json(name: &str, light: Option<&Pins>, dark: Option<&Pins>) -> String {
+    let mut json = format!("{{\n  \"name\": {}", serde_json::Value::from(name));
+    for (mode, pins) in [("light", light), ("dark", dark)] {
+        let Some(pins) = pins else { continue };
+        let colors: Vec<String> =
+            ROLES.iter().filter_map(|role| Some(format!("    \"{}\": \"{}\"", role.key, hex(*pins.get(role.key)?)))).collect();
+        json += &format!(",\n  \"{mode}\": {{\n{}\n  }}", colors.join(",\n"));
+    }
+    json + "\n}\n"
+}
+
+/// The built-in themes, then the user's from `folder`, by name. A file
+/// named as a theme before it is passed over.
+pub fn load(folder: &Path) -> Vec<Entry> {
+    let mut themes = builtin();
+    let Ok(dir) = std::fs::read_dir(folder) else { return themes };
+    let mut files: Vec<Entry> = dir
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| read(&path).map_err(|err| eprintln!("theme {}: {err:#}", path.display())).ok())
+        .collect();
+    files.sort_by_key(|entry| entry.name.to_lowercase());
+    for entry in files {
+        if !themes.iter().any(|theme| theme.name.eq_ignore_ascii_case(&entry.name)) {
+            themes.push(entry);
+        }
+    }
+    themes
+}
+
+/// `wanted`, else `wanted 2`, `wanted 3`…: a name no theme has but
+/// `except`'s, the one being renamed.
+pub fn unique_name(themes: &[Entry], wanted: &str, except: Option<&str>) -> String {
+    let taken = |name: &str| themes.iter().any(|t| t.name.eq_ignore_ascii_case(name) && Some(t.name.as_str()) != except);
+    let wanted = wanted.trim();
+    let wanted = if wanted.is_empty() { "Theme" } else { wanted };
+    (1..)
+        .map(|n| if n == 1 { wanted.to_string() } else { format!("{wanted} {n}") })
+        .find(|name| !taken(name))
+        .unwrap_or_default()
+}
+
+/// A file in `folder` for a theme named `name`, which no other file has.
+pub fn new_file(folder: &Path, name: &str) -> PathBuf {
+    let stem: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':') || c.is_control() { '-' } else { c }).collect();
+    let stem = stem.trim().trim_start_matches('.');
+    let stem = if stem.is_empty() { "Theme" } else { stem };
+    (1..)
+        .map(|n| folder.join(if n == 1 { format!("{stem}.json") } else { format!("{stem} {n}.json") }))
+        .find(|path| !path.exists())
+        .unwrap_or_default()
+}
 
 pub static THEMES: [Theme; 7] = [
     Theme {
@@ -748,7 +863,7 @@ pub static THEMES: [Theme; 7] = [
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{BASE, Palette, ROLES, THEMES, builtin, changes_key, hex, mix, palette, parse_hex};
+    use super::{BASE, Palette, ROLES, THEMES, builtin, changes_key, hex, load, mix, new_file, palette, parse, parse_hex, to_json, unique_name};
 
     #[test]
     fn mixes_colours() {
@@ -808,6 +923,66 @@ mod tests {
         changes.insert("text".to_string(), "blue".to_string());
         assert_eq!(palette(&themes, "TableMinus", false, Some(&changes)).text, plain.text);
         assert_eq!(changes_key("One", true), "One/dark");
+    }
+
+    #[test]
+    fn a_theme_keeps_its_hues_when_the_greys_change() {
+        let mut themes = builtin();
+        themes[0].light.as_mut().unwrap().insert("inserted".into(), 0x00ff00);
+        let changes = BTreeMap::from([("background".to_string(), "#202020".to_string())]);
+        let changed = palette(&themes, "TableMinus", false, Some(&changes));
+        assert_eq!(changed.inserted, 0x00ff00);
+        assert_ne!(changed.row_stripe, themes[0].palette(false).unwrap().row_stripe);
+    }
+
+    #[test]
+    fn theme_files_round_trip() {
+        let one = builtin().into_iter().find(|t| t.name == "One").unwrap();
+        let (light, dark) = (one.palette(false).unwrap().pins(), one.palette(true).unwrap().pins());
+        let json = to_json("My \"One\"", Some(&light), Some(&dark));
+        assert!(json.starts_with("{\n  \"name\": \"My \\\"One\\\"\",\n  \"light\": {\n    \"background\": \""), "{json}");
+        let read = parse(&json).unwrap();
+        assert_eq!(read.name, "My \"One\"");
+        assert_eq!(read.palette(false), one.palette(false));
+        assert_eq!(read.palette(true), one.palette(true));
+        // One mode, a few colours: the rest are mixed, unknown ones passed over.
+        let read = parse(r##"{"name": " Few ", "dark": {"background": "#101010", "accent": "#f0a", "glow": "#fff"}}"##).unwrap();
+        assert_eq!((read.name.as_str(), read.light.is_none()), ("Few", true));
+        let p = read.palette(true).unwrap();
+        assert_eq!((p.background, p.accent, p.selection_border), (0x101010, 0xff00aa, 0xff00aa));
+    }
+
+    #[test]
+    fn bad_theme_files_say_why() {
+        let error = |json: &str| format!("{:#}", parse(json).unwrap_err());
+        assert!(error("[1, 2]").starts_with("Not a theme file"));
+        assert_eq!(error(r#"{"name": "X"}"#), "The theme has colours for neither light nor dark mode");
+        assert_eq!(
+            error(r#"{"light": {"accent": "blue"}}"#),
+            "“blue” for accent in light mode isn't a colour such as #1d1d1f"
+        );
+    }
+
+    #[test]
+    fn the_folder_adds_themes_by_name() {
+        let folder = std::env::temp_dir().join(format!("tm-themes-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let write = |file: &str, json: &str| std::fs::write(folder.join(file), json).unwrap();
+        write("b.json", r#"{"name": "Zebra", "light": {}}"#);
+        write("a.json", r#"{"name": "gruvbox", "light": {}}"#);
+        write("Unnamed.json", r##"{"dark": {"accent": "#ff0000"}}"##);
+        write("broken.json", "{");
+        write("notes.txt", "not a theme");
+        let themes = load(&folder);
+        let names: Vec<&str> = themes.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names[THEMES.len()..], ["Unnamed", "Zebra"], "a built-in name and a broken file are passed over");
+        assert_eq!(themes.last().unwrap().file.as_deref(), Some(folder.join("b.json").as_path()));
+        assert_eq!(unique_name(&themes, "Zebra", None), "Zebra 2");
+        assert_eq!(unique_name(&themes, "zebra", Some("Zebra")), "zebra");
+        assert_eq!(unique_name(&themes, "  ", None), "Theme");
+        assert_eq!(new_file(&folder, "b"), folder.join("b 2.json"));
+        assert_eq!(new_file(&folder, "../a/b:c"), folder.join("-a-b-c.json"));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! App-wide state, reachable from any view through `cx.global`.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use gpui_kit::{
     App, Global, Hsla, Pixels, SharedString, Window,
@@ -32,7 +32,8 @@ impl AppState {
         }
         let settings = store.settings();
         apply_connections(&settings);
-        cx.set_global(AppState { store, settings, themes: themes::builtin(), connections: 0 });
+        let themes = themes::load(&store.dir().join(themes::FOLDER));
+        cx.set_global(AppState { store, settings, themes, connections: 0 });
     }
 
     pub fn store(cx: &App) -> Arc<Store> {
@@ -59,6 +60,19 @@ impl AppState {
         apply_appearance(None, cx);
         cx.refresh_windows();
         saved
+    }
+
+    /// The folder of the user's themes.
+    pub fn themes_folder(cx: &App) -> PathBuf {
+        Self::store(cx).dir().join(themes::FOLDER)
+    }
+
+    /// Read the themes folder again and colour every window by it.
+    pub fn reload_themes(cx: &mut App) {
+        let themes = themes::load(&Self::themes_folder(cx));
+        cx.global_mut::<AppState>().themes = themes;
+        apply_appearance(None, cx);
+        cx.refresh_windows();
     }
 }
 
