@@ -229,10 +229,15 @@ is sometimes skipped, so start with `wait`.
   (the window opens itself to ask), or Allow for Session, for the agent's
   changes on that connection until it disconnects; Read only refuses them,
   and Allow runs them, except on connections tagged Production, which always
-  ask, and where safe mode says otherwise. Agents can also read the
-  connections, a connection's schema and a table's structure as
-  `tableminus://` resources, and pick prompts that set them to work
-  (explore_database, answer_question, optimize_query). **Require a token**
+  ask, and where safe mode says otherwise. They can put a query on a
+  connection's metrics boards too (add_metric), as a table, a scoreboard or
+  a bar, line or pie chart: the query is tried first, it asks as a change
+  does (except that Allow adds it on Production too, since it only reads),
+  and an open board shows it at once; list_boards reads what is there.
+  Agents can also read the connections, a connection's schema and a table's
+  structure as `tableminus://` resources, and pick prompts that set them to
+  work (explore_database, answer_question, optimize_query,
+  build_dashboard). **Require a token**
   turns away every request without `Authorization: Bearer TOKEN`, on
   127.0.0.1 and the tailnet alike; Add (or Update) writes it into each
   agent's settings, and New Token makes another

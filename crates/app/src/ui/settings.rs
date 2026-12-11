@@ -1428,7 +1428,7 @@ impl SettingsView {
             .selected_index(changes_ix)
             .on_click(cx.listener(|this, ix: &usize, window, cx| this.change(|s| s.agents.changes = CHANGES[*ix], window, cx)));
         let changes_hint = match settings.agents.changes {
-            AgentChanges::Never => "Agents only read: statements that change data are refused",
+            AgentChanges::Never => "Agents only read: changes to data and to your metrics boards are refused",
             AgentChanges::Ask => "You allow or decline each one in Agent Activity",
             AgentChanges::Allow if settings.agents.tailnet => {
                 "They run without asking, except on connections tagged Production and from other machines"

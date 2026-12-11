@@ -250,8 +250,8 @@ impl AgentsView {
                     .text_color(theme.muted_foreground)
                     .child(
                         "Agents on this Mac, such as Claude Code and Cursor, connect to TableMinus over MCP to list \
-                         your connections, read schemas and run SQL. Passwords stay here, and you watch every call \
-                         in this window.",
+                         your connections, read schemas, run SQL and put metrics on your boards. Passwords stay \
+                         here, and you watch every call in this window.",
                     ),
             )
             .child(
