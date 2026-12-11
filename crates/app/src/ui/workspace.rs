@@ -96,18 +96,6 @@ impl TabItem {
         }
     }
 
-    fn entity_id(&self) -> EntityId {
-        match self {
-            TabItem::Table(tab) => tab.entity_id(),
-            TabItem::Query(tab) => tab.entity_id(),
-            TabItem::Diagram(tab) => tab.entity_id(),
-            TabItem::Migrate(tab) => tab.entity_id(),
-            TabItem::Metrics(tab) => tab.entity_id(),
-            TabItem::Processes(tab) => tab.entity_id(),
-            TabItem::Users(tab) => tab.entity_id(),
-        }
-    }
-
     fn title(&self, cx: &App) -> SharedString {
         match self {
             TabItem::Table(tab) => tab.read(cx).table.display_name().into(),
@@ -513,6 +501,10 @@ pub struct Workspace {
     history_everywhere: bool,
     favorites: Vec<Favorite>,
     tabs: Vec<TabItem>,
+    /// Tabs closed with changes still pending, kept so those stay pending:
+    /// counted, previewed, committed or discarded with the rest. Opening
+    /// the table again brings its tab back, changes and all.
+    closed: Vec<TabItem>,
     active: usize,
     query_counter: usize,
     /// A request to the database is running: the address shows progress.
@@ -619,6 +611,7 @@ impl Workspace {
             history_everywhere: false,
             favorites: vec![],
             tabs: vec![],
+            closed: vec![],
             active: 0,
             query_counter: 0,
             drag: Default::default(),
@@ -1111,6 +1104,7 @@ impl Workspace {
             self.toggled = folds(&config, cx);
             self.config = config;
             self.tabs.clear();
+            self.closed.clear();
             // Tables marked in the other database stay unmarked.
             self.table_ops.update(cx, |ops, cx| ops.clear(cx));
             self.active = 0;
@@ -1801,6 +1795,7 @@ impl Workspace {
             TabItem::Table(t) => t.read(cx).table == table,
             _ => false,
         });
+        let existing = existing.or_else(|| self.reopen_closed(&table, cx));
         let ix = existing.unwrap_or_else(|| self.add_table_tab(table, true, window, cx));
         // Opened on purpose (⌘P, a foreign key, the diagram): kept.
         if self.preview_ix(cx) == Some(ix) {
@@ -1819,7 +1814,8 @@ impl Workspace {
     /// A single click in the sidebar: `table` in the preview tab, in place
     /// of the table it showed (unless that one has changes), as in Zed.
     fn preview_table(&mut self, table: TableInfo, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.tabs.iter().position(|tab| matches!(tab, TabItem::Table(t) if t.read(cx).table == table)) {
+        let open = self.tabs.iter().position(|tab| matches!(tab, TabItem::Table(t) if t.read(cx).table == table));
+        if let Some(ix) = open.or_else(|| self.reopen_closed(&table, cx)) {
             self.activate(ix, window, cx);
             return;
         }
@@ -1850,6 +1846,15 @@ impl Workspace {
             TabItem::Table(tab) => tab == preview && item.changes(cx) == 0,
             _ => false,
         })
+    }
+
+    /// `table`'s tab, closed with changes pending, back at the end of the
+    /// tabs; its place, if there was one.
+    fn reopen_closed(&mut self, table: &TableInfo, cx: &mut Context<Self>) -> Option<usize> {
+        let at = self.closed.iter().position(|tab| matches!(tab, TabItem::Table(t) if t.read(cx).table == *table))?;
+        self.tabs.push(self.closed.remove(at));
+        self.tabs_changed(cx);
+        Some(self.tabs.len() - 1)
     }
 
     /// The preview tab, kept: a double click, or anything that opens a
@@ -2114,7 +2119,7 @@ impl Workspace {
     /// query tab's result, and the tables marked to empty or drop.
     fn edits(&self, cx: &App) -> Vec<Edits> {
         let mut edits = Vec::new();
-        for tab in &self.tabs {
+        for tab in self.tabs.iter().chain(&self.closed) {
             match tab {
                 TabItem::Table(tab) => {
                     edits.push(Edits::Table(tab.clone()));
@@ -2322,6 +2327,8 @@ impl Workspace {
                         window.push_toast(Toast::error(message), cx);
                     }
                 }
+                // Closed tabs whose changes all went in have nothing to keep.
+                this.closed.retain(|tab| tab.changes(cx) > 0);
                 cx.notify();
             })
             .ok();
@@ -2570,40 +2577,28 @@ impl Workspace {
         self.drop_tab(ix, window, cx);
     }
 
-    /// Close tab `ix`. Changes pending in it go with it, at once rather
-    /// than after a question: the toast offers the tab back, changes and
-    /// all.
+    /// Close tab `ix`. Its pending changes stay pending.
     fn drop_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self.tabs.get(ix).cloned() else {
             return;
         };
-        let pending = item.changes(cx);
         self.remove_tab(ix, window, cx);
-        if pending == 0 {
-            return;
-        }
-        let name = item.title(cx);
-        let database = self.config.current_database().to_string();
-        let weak = cx.entity().downgrade();
-        let undo = move |window: &mut Window, cx: &mut App| {
-            let (item, database) = (item.clone(), database.clone());
-            weak.update(cx, |this, cx| this.reopen_tab(ix, item, &database, window, cx)).ok();
-        };
-        let message = format!("Closed {name} and its {pending} pending change{}", plural(pending));
-        window.push_toast(Toast::info(message).action("Undo", undo), cx);
+        self.keep_closed(vec![item], window, cx);
     }
 
-    /// Put back, where it was, a tab [`Self::drop_tab`] closed: not twice,
-    /// nor once another database is shown.
-    fn reopen_tab(&mut self, ix: usize, item: TabItem, database: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let id = item.entity_id();
-        if self.config.current_database() != database || self.tabs.iter().any(|tab| tab.entity_id() == id) {
-            return;
-        }
-        let ix = ix.min(self.tabs.len());
-        self.tabs.insert(ix, item);
-        self.tabs_changed(cx);
-        self.activate(ix, window, cx);
+    /// Of tabs just closed, keep those with changes pending, and say so:
+    /// closing a tab doesn't discard its changes.
+    fn keep_closed(&mut self, closed: Vec<TabItem>, window: &mut Window, cx: &mut Context<Self>) {
+        let kept: Vec<TabItem> = closed.into_iter().filter(|tab| tab.changes(cx) > 0).collect();
+        let pending: usize = kept.iter().map(|tab| tab.changes(cx)).sum();
+        let changes = format!("{pending} change{} {} still pending", plural(pending), if pending == 1 { "is" } else { "are" });
+        let message = match kept.as_slice() {
+            [] => return,
+            [tab] => format!("Closed {}: its {changes}", tab.title(cx)),
+            _ => format!("Closed {} tabs: their {changes}", kept.len()),
+        };
+        self.closed.extend(kept);
+        window.push_toast(Toast::info(message), cx);
         cx.notify();
     }
 
