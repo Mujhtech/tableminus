@@ -1,8 +1,9 @@
 //! The themes in Preferences → Appearance. Each has a light and a dark
 //! variant; the light mode's theme and the dark mode's are picked apart,
 //! and the Appearance preference (or the system) picks between them.
-//! TableMinus's own quiet, macOS-like colours come first; the others are
-//! well-known editor palettes, with the SQL editor's syntax colours to
+//! TableMinus's own quiet, macOS-like colours come first, then Arcade, its
+//! own bolder one (charcoal, crimson, lime and electric blue); the others
+//! are well-known editor palettes, with the SQL editor's syntax colours to
 //! match.
 //!
 //! A theme gives a few base colours ([`BASE`]). Every other colour of the
@@ -512,7 +513,7 @@ pub fn new_file(folder: &Path, name: &str) -> PathBuf {
         .unwrap_or_default()
 }
 
-pub static THEMES: [Theme; 7] = [
+pub static THEMES: [Theme; 10] = [
     Theme {
         name: DEFAULT,
         light: Variant::Tuned(
@@ -598,6 +599,49 @@ pub static THEMES: [Theme; 7] = [
                 ("line_number", 0x5a5a5e),
             ],
         ),
+    },
+    Theme {
+        name: "Arcade",
+        light: Variant::Base(Base {
+            background: 0xfcfbfa,
+            foreground: 0x1c1b1f,
+            muted_foreground: 0x6f6b72,
+            border: 0xe6e3e1,
+            raised: 0xf3f1ef,
+            blue: 0xd6113f,
+            red: 0xe8590c,
+            green: 0x4d8c00,
+            yellow: 0xc98a00,
+            syntax: Syntax {
+                keyword: 0xd6113f,
+                string: 0x4d8c00,
+                number: 0x0a6ed1,
+                comment: 0x9a959e,
+                function: 0x0b7fcf,
+                type_: 0xb4235a,
+                constant: 0x0a6ed1,
+            },
+        }),
+        dark: Variant::Base(Base {
+            background: 0x161618,
+            foreground: 0xeceae6,
+            muted_foreground: 0x8e8b88,
+            border: 0x2a2a2e,
+            raised: 0x101012,
+            blue: 0xe8264f,
+            red: 0xff7a45,
+            green: 0xa3e635,
+            yellow: 0xfbbf24,
+            syntax: Syntax {
+                keyword: 0xff4d6d,
+                string: 0xb5f23d,
+                number: 0x40a9ff,
+                comment: 0x6e6a73,
+                function: 0x6fd3ff,
+                type_: 0xff8fab,
+                constant: 0x40a9ff,
+            },
+        }),
     },
     Theme {
         name: "One",
@@ -854,6 +898,95 @@ pub static THEMES: [Theme; 7] = [
                 function: 0x7aa2f7,
                 type_: 0x2ac3de,
                 constant: 0xff9e64,
+            },
+        }),
+    },
+    Theme {
+        name: "Nord",
+        // Nord gives no light theme: Snow Storm under Polar Night's text,
+        // its Aurora darkened to read on white.
+        light: Variant::Base(Base {
+            background: 0xeceff4,
+            foreground: 0x2e3440,
+            muted_foreground: 0x4c566a,
+            border: 0xd8dee9,
+            raised: 0xe5e9f0,
+            blue: 0x5e81ac,
+            red: 0xbf616a,
+            green: 0x6a8f4f,
+            yellow: 0xd08770,
+            syntax: Syntax {
+                keyword: 0x5e81ac,
+                string: 0x6a8f4f,
+                number: 0xa9748f,
+                comment: 0x8a94a8,
+                function: 0x3f7e93,
+                type_: 0x4e8786,
+                constant: 0xa9748f,
+            },
+        }),
+        dark: Variant::Base(Base {
+            background: 0x2e3440,
+            foreground: 0xd8dee9,
+            muted_foreground: 0x8f99ab,
+            border: 0x3b4252,
+            raised: 0x2a2f3a,
+            blue: 0x88c0d0,
+            red: 0xbf616a,
+            green: 0xa3be8c,
+            yellow: 0xebcb8b,
+            syntax: Syntax {
+                keyword: 0x81a1c1,
+                string: 0xa3be8c,
+                number: 0xb48ead,
+                comment: 0x616e88,
+                function: 0x88c0d0,
+                type_: 0x8fbcbb,
+                constant: 0xb48ead,
+            },
+        }),
+    },
+    Theme {
+        name: "Rosé Pine",
+        // Dawn and Main.
+        light: Variant::Base(Base {
+            background: 0xfaf4ed,
+            foreground: 0x575279,
+            muted_foreground: 0x797593,
+            border: 0xdfdad9,
+            raised: 0xf2e9e1,
+            blue: 0x907aa9,
+            red: 0xb4637a,
+            green: 0x286983,
+            yellow: 0xea9d34,
+            syntax: Syntax {
+                keyword: 0x286983,
+                string: 0xea9d34,
+                number: 0xea9d34,
+                comment: 0x9893a5,
+                function: 0xd7827e,
+                type_: 0x56949f,
+                constant: 0xd7827e,
+            },
+        }),
+        dark: Variant::Base(Base {
+            background: 0x191724,
+            foreground: 0xe0def4,
+            muted_foreground: 0x908caa,
+            border: 0x26233a,
+            raised: 0x1f1d2e,
+            blue: 0xc4a7e7,
+            red: 0xeb6f92,
+            green: 0x9ccfd8,
+            yellow: 0xf6c177,
+            syntax: Syntax {
+                keyword: 0x31748f,
+                string: 0xf6c177,
+                number: 0xf6c177,
+                comment: 0x6e6a86,
+                function: 0xebbcba,
+                type_: 0x9ccfd8,
+                constant: 0xebbcba,
             },
         }),
     },
