@@ -21,24 +21,21 @@ else
     cargo build -p tableminus
 fi
 
-# The icon, drawn once and kept in assets/.
-if [[ ! -f assets/AppIcon.icns ]]; then
-    mkdir -p assets
-    iconset=$(mktemp -d)/AppIcon.iconset
-    mkdir -p "$iconset"
-    swift scripts/make-icon.swift assets/icon-1024.png
-    for size in 16 32 128 256 512; do
-        sips -z $size $size assets/icon-1024.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
-        double=$((size * 2))
-        sips -z $double $double assets/icon-1024.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
-    done
-    iconutil -c icns "$iconset" -o assets/AppIcon.icns
+# Compile the layered icon with a supporting Xcode, or use the static export.
+icon_build=$(mktemp -d)
+trap 'rm -rf "$icon_build"' EXIT
+xcode_major=$(xcodebuild -version 2>/dev/null | sed -n 's/^Xcode \([0-9][0-9]*\).*/\1/p') || xcode_major=0
+if (( xcode_major >= 26 )); then
+    scripts/make-icon.sh --compile "$icon_build"
+else
+    mkdir "$icon_build/Resources"
+    cp assets/AppIcon.icns "$icon_build/Resources/AppIcon.icns"
 fi
 
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS"
 cp "target/$profile/tableminus" "$app/Contents/MacOS/TableMinus"
-cp assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+cp -R "$icon_build/Resources" "$app/Contents/Resources"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -48,7 +45,6 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleDisplayName</key><string>TableMinus</string>
     <key>CFBundleIdentifier</key><string>${BUNDLE_ID:-app.tableminus}</string>
     <key>CFBundleExecutable</key><string>TableMinus</string>
-    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$version</string>
@@ -59,6 +55,11 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+if [[ -f "$icon_build/icon.plist" ]]; then
+    /usr/libexec/PlistBuddy -c "Merge \"$icon_build/icon.plist\"" "$app/Contents/Info.plist"
+else
+    plutil -insert CFBundleIconFile -string AppIcon "$app/Contents/Info.plist"
+fi
 
 identity="${CODESIGN_IDENTITY:--}"
 if [[ "$identity" == "-" ]]; then

@@ -1,0 +1,457 @@
+{
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.95294,0.94902,0.91373,1.00000",
+          "extended-srgb:0.80000,0.86275,0.85098,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.15,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.85,
+            "y": 1
+          }
+        }
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.08627,0.21961,0.26667,1.00000",
+          "extended-srgb:0.02745,0.09020,0.14118,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.15,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.85,
+            "y": 1
+          }
+        }
+      }
+    },
+    {
+      "appearance": "tinted",
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.58824,0.58824,0.58824,1.00000",
+          "extended-srgb:0.34118,0.34118,0.34118,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.15,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.85,
+            "y": 1
+          }
+        }
+      }
+    }
+  ],
+  "groups": [
+    {
+      "name": "Top disc",
+      "layers": [
+        {
+          "name": "Glass crown",
+          "image-name": "Crown.svg",
+          "glass": true,
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.83137,1.00000,0.96471,1.00000",
+                  "extended-srgb:0.27059,0.84314,0.74118,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.2,
+                    "y": 0.05
+                  },
+                  "stop": {
+                    "x": 0.84,
+                    "y": 0.96
+                  }
+                }
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.88235,1.00000,0.96078,1.00000",
+                  "extended-srgb:0.32549,0.84706,0.73333,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.2,
+                    "y": 0.05
+                  },
+                  "stop": {
+                    "x": 0.84,
+                    "y": 0.96
+                  }
+                }
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:1.00000,1.00000,1.00000,1.00000",
+                  "extended-srgb:0.77255,0.77255,0.77255,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.2,
+                    "y": 0.05
+                  },
+                  "stop": {
+                    "x": 0.84,
+                    "y": 0.96
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "Engraved disc",
+          "image-name": "Top disc.svg",
+          "glass": true,
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.55686,0.55686,0.55686,1.00000",
+                  "extended-srgb:0.46275,0.46275,0.46275,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.08,
+                    "y": 0.58
+                  },
+                  "stop": {
+                    "x": 0.99,
+                    "y": 0.49
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "lighting": "individual",
+      "translucency": {
+        "enabled": true,
+        "value": 0.11
+      },
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.16
+      }
+    },
+    {
+      "name": "Engraved minus",
+      "layers": [
+        {
+          "name": "Recess floor",
+          "image-name": "Recess.svg",
+          "glass": false,
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.06000,0.42000,0.42000,1.00000",
+                  "extended-srgb:0.01176,0.23529,0.31373,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.38,
+                    "y": 0.92
+                  },
+                  "stop": {
+                    "x": 0.53,
+                    "y": 0.15
+                  }
+                }
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.04706,0.33333,0.34510,1.00000",
+                  "extended-srgb:0.01961,0.16863,0.21569,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.38,
+                    "y": 0.92
+                  },
+                  "stop": {
+                    "x": 0.53,
+                    "y": 0.15
+                  }
+                }
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.28627,0.28627,0.28627,1.00000",
+                  "extended-srgb:0.20392,0.20392,0.20392,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.38,
+                    "y": 0.92
+                  },
+                  "stop": {
+                    "x": 0.53,
+                    "y": 0.15
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "lighting": "individual",
+      "translucency": {
+        "enabled": true,
+        "value": 0.015
+      },
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.0
+      }
+    },
+    {
+      "name": "Middle disc",
+      "layers": [
+        {
+          "name": "Middle disc",
+          "image-name": "Middle disc.svg",
+          "glass": true,
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.52941,0.52941,0.52941,1.00000",
+                  "extended-srgb:0.41961,0.41961,0.41961,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.08,
+                    "y": 0.58
+                  },
+                  "stop": {
+                    "x": 0.99,
+                    "y": 0.49
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "Upper groove",
+          "image-name": "First groove.svg",
+          "glass": true,
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.08627,0.48627,0.46667,1.00000",
+                  "extended-srgb:0.01176,0.23922,0.31373,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.2,
+                    "y": 0.9
+                  },
+                  "stop": {
+                    "x": 0.8,
+                    "y": 0.28
+                  }
+                }
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.03922,0.46275,0.43922,1.00000",
+                  "extended-srgb:0.01569,0.20784,0.29020,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.2,
+                    "y": 0.9
+                  },
+                  "stop": {
+                    "x": 0.8,
+                    "y": 0.28
+                  }
+                }
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.55686,0.55686,0.55686,1.00000",
+                  "extended-srgb:0.31765,0.31765,0.31765,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.2,
+                    "y": 0.9
+                  },
+                  "stop": {
+                    "x": 0.8,
+                    "y": 0.28
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "lighting": "individual",
+      "translucency": {
+        "enabled": true,
+        "value": 0.12
+      },
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.19
+      }
+    },
+    {
+      "name": "Bottom disc",
+      "layers": [
+        {
+          "name": "Bottom disc",
+          "image-name": "Bottom disc.svg",
+          "glass": true,
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.46275,0.46275,0.46275,1.00000",
+                  "extended-srgb:0.36078,0.36078,0.36078,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.08,
+                    "y": 0.58
+                  },
+                  "stop": {
+                    "x": 0.99,
+                    "y": 0.49
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "name": "Lower groove",
+          "image-name": "Second groove.svg",
+          "glass": true,
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.08627,0.48627,0.46667,1.00000",
+                  "extended-srgb:0.01176,0.23922,0.31373,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.2,
+                    "y": 0.9
+                  },
+                  "stop": {
+                    "x": 0.8,
+                    "y": 0.28
+                  }
+                }
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.03922,0.46275,0.43922,1.00000",
+                  "extended-srgb:0.01569,0.20784,0.29020,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.2,
+                    "y": 0.9
+                  },
+                  "stop": {
+                    "x": 0.8,
+                    "y": 0.28
+                  }
+                }
+              }
+            },
+            {
+              "appearance": "tinted",
+              "value": {
+                "linear-gradient": [
+                  "extended-srgb:0.55686,0.55686,0.55686,1.00000",
+                  "extended-srgb:0.31765,0.31765,0.31765,1.00000"
+                ],
+                "orientation": {
+                  "start": {
+                    "x": 0.2,
+                    "y": 0.9
+                  },
+                  "stop": {
+                    "x": 0.8,
+                    "y": 0.28
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "lighting": "individual",
+      "translucency": {
+        "enabled": true,
+        "value": 0.12
+      },
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.24
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

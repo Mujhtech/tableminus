@@ -21,6 +21,11 @@ crates it draws with are optimized all the same (`[profile.dev.package]` in
 `NOTARY_PROFILE` (a `xcrun notarytool store-credentials` profile) to
 notarize as well.
 
+Edit the app icon in Icon Composer at `assets/AppIcon.icon`. After saving a
+change, run `scripts/make-icon.sh` to refresh the welcome screen image and the
+static ICNS. Bundling with Xcode 26 or later compiles the layered icon and its
+system appearances. Older toolchains package the checked-in ICNS.
+
 Needs Rust 1.100+ (pinned in `rust-toolchain.toml`). The first build compiles
 DuckDB's C++ (a few minutes); `cargo build --no-default-features --features …`
 on `tm-connect` leaves drivers out.

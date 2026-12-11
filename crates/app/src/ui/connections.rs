@@ -107,7 +107,7 @@ pub fn driver_badge(driver: Driver, size: f32, cx: &App) -> Div {
         .child(icon.size(px((size * 0.82).round())))
 }
 
-/// The app icon, as drawn by `scripts/make-icon.swift`.
+/// The default macOS appearance exported from the Icon Composer document.
 fn app_icon() -> Arc<Image> {
     static ICON: std::sync::OnceLock<Arc<Image>> = std::sync::OnceLock::new();
     ICON.get_or_init(|| {
