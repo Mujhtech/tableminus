@@ -404,36 +404,23 @@ impl AppView {
                         cx.update_window(handle, |_, window, cx| dev::shot(&name, window, cx)).ok();
                     }
                     true
-                } else if let Some(at) = step.strip_prefix("click-other:") {
-                    // The first other window (Preferences).
+                } else if let Some((act, arg)) =
+                    step.split_once(':').and_then(|(kind, arg)| Some((kind.strip_suffix("-other")?, arg.to_string())))
+                {
+                    // In the first other window (Preferences).
                     let here = cx.window_handle();
                     let other = cx.update(|_, cx| cx.windows()).unwrap_or_default().into_iter().find(|h| *h != here);
                     if let Some(handle) = other {
                         cx.update_window(handle, |_, window, cx| {
                             dev::draw(window, cx);
-                            dev::click(at, window, cx);
-                        })
-                        .ok();
-                    }
-                    true
-                } else if let Some(at) = step.strip_prefix("scroll-other:") {
-                    let here = cx.window_handle();
-                    let other = cx.update(|_, cx| cx.windows()).unwrap_or_default().into_iter().find(|h| *h != here);
-                    if let Some(handle) = other {
-                        cx.update_window(handle, |_, window, cx| {
-                            dev::draw(window, cx);
-                            dev::scroll(at, false, window, cx);
-                        })
-                        .ok();
-                    }
-                    true
-                } else if let Some(keys) = step.strip_prefix("key-other:") {
-                    let here = cx.window_handle();
-                    let other = cx.update(|_, cx| cx.windows()).unwrap_or_default().into_iter().find(|h| *h != here);
-                    if let Some(handle) = other {
-                        cx.update_window(handle, |_, window, cx| {
-                            dev::draw(window, cx);
-                            dev::press(keys, window, cx);
+                            match act {
+                                "click" => dev::click(&arg, window, cx),
+                                "rclick" => dev::right_click(&arg, window, cx),
+                                "scroll" => dev::scroll(&arg, false, window, cx),
+                                "key" => dev::press(&arg, window, cx),
+                                "type" => dev::type_text(&arg, window, cx),
+                                _ => eprintln!("dev: unknown step {act}-other"),
+                            }
                         })
                         .ok();
                     }
