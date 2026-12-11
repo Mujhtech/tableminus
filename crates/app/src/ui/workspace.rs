@@ -2118,7 +2118,8 @@ impl Workspace {
     }
 
     /// Compare Structure: this database against another, and the statements
-    /// that make it match, which open in a query tab here.
+    /// that make it match, which open in a query tab here or run from the
+    /// dialog.
     fn compare_structure(
         &mut self,
         window: &mut Window,
@@ -2131,7 +2132,11 @@ impl Workspace {
             })
             .ok();
         });
-        super::compare::open(self.db.clone(), self.config.clone(), on_open, window, cx)
+        let weak = cx.entity().downgrade();
+        let on_changed = Rc::new(move |window: &mut Window, cx: &mut App| {
+            weak.update(cx, |this, cx| this.reload(window, cx)).ok();
+        });
+        super::compare::open(self.db.clone(), self.config.clone(), on_open, on_changed, window, cx)
     }
 
     /// Open `table` (from a foreign key) showing only the rows matching

@@ -172,7 +172,10 @@ is sometimes skipped, so start with `wait`.
 - **Structure**: edit columns (add, rename, change, drop; comments too, where
   the engine keeps them), indexes and foreign keys (SQLite's by rebuilding
   the table) with the DDL shown before it runs; triggers, table info (rows,
-  size), DDL; new table
+  size), DDL; new table. Compare Structure (File menu) sets this database's
+  tables and views against another saved connection's and writes what makes
+  them match, to open in a query tab or run from the dialog (in one
+  transaction where the engine can undo DDL)
 - **SQL tabs**: highlighted editor, run statement under cursor (⌘↩) or all
   (⌘⇧↩), one result tab per statement, EXPLAIN (⌘⇧E), format (⌘I), comment
   lines out or back in (⌘/), cancel (⌘.), save to favourites (⌘⇧S); open and

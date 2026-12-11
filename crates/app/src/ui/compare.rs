@@ -1,7 +1,7 @@
 //! Compare Structure: this database's tables and views against another's
 //! (a saved connection of the same engine, at any of its databases), and
-//! the statements that make this one match, opened in a query tab to
-//! review and run.
+//! the statements that make this one match: opened in a query tab to
+//! review and run, or run from the dialog once confirmed.
 
 use std::{
     rc::Rc,
@@ -26,20 +26,28 @@ use gpui_kit::{
 use tm_core::{ConnectionConfig, Database, TableInfo, TableKind, TableStructure};
 use tm_schema::{Difference, Side, Status};
 
+use super::{
+    plural, sql_dialog,
+    toast::{Toast, ToastExt as _},
+};
 use crate::state::AppState;
 
 /// What opens the script in a query tab on this connection.
 pub type OnOpen = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+/// What's told once the script ran here, whether it all went in or not.
+pub type OnChanged = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// The dialog, for `db` (the database the statements change).
 pub fn open(
     db: Arc<dyn Database>,
     config: ConnectionConfig,
     on_open: OnOpen,
+    on_changed: OnChanged,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<CompareView> {
-    let view = cx.new(|cx| CompareView::new(db, config, on_open, window, cx));
+    let view = cx.new(|cx| CompareView::new(db, config, on_open, on_changed, window, cx));
     let content = view.clone();
     window.open_dialog(cx, move |dialog, _, _| dialog.title("Compare Structure").w(px(920.)).child(content.clone()));
     view
@@ -68,6 +76,7 @@ pub struct CompareView {
     /// The database compared with, as `label` names it.
     against: String,
     on_open: OnOpen,
+    on_changed: OnChanged,
 }
 
 impl CompareView {
@@ -75,6 +84,7 @@ impl CompareView {
         db: Arc<dyn Database>,
         config: ConnectionConfig,
         on_open: OnOpen,
+        on_changed: OnChanged,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -97,6 +107,7 @@ impl CompareView {
             sql: String::new(),
             against: String::new(),
             on_open,
+            on_changed,
         };
         view.choose(other, window, cx);
         view
@@ -225,6 +236,81 @@ impl CompareView {
         (self.on_open)(format!("{header}{}", self.sql), window, cx);
     }
 
+    /// Run the chosen statements here, once confirmed: in one transaction
+    /// where the engine can undo DDL.
+    fn run_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Phase::Compared { diffs, chosen } = &self.phase else {
+            return;
+        };
+        if self.sql.is_empty() {
+            return;
+        }
+        let d = self.db.dialect();
+        // As a query tab would run them: the SQLite view made again is two.
+        let statements: Vec<String> = tm_sql::split(&self.sql, d).into_iter().map(|r| self.sql[r].to_string()).collect();
+        let dropped: Vec<String> = diffs
+            .iter()
+            .zip(chosen)
+            .filter(|(diff, on)| **on && diff.status == Status::Drop)
+            .map(|(diff, _)| diff.object.display_name())
+            .collect();
+        let columns = statements.iter().any(|s| s.to_ascii_uppercase().contains("DROP COLUMN"));
+        let mut notes: Vec<(SharedString, bool)> = Vec::new();
+        if !dropped.is_empty() {
+            notes.push((format!("Dropped with their rows: {}.", dropped.join(", ")).into(), true));
+        }
+        if columns {
+            notes.push(("Columns dropped lose their values.".into(), true));
+        }
+        if !sql_dialog::transactional_ddl(d) {
+            notes.push(("Should a statement fail, the ones before it stay applied.".into(), false));
+        }
+        let title = format!("Make {} match {}?", label(&self.config), self.against);
+        let view = cx.entity().downgrade();
+        let danger = !dropped.is_empty() || columns;
+        let to_run = statements.clone();
+        sql_dialog::confirm_noted(window, cx, title, notes, &statements, d, "Run", danger, move |window, cx| {
+            let statements = to_run.clone();
+            view.update(cx, |this, cx| this.run_confirmed(statements, window, cx)).ok();
+        });
+    }
+
+    /// Run `statements`, then compare again: whatever still differs shows.
+    fn run_confirmed(&mut self, statements: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let count = statements.len();
+        // Undone whole when one fails (see `run_batch`).
+        let together = count > 1 && sql_dialog::transactional_ddl(self.db.dialect());
+        *self.progress.lock().unwrap() = format!("Running {count} statement{} on this database…", plural(count));
+        self.phase = Phase::Reading;
+        cx.notify();
+        let db = self.db.clone();
+        let task = cx.background_spawn(async move { sql_dialog::run_batch(db.as_ref(), &statements) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| {
+                (this.on_changed)(window, cx);
+                match result {
+                    Ok(_) => {
+                        let message = format!("Ran {count} statement{} on {}", plural(count), label(&this.config));
+                        window.push_toast(Toast::success(message), cx);
+                        this.start(window, cx);
+                    }
+                    Err(err) => {
+                        let error = super::error_text(&err);
+                        let text = match together {
+                            true => format!("Nothing changed: {error}"),
+                            false => format!("{error}. Compare again to see what still differs."),
+                        };
+                        this.phase = Phase::Failed(text.into());
+                        this.show_script(window, cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn render_difference(&self, ix: usize, diff: &Difference, on: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let color = match diff.status {
@@ -312,6 +398,8 @@ impl Render for CompareView {
         );
         let muted = cx.theme().muted_foreground;
         let message = |text: String, color: Hsla| {
+            // Wrapped: a server's error can run long.
+            let text = div().max_w(px(720.)).text_center().child(text);
             div().h(px(400.)).flex().items_center().justify_center().text_sm().text_color(color).child(text)
         };
         let body = match &self.phase {
@@ -369,6 +457,12 @@ impl Render for CompareView {
                     .justify_end()
                     .child(
                         Button::new("compare-close").label("Close").on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("compare-run")
+                            .label("Run…")
+                            .disabled(self.sql.is_empty() || !self.db.can_edit())
+                            .on_click(cx.listener(|this, _, window, cx| this.run_script(window, cx))),
                     )
                     .child(
                         Button::new("compare-open")

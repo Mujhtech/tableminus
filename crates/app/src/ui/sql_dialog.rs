@@ -123,7 +123,7 @@ pub fn confirm_noted(
 
 /// Whether the engine can roll back DDL along with everything else, so a
 /// failed batch leaves nothing half done.
-fn transactional_ddl(dialect: Dialect) -> bool {
+pub fn transactional_ddl(dialect: Dialect) -> bool {
     matches!(dialect, Dialect::Postgres | Dialect::Sqlite | Dialect::DuckDb | Dialect::SqlServer)
 }
 
