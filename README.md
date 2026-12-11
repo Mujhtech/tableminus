@@ -246,9 +246,16 @@ is sometimes skipped, so start with `wait`.
   agent's settings, and New Token makes another
 - **Console** of everything sent to the server (⌘⇧L), passwords starred out;
   **Preferences** (⌘,):
-  General (appearance, theme (TableMinus, One, GitHub, Solarized, Gruvbox,
-  Catppuccin, Tokyo Night; each light and dark), font size, rows per page,
-  safe mode, history), AI and Agents
+  General (startup, rows per page, safe mode, history); Appearance (light,
+  dark or the system's, with a theme for each, picked from previews:
+  TableMinus, Arcade, One, GitHub, Solarized, Gruvbox, Catppuccin, Tokyo
+  Night, Nord and Rosé Pine; a font and size for the interface, the data grid
+  (and its row height) and the SQL editor (and its line height); every colour
+  of the interface, grid and editor, with a live preview, kept with its theme
+  and mode; themes of your own as JSON files in the themes folder, from Add
+  Theme…, Save as Theme… or Duplicate…, to rename, export or delete; a theme
+  file needs only the colours it wants, the rest are mixed from them); AI and
+  Agents
 - ⌘P open anything, ⌘K switch database, ⌘T new query, ⌘W close tab, ⌘R
   reload, ⌘0 sidebar
 
