@@ -180,7 +180,10 @@ is sometimes skipped, so start with `wait`.
   (⌘⇧↩), one result tab per statement, EXPLAIN (⌘⇧E), format (⌘I), comment
   lines out or back in (⌘/), cancel (⌘.), save to favourites (⌘⇧S); open and
   save `.sql` files (⌘O, ⌘S, ⌥⇧⌘S). The sidebar reads the database again
-  after a statement that creates, alters, renames or drops something
+  after a statement that creates, alters, renames or drops something. A
+  result straight from one table with a primary key edits as a table does;
+  its pending edits keep their result tab while other queries run in the
+  same tab, to check them, until they're committed or discarded
 - **Server**: ⌘K creates databases and schemas from the name typed, and drops
   them; File → Process List shows the server's sessions (PostgreSQL, MySQL
   and MariaDB, SQL Server, ClickHouse), refreshed every two seconds, to

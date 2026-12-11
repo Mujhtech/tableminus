@@ -117,7 +117,12 @@ pub struct QueryTab {
     pub editor: Entity<EditorState>,
     focus_handle: FocusHandle,
     results: Vec<ResultView>,
+    /// Which result shows; one past the last, this run's messages or error
+    /// beside a result kept for its edits.
     active_result: usize,
+    /// The first result was kept from an earlier run: its edits wait to be
+    /// committed or discarded.
+    kept: bool,
     /// The right panel's view of the selected result row.
     inspector: Inspector,
     running: bool,
@@ -211,6 +216,7 @@ impl QueryTab {
             focus_handle: cx.focus_handle(),
             results: vec![],
             active_result: 0,
+            kept: false,
             inspector: Inspector::default(),
             running: false,
             status: None,
@@ -541,33 +547,6 @@ impl QueryTab {
     /// connection's safe mode allows: at once, after a confirmation or its
     /// password, or (read only) not at all for statements that write.
     fn run_sql(&mut self, sql: String, limit: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        // New rows take the place of a result with pending edits: those
-        // go, once agreed to.
-        let pending = self.data_changes(cx);
-        if pending > 0 {
-            let weak = cx.entity().downgrade();
-            window.open_alert_dialog(cx, move |alert, _, _| {
-                let (weak, sql) = (weak.clone(), sql.clone());
-                alert
-                    .confirm()
-                    .title("Discard changes?")
-                    .description(format!(
-                        "{} to the result will be lost when the query runs again.",
-                        count(pending, "pending change")
-                    ))
-                    .ok_text("Discard and Run")
-                    .on_ok(move |_, window, cx| {
-                        let sql = sql.clone();
-                        weak.update(cx, |tab, cx| {
-                            tab.take_changes(cx);
-                            tab.run_sql(sql, limit, window, cx);
-                        })
-                        .ok();
-                        true
-                    })
-            });
-            return;
-        }
         let dialect = self.db.dialect();
         let guard = Guard::new(&self.config);
         let writes = !tm_sql::is_read_only(&sql, dialect);
@@ -785,9 +764,20 @@ impl QueryTab {
             let cut = results.iter().any(|result| result.more);
             self.cut = sql.filter(|sql| cut && tm_sql::is_read_only(sql, dialect));
             self.messages = if results.is_empty() && self.failure.is_none() { messages } else { Vec::new() };
-            self.results = results;
-            self.active_result = 0;
-            if self.results.len() == 1 {
+            // A result with edits not yet committed stays, first, until
+            // they're committed or discarded: other queries can check them
+            // meanwhile. One result's edits at a time, so the new ones are
+            // read only till then.
+            let kept = match self.data_changes(cx) {
+                0 => None,
+                _ => self.results.iter().position(|r| r.edit.is_some()).map(|ix| self.results.remove(ix)),
+            };
+            self.kept = kept.is_some();
+            self.results = kept.into_iter().chain(results).collect();
+            // This run's first result; else (past the kept one) its
+            // messages or error.
+            self.active_result = self.kept as usize;
+            if !self.kept && self.results.len() == 1 {
                 self.find_editable(0, cx);
             }
         }
@@ -1439,15 +1429,28 @@ impl QueryTab {
         let failure = self.failure.as_ref().map(|failure| self.render_failure(failure, ai, cx));
         let hint = (self.failure.is_none() && self.results.is_empty() && self.messages.is_empty() && !self.running)
             .then(|| self.render_hint(cx));
-        let messages = (self.failure.is_none() && self.results.is_empty() && !self.messages.is_empty())
+        let messages = (self.failure.is_none() && self.active_grid().is_none() && !self.messages.is_empty())
             .then(|| self.render_messages(cx));
+        // Beside a result kept for its edits, a run that returned no rows
+        // has a tab of its own for what it said.
+        let said = match &self.failure {
+            Some(failure) => Some(failure.title.clone()),
+            None => (!self.messages.is_empty()).then(|| "Messages".into()),
+        };
+        let said = said.filter(|_| self.kept && self.results.len() == 1);
         let tabs = self
             .results
             .iter()
-            .map(|result| Tab::new().label(result.title.clone()));
+            .map(|result| match result.changes {
+                0 => result.title.clone(),
+                n => format!("{} · {} pending", result.title, count(n, "change")).into(),
+            })
+            .chain(said)
+            .map(|label| Tab::new().label(label))
+            .collect::<Vec<_>>();
         v_flex()
             .size_full()
-            .when(self.results.len() > 1, |d| {
+            .when(tabs.len() > 1, |d| {
                 d.child(
                     TabBar::new("results")
                         .underline()
