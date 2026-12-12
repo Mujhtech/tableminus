@@ -10,7 +10,7 @@
 use std::{
     collections::HashMap,
     io::Read as _,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr, TcpStream},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -204,6 +204,13 @@ impl Drop for Server {
         if let Some((far, thread)) = self.far.take() {
             far.unblock();
             thread.join().ok();
+            // tiny_http lets go of its port by connecting to its own
+            // address. With Tailscale turned off that address is gone,
+            // and the connection waits out TCP's timeout, over a minute:
+            // on a thread of its own, not on whoever stops the server (the
+            // app's main thread). `bind` wakes what it leaves listening.
+            // (Without a thread, it's dropped here, as before.)
+            thread::Builder::new().name("mcp-tailnet-stop".into()).spawn(move || drop(far)).ok();
         }
         self.http.unblock();
         if let Some(thread) = self.thread.take() {
@@ -417,6 +424,12 @@ fn bind(address: IpAddr, port: u16) -> Result<tiny_http::Server> {
                 let in_use = err.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse);
                 if !in_use || tries == 20 {
                     return Err(anyhow!("can't listen on {address} port {port}: {err}"));
+                }
+                // A server stopped while its address was gone (Tailscale
+                // off) still listens there, its accept thread waiting for
+                // one more connection before it lets go: this is it.
+                if tries == 0 && port != 0 {
+                    TcpStream::connect_timeout(&SocketAddr::new(address, port), Duration::from_millis(200)).ok();
                 }
                 tries += 1;
                 thread::sleep(Duration::from_millis(15));

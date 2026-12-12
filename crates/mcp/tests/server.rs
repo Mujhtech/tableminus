@@ -719,3 +719,55 @@ fn with_a_token_only_requests_carrying_it_get_in() {
     let (open, _) = start(false);
     initialize(open.port());
 }
+
+fn hello() -> Value {
+    json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "claude-code" } },
+    })
+}
+
+fn empty_host() -> Arc<TestHost> {
+    Arc::new(TestHost {
+        db: Arc::new(tm_driver_sqlite::Sqlite::in_memory().unwrap()),
+        allow: false,
+        asked: Mutex::default(),
+        events: Mutex::default(),
+        requests: Mutex::default(),
+        made: Mutex::default(),
+        dropped: Mutex::default(),
+        boards: Mutex::default(),
+    })
+}
+
+/// Stopped, the tailnet listener lets go on a thread of its own (with
+/// Tailscale off, its address is gone and that takes a minute), yet a
+/// server started at once on the same port listens there again.
+#[test]
+fn a_tailnet_server_starts_again_on_its_port_at_once() {
+    let (server, _) = start_on(false, Some(tailnet(|_| Ok("on homebox".into()))));
+    let port = server.port();
+    drop(server);
+    let again = Server::start_on(port, empty_host(), Some(tailnet(|_| Ok("on homebox".into()))), None)
+        .expect("both addresses free again");
+    assert_eq!(again.port(), port);
+    assert_eq!(post_far(port, None, &[], hello()).status, 200);
+    initialize(port);
+}
+
+/// A listener left on the tailnet address (its server stopped while
+/// Tailscale was off) lets go of the port only after one more connection:
+/// starting again makes that connection.
+#[test]
+fn a_listener_left_behind_is_woken_to_let_go() {
+    let left = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+    let port = left.local_addr().unwrap().port();
+    let waiting = std::thread::spawn(move || {
+        left.accept().ok();
+    });
+    let server = Server::start_on(port, empty_host(), Some(tailnet(|_| Ok("on homebox".into()))), None)
+        .expect("the port is let go");
+    waiting.join().unwrap();
+    assert_eq!(server.port(), port);
+    assert_eq!(post_far(port, None, &[], hello()).status, 200);
+}
