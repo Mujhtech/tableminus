@@ -1,0 +1,254 @@
+name: Release
+
+# Pushing a tag like v0.2.0 (scripts/release.sh makes one) builds
+# TableMinus for Apple Silicon and Intel and publishes both as a GitHub
+# release, a draft until every build is up. With the signing secrets set
+# (see the README's Release section) the app is signed with a Developer ID
+# and notarized; without them it's signed ad hoc, and the notes say how to
+# open it.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TAG: ${{ github.ref_name }}
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  draft:
+    name: Draft the release
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      NOTARIZED: ${{ secrets.MACOS_CERTIFICATE != '' && secrets.NOTARY_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag matches Cargo.toml
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::The tag $TAG doesn't match Cargo.toml's version, $version. Make releases with scripts/release.sh."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Write the notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          previous=$(git describe --tags --abbrev=0 --match 'v*' "$TAG^" 2>/dev/null || true)
+          {
+            if [ -z "$previous" ]; then
+              echo "The first release of TableMinus."
+              echo
+            else
+              # Conventional commits since the last release, by kind.
+              for kind in "feat:Features" "fix:Fixes" "perf:Performance"; do
+                type=${kind%%:*}
+                lines=$(git log --reverse --format=%s "$previous..$TAG" | sed -nE \
+                  -e "s/^$type\(([^)]+)\)!?: (.*)/- **\1:** \2/p" \
+                  -e "s/^$type!?: (.*)/- \1/p")
+                if [ -n "$lines" ]; then
+                  printf '## %s\n\n%s\n\n' "${kind#*:}" "$lines"
+                fi
+              done
+            fi
+            echo "## Download"
+            echo
+            echo "- Apple Silicon: \`TableMinus-$VERSION-apple-silicon.dmg\`"
+            echo "- Intel: \`TableMinus-$VERSION-intel.dmg\`"
+            echo
+            echo "Each also comes as a \`.zip\` of the app. \`SHA256SUMS.txt\` has their checksums."
+            if [ "$NOTARIZED" != true ]; then
+              echo
+              echo "## Opening it"
+              echo
+              echo "This build isn't notarized by Apple, so macOS stops it the first time it opens."
+              echo "Then open System Settings → Privacy & Security and click **Open Anyway**, or run:"
+              echo
+              echo '```sh'
+              echo "xattr -dr com.apple.quarantine /Applications/TableMinus.app"
+              echo '```'
+            fi
+            if [ -n "$previous" ]; then
+              echo
+              echo "**Full changelog:** https://github.com/$GITHUB_REPOSITORY/compare/$previous...$TAG"
+            fi
+          } > notes.md
+          cat notes.md
+
+      - name: Create the draft
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # A run again (after a failed build) updates the draft it made.
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != true ]; then
+              echo "::error::$TAG is already published."
+              exit 1
+            fi
+            gh release edit "$TAG" --title "TableMinus $VERSION" --notes-file notes.md
+          else
+            gh release create "$TAG" --draft --verify-tag --title "TableMinus $VERSION" --notes-file notes.md
+          fi
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: draft
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Apple Silicon
+            runner: macos-26
+            arch: apple-silicon
+          - name: Intel
+            runner: macos-26-intel
+            arch: intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    env:
+      VERSION: ${{ needs.draft.outputs.version }}
+      NAME: TableMinus-${{ needs.draft.outputs.version }}-${{ matrix.arch }}
+      MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+      NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+      NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          rustc --version
+          xcodebuild -version
+
+      - name: Import the signing certificate
+        if: env.MACOS_CERTIFICATE != ''
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(openssl rand -base64 24)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+          # Searched first, before the runner's own keychains.
+          read -r -a others <<< "$(security list-keychains -d user | tr -d '"' | xargs)"
+          security list-keychains -d user -s "$keychain" "${others[@]}"
+          identity=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .*\)"$/\1/p' | head -1)
+          if [ -z "$identity" ]; then
+            echo "::error::MACOS_CERTIFICATE holds no Developer ID Application identity."
+            exit 1
+          fi
+          echo "CODESIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Build the app
+        run: scripts/bundle.sh
+
+      - name: Package
+        run: |
+          app=dist/TableMinus.app
+          notarizing=false
+          if [ -n "${CODESIGN_IDENTITY:-}" ] && [ -n "$NOTARY_KEY" ]; then
+            notarizing=true
+            key="$RUNNER_TEMP/notary.p8"
+            printf '%s' "$NOTARY_KEY" | base64 --decode > "$key"
+          fi
+          notarize() {
+            local out="$RUNNER_TEMP/notary.json"
+            xcrun notarytool submit "$1" --key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" \
+              --wait --timeout 1h --output-format json > "$out" || true
+            cat "$out"
+            if [ "$(jq -r '.status // empty' "$out")" != Accepted ]; then
+              local id
+              id=$(jq -r '.id // empty' "$out")
+              if [ -n "$id" ]; then
+                xcrun notarytool log "$id" --key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" || true
+              fi
+              echo "::error::Apple didn't notarize $1."
+              exit 1
+            fi
+          }
+
+          if $notarizing; then
+            ditto -c -k --keepParent "$app" "$RUNNER_TEMP/submit.zip"
+            notarize "$RUNNER_TEMP/submit.zip"
+            xcrun stapler staple "$app"
+          fi
+          ditto -c -k --keepParent "$app" "dist/$NAME.zip"
+
+          # The disk image: the app, and Applications to drag it to.
+          staging="$RUNNER_TEMP/dmg"
+          rm -rf "$staging"
+          mkdir "$staging"
+          ditto "$app" "$staging/TableMinus.app"
+          ln -s /Applications "$staging/Applications"
+          # hdiutil now and then finds the device busy on hosted runners.
+          for attempt in 1 2 3; do
+            if hdiutil create -volname TableMinus -srcfolder "$staging" -format UDZO -ov "dist/$NAME.dmg"; then
+              break
+            elif [ "$attempt" = 3 ]; then
+              exit 1
+            fi
+            sleep 10
+          done
+          if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+            codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "dist/$NAME.dmg"
+          fi
+          if $notarizing; then
+            notarize "dist/$NAME.dmg"
+            xcrun stapler staple "dist/$NAME.dmg"
+            rm -f "$key"
+          fi
+
+      - name: Check the app
+        run: |
+          codesign --verify --deep --strict --verbose=2 dist/TableMinus.app
+          lipo -archs dist/TableMinus.app/Contents/MacOS/TableMinus
+          if [ -n "${CODESIGN_IDENTITY:-}" ] && [ -n "$NOTARY_KEY" ]; then
+            spctl --assess --type execute --verbose dist/TableMinus.app
+            xcrun stapler validate "dist/$NAME.dmg"
+          fi
+
+      - name: Upload to the release
+        run: gh release upload "$TAG" "dist/$NAME.dmg" "dist/$NAME.zip" --clobber
+
+      - name: Remove the signing keychain
+        if: always() && env.MACOS_CERTIFICATE != ''
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+
+  publish:
+    name: Publish the release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Add checksums, then publish
+        run: |
+          mkdir assets
+          cd assets
+          gh release download "$TAG" --pattern 'TableMinus-*'
+          sha256sum TableMinus-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --clobber
+          gh release edit "$TAG" --draft=false --latest
