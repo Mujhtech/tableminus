@@ -54,6 +54,24 @@ pub fn create_schema(d: Dialect, name: &str) -> Result<String, SchemaError> {
     }
 }
 
+/// Whether `d` renames a schema in place. SQL Server and DuckDB can't;
+/// BigQuery's datasets keep their names.
+pub fn renames_schemas(d: Dialect) -> bool {
+    matches!(d, Dialect::Postgres | Dialect::Snowflake)
+}
+
+/// The statement that renames schema `from` to `to`.
+pub fn rename_schema(d: Dialect, from: &str, to: &str) -> Result<String, SchemaError> {
+    check(to)?;
+    if to == from {
+        return refuse(format!("the schema is already called {to}"));
+    }
+    match renames_schemas(d) {
+        true => Ok(format!("ALTER SCHEMA {} RENAME TO {}", d.quote_ident(from), d.quote_ident(to))),
+        false => refuse("this engine can't rename a schema"),
+    }
+}
+
 /// Dropping a schema that holds anything fails: its tables go first.
 pub fn drop_schema(d: Dialect, name: &str) -> Result<String, SchemaError> {
     check(name)?;
@@ -77,5 +95,15 @@ mod tests {
         assert_eq!(drop_schema(Dialect::Postgres, "sales").unwrap(), "DROP SCHEMA \"sales\"");
         assert!(create_schema(Dialect::Mysql, "sales").is_err());
         assert!(create_database(Dialect::Postgres, " ").is_err());
+    }
+
+    #[test]
+    fn engines_rename_schemas() {
+        assert_eq!(rename_schema(Dialect::Postgres, "sales", "crm").unwrap(), "ALTER SCHEMA \"sales\" RENAME TO \"crm\"");
+        assert_eq!(rename_schema(Dialect::Snowflake, "SALES", "CRM").unwrap(), "ALTER SCHEMA \"SALES\" RENAME TO \"CRM\"");
+        assert!(rename_schema(Dialect::SqlServer, "sales", "crm").is_err());
+        assert!(rename_schema(Dialect::DuckDb, "sales", "crm").is_err());
+        assert!(rename_schema(Dialect::Postgres, "sales", "sales").is_err());
+        assert!(rename_schema(Dialect::Postgres, "sales", " ").is_err());
     }
 }

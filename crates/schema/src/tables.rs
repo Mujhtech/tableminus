@@ -1,4 +1,5 @@
-//! Tables renamed, and copied under a new name, with their rows or without.
+//! Tables renamed, moved to another schema, and copied under a new name,
+//! with their rows or without.
 
 use tm_core::{Dialect, TableInfo, TableKind};
 
@@ -39,6 +40,33 @@ pub fn rename_table(d: Dialect, table: &TableInfo, name: &str) -> Result<String,
         Dialect::Cassandra => return refuse("Cassandra can't rename a table"),
         Dialect::Redis => return refuse("Redis has no tables to rename"),
         _ => format!("ALTER TABLE {t} RENAME TO {to}"),
+    })
+}
+
+/// Whether `d` moves a table or view to another schema of its database.
+pub fn moves_to_schema(d: Dialect) -> bool {
+    matches!(d, Dialect::Postgres | Dialect::SqlServer | Dialect::Snowflake)
+}
+
+/// The statement that moves `table` (a table or a view) to `schema`, its
+/// rows, indexes and keys with it.
+pub fn move_to_schema(d: Dialect, table: &TableInfo, schema: &str) -> Result<String, SchemaError> {
+    if schema.trim().is_empty() {
+        return refuse("the schema needs a name");
+    }
+    if table.schema.as_deref() == Some(schema) {
+        return refuse(format!("{} is in {schema} already", table.name));
+    }
+    let t = d.qualified(table);
+    let to = TableInfo { schema: Some(schema.to_string()), ..table.clone() };
+    let kind = if table.kind == TableKind::View { "VIEW" } else { "TABLE" };
+    Ok(match d {
+        // PostgreSQL's ALTER TABLE takes views and materialized views too.
+        Dialect::Postgres => format!("ALTER TABLE {t} SET SCHEMA {}", d.quote_ident(schema)),
+        Dialect::SqlServer => format!("ALTER SCHEMA {} TRANSFER {t}", d.quote_ident(schema)),
+        // Snowflake moves by renaming into the other schema.
+        Dialect::Snowflake => format!("ALTER {kind} {t} RENAME TO {}", d.qualified(&to)),
+        _ => return refuse("this engine can't move a table to another schema"),
     })
 }
 
@@ -144,6 +172,28 @@ mod tests {
         assert_eq!(rename_table(Dialect::SqlServer, &orders, "sales").unwrap(), "EXEC sp_rename '[orders]', 'sales'");
         assert!(rename_table(Dialect::Postgres, &orders, "orders").is_err());
         assert!(rename_table(Dialect::Cassandra, &orders, "sales").is_err());
+    }
+
+    #[test]
+    fn engines_move_tables_and_views_to_another_schema() {
+        let orders = TableInfo { schema: Some("public".into()), ..TableInfo::new("orders") };
+        let totals = TableInfo { schema: Some("dbo".into()), kind: TableKind::View, ..TableInfo::new("totals") };
+        assert_eq!(
+            move_to_schema(Dialect::Postgres, &orders, "sales").unwrap(),
+            "ALTER TABLE \"public\".\"orders\" SET SCHEMA \"sales\""
+        );
+        assert_eq!(
+            move_to_schema(Dialect::SqlServer, &totals, "sales").unwrap(),
+            "ALTER SCHEMA [sales] TRANSFER [dbo].[totals]"
+        );
+        let snow = TableInfo { schema: Some("PUBLIC".into()), kind: TableKind::View, ..TableInfo::new("TOTALS") };
+        assert_eq!(
+            move_to_schema(Dialect::Snowflake, &snow, "SALES").unwrap(),
+            "ALTER VIEW \"PUBLIC\".\"TOTALS\" RENAME TO \"SALES\".\"TOTALS\""
+        );
+        assert!(move_to_schema(Dialect::Postgres, &orders, "public").is_err());
+        assert!(move_to_schema(Dialect::DuckDb, &orders, "sales").is_err());
+        assert!(move_to_schema(Dialect::Mysql, &orders, "sales").is_err());
     }
 
     #[test]

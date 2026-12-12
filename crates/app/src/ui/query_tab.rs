@@ -881,7 +881,12 @@ impl QueryTab {
 
     /// The table its result's edits go to.
     pub(super) fn edited_table(&self) -> Option<String> {
-        self.edited().and_then(|r| r.edit.as_ref()).map(|edit| edit.table.display_name())
+        self.edited_info().map(TableInfo::display_name)
+    }
+
+    /// The table its result's edits go to, as the sidebar lists it.
+    pub(super) fn edited_info(&self) -> Option<&TableInfo> {
+        self.edited().and_then(|r| r.edit.as_ref()).map(|edit| &edit.table)
     }
 
     pub(super) fn dialect(&self) -> Dialect {

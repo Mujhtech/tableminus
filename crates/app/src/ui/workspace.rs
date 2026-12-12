@@ -1493,6 +1493,10 @@ impl Workspace {
 
     /// Rename `table`, after showing the statement; a tab on it follows.
     fn rename_table(&mut self, table: TableInfo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_on(|t| *t == table, cx) > 0 {
+            let message = format!("Commit or discard the changes pending in {} before renaming it", table.display_name());
+            return window.push_toast(Toast::info(message), cx);
+        }
         let (weak, dialect) = (cx.entity().downgrade(), self.db.dialect());
         let initial = table.name.clone();
         let on_name = move |name: String, _, window: &mut Window, cx: &mut App| {
@@ -1514,6 +1518,107 @@ impl Workspace {
             }
         };
         name_dialog::open("Rename table", initial, "Rename…", None, on_name, window, cx);
+    }
+
+    /// Move `table` (or a view) to `schema`, after showing the statement;
+    /// a tab on it follows.
+    fn move_to_schema(&mut self, table: TableInfo, schema: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_on(|t| *t == table, cx) > 0 {
+            let message = format!("Commit or discard the changes pending in {} before moving it", table.display_name());
+            return window.push_toast(Toast::info(message), cx);
+        }
+        match tm_schema::move_to_schema(self.db.dialect(), &table, &schema) {
+            Ok(statement) => {
+                let title = format!("Move {} to {schema}?", table.display_name());
+                let moved = TableInfo { schema: Some(schema), ..table.clone() };
+                let done = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    this.retarget_tabs(|t| (*t == table).then(|| moved.clone()), window, cx);
+                };
+                self.run_table_change(title, "Move", vec![statement], done, window, cx);
+            }
+            Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
+        }
+    }
+
+    /// Rename the schema `schema`, after showing the statement; tabs on
+    /// its tables follow, and so does how it's folded in the sidebar.
+    fn rename_schema(&mut self, schema: String, window: &mut Window, cx: &mut Context<Self>) {
+        let unnamed = super::default_schema(self.db.dialect());
+        if self.pending_on(|t| t.schema.as_deref().unwrap_or(unnamed) == schema, cx) > 0 {
+            let message = format!("Commit or discard the changes pending in {schema} before renaming it");
+            return window.push_toast(Toast::info(message), cx);
+        }
+        let (weak, dialect) = (cx.entity().downgrade(), self.db.dialect());
+        let initial = schema.clone();
+        let on_name = move |name: String, _, window: &mut Window, cx: &mut App| {
+            match tm_schema::rename_schema(dialect, &schema, &name) {
+                Ok(statement) => {
+                    let (old, new) = (schema.clone(), name);
+                    let title = format!("Rename the schema {old}?");
+                    let done = move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        let inside = |t: &TableInfo| t.schema.as_deref().unwrap_or(unnamed) == old;
+                        let moved = |t: &TableInfo| inside(t).then(|| TableInfo { schema: Some(new.clone()), ..t.clone() });
+                        this.retarget_tabs(moved, window, cx);
+                        this.rename_folds(&old, &new, cx);
+                    };
+                    weak.update(cx, |this, cx| this.run_table_change(title, "Rename", vec![statement], done, window, cx))
+                        .ok();
+                }
+                Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
+            }
+        };
+        name_dialog::open("Rename Schema", initial, "Rename…", None, on_name, window, cx);
+    }
+
+    /// How many changes wait on tables `touched` picks: rows and structure
+    /// in their tabs (closed ones too), a query result's edits to them, and
+    /// marks to empty or drop them. Renamed or moved, a table would leave
+    /// them pointing at nothing.
+    fn pending_on(&self, touched: impl Fn(&TableInfo) -> bool, cx: &App) -> usize {
+        let in_tabs: usize = self
+            .tabs
+            .iter()
+            .chain(&self.closed)
+            .filter(|tab| match tab {
+                TabItem::Table(t) => touched(&t.read(cx).table),
+                TabItem::Query(q) => q.read(cx).edited_info().is_some_and(|t| touched(t)),
+                _ => false,
+            })
+            .map(|tab| tab.changes(cx))
+            .sum();
+        in_tabs + self.table_ops.read(cx).ops.iter().filter(|op| touched(&op.table)).count()
+    }
+
+    /// Tabs on tables now named otherwise (moved to another schema, or
+    /// their schema renamed) follow them, each where it was.
+    fn retarget_tabs(
+        &mut self,
+        moved: impl Fn(&TableInfo) -> Option<TableInfo>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let targets: Vec<(usize, TableInfo)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, tab)| match tab {
+                TabItem::Table(t) => moved(&t.read(cx).table).map(|to| (ix, to)),
+                _ => None,
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        for (ix, table) in targets {
+            let preview = matches!(&self.tabs[ix], TabItem::Table(t) if self.preview.as_ref() == Some(t));
+            let at = self.add_table_tab(table, ix == self.active, window, cx);
+            let tab = self.tabs.remove(at);
+            if let (true, TabItem::Table(t)) = (preview, &tab) {
+                self.preview = Some(t.clone());
+            }
+            self.tabs[ix] = tab;
+        }
+        self.activate(self.active, window, cx);
     }
 
     /// Copy `table` under a new name, its rows too if asked, then open it.
@@ -1665,7 +1770,10 @@ impl Workspace {
         diagram: bool,
         views: bool,
         marked: Option<bool>,
+        moves: Vec<String>,
         menu: gpui_kit::component::menu::PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<gpui_kit::component::menu::PopupMenu>,
     ) -> gpui_kit::component::menu::PopupMenu {
         let item = |label: &'static str, action: fn(&mut Self, TableInfo, &mut Window, &mut Context<Self>)| {
             let (weak, table) = (weak.clone(), table.clone());
@@ -1725,6 +1833,19 @@ impl Workspace {
                 .separator()
                 .item(item("Edit View…", |this, table, window, cx| this.edit_view(table, window, cx)))
                 .item(item("New View…", |this, table, window, cx| this.new_view(table, window, cx)));
+        }
+        // The database's other schemas.
+        if !moves.is_empty() {
+            let (weak, table) = (weak.clone(), table.clone());
+            menu = menu.submenu("Move to Schema", window, cx, move |menu, _, _| {
+                moves.iter().fold(menu, |menu, schema| {
+                    let (weak, table, schema) = (weak.clone(), table.clone(), schema.clone());
+                    menu.item(PopupMenuItem::new(schema.clone()).on_click(move |_, window, cx| {
+                        let (table, schema) = (table.clone(), schema.clone());
+                        weak.update(cx, |this, cx| this.move_to_schema(table, schema, window, cx)).ok();
+                    }))
+                })
+            });
         }
         menu.when(writable, |menu| {
             let label = match (marked, table.kind) {
@@ -3143,6 +3264,35 @@ impl Workspace {
         if !self.toggled.remove(key) {
             self.toggled.insert(key.to_string());
         }
+        self.save_folds(cx);
+    }
+
+    /// A renamed schema keeps its folds: open or folded as it was, and so
+    /// are its sections.
+    fn rename_folds(&mut self, old: &str, new: &str, cx: &mut Context<Self>) {
+        let (schema, sections) = (format!("schema:{old}"), format!("kind:{old}:"));
+        let renamed: Vec<String> = self
+            .toggled
+            .iter()
+            .filter(|key| **key == schema || key.starts_with(&sections))
+            .cloned()
+            .collect();
+        if renamed.is_empty() {
+            return;
+        }
+        for key in renamed {
+            self.toggled.remove(&key);
+            let key = match key.strip_prefix(&sections) {
+                Some(label) => format!("kind:{new}:{label}"),
+                None => format!("schema:{new}"),
+            };
+            self.toggled.insert(key);
+        }
+        self.save_folds(cx);
+    }
+
+    /// Remember the sidebar's folds for this database.
+    fn save_folds(&mut self, cx: &mut Context<Self>) {
         let store = AppState::store(cx);
         let place = UiState::place(self.config.id, self.config.current_database());
         let mut state = store.ui_state();
@@ -3212,12 +3362,19 @@ impl Workspace {
                     return row.into_any_element();
                 }
                 let (weak, schema) = (cx.entity().downgrade(), name.clone());
+                let renames = tm_schema::renames_schemas(self.db.dialect());
                 row.context_menu(move |menu, _, _| {
-                    let (new, drop) = (weak.clone(), weak.clone());
-                    let schema = schema.clone();
+                    let (new, rename, drop) = (weak.clone(), weak.clone(), weak.clone());
+                    let (renamed, schema) = (schema.clone(), schema.clone());
                     menu.item(PopupMenuItem::new("New Schema…").on_click(move |_, window, cx| {
                         new.update(cx, |this, cx| this.database_picker(window, cx)).ok();
                     }))
+                    .when(renames, |menu| {
+                        menu.item(PopupMenuItem::new("Rename Schema…").on_click(move |_, window, cx| {
+                            let schema = renamed.clone();
+                            rename.update(cx, |this, cx| this.rename_schema(schema, window, cx)).ok();
+                        }))
+                    })
                     .item(PopupMenuItem::new("Drop Schema…").on_click(move |_, window, cx| {
                         let schema = schema.clone();
                         drop.update(cx, |this, cx| this.drop_database(schema, true, window, cx)).ok();
@@ -3309,6 +3466,10 @@ impl Workspace {
         let diagram = table.kind == TableKind::Table && self.config.driver.has_foreign_keys();
         let views = writable && tm_schema::makes_views(self.db.dialect());
         let marked = self.table_ops.read(cx).pending(&table);
+        let moves: Vec<String> = match writable && tm_schema::moves_to_schema(self.db.dialect()) {
+            true => self.schemas.iter().filter(|s| table.schema.as_ref() != Some(*s)).cloned().collect(),
+            false => vec![],
+        };
         let (danger, warning) = (cx.theme().danger, cx.theme().warning);
         h_flex()
             .id(("table", ix))
@@ -3363,8 +3524,9 @@ impl Workspace {
                     this.preview_table(table.clone(), window, cx);
                 }
             }))
-            .context_menu(move |menu, _, _| {
-                Self::table_menu(weak.clone(), menu_table.clone(), editable, writable, diagram, views, marked, menu)
+            .context_menu(move |menu, window, cx| {
+                let (table, moves) = (menu_table.clone(), moves.clone());
+                Self::table_menu(weak.clone(), table, editable, writable, diagram, views, marked, moves, menu, window, cx)
             })
             .into_any_element()
     }
