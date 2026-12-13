@@ -33,7 +33,9 @@ servers, so these are in scope:
   headers so web pages can't reach it. Other machines reach it only over a
   Tailscale tailnet, when that is turned on. Getting past those checks, the
   optional token, or the approval of data changes (connections tagged
-  Production always ask) is in scope.
+  Production always ask) is in scope. So is feedback an agent drafts
+  (send_feedback) reaching GitHub without the user opening and submitting
+  it, or carrying more of a connection than its engine.
 - **Safe mode.** Running a write on a read-only or confirm-first connection
   without the confirmation it asks for.
 - **Untrusted files and data.** Connection imports, `.sql` files, CSV and JSON

@@ -1,5 +1,5 @@
-//! The tools agents call: what is saved, what is in it, running SQL, and
-//! metrics boards.
+//! The tools agents call: what is saved, what is in it, running SQL,
+//! metrics boards, and feedback for TableMinus's developers.
 //! Resource reads go through the same steps ([`perform`]), so the app
 //! sees them as calls too.
 
@@ -8,9 +8,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 use tm_core::{ConnectionConfig, Database, Driver, TableInfo, TableKind, Tag, Value as Cell, disposable};
 
-use crate::{Board, Call, DatabaseRequest, Event, Host, Metric, MetricChange, Outcome, Preview, http::State};
+use crate::{
+    Board, Call, DatabaseRequest, Event, Feedback, FeedbackKind, Host, Metric, MetricChange, Outcome, Preview,
+    feedback::TITLE_LIMIT, http::State,
+};
 
-const TOOLS: [&str; 10] = [
+const TOOLS: [&str; 11] = [
     "list_connections",
     "list_tables",
     "describe_table",
@@ -21,6 +24,7 @@ const TOOLS: [&str; 10] = [
     "add_metric",
     "update_metric",
     "remove_metric",
+    "send_feedback",
 ];
 /// Rows sent back when the agent doesn't say, and at most.
 const DEFAULT_ROWS: usize = 100;
@@ -257,6 +261,32 @@ pub(crate) fn list() -> Value {
                 "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false,
             },
         },
+        {
+            "name": "send_feedback",
+            "title": "Send feedback",
+            "description": "Report a bug in TableMinus, or ask for a feature, as an issue for its developers on \
+                GitHub. The user reads it in TableMinus first; if they allow it, the issue opens in their browser, \
+                filled in, and nothing is sent until they submit it there. Write it for the developers: what you \
+                did, what happened, what you expected, and how to make it happen again. Leave out passwords, \
+                hostnames, connection strings and the user's data. TableMinus adds its version and the system's.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["bug", "feature"], "description": "bug (the default) or feature." },
+                    "title": { "type": "string", "description": "The issue's title: one line." },
+                    "body": { "type": "string", "description": "The issue, in Markdown." },
+                    "connection": {
+                        "type": "string",
+                        "description": "The connection it's about, if any (from list_connections): only its engine is \
+                            added to the issue.",
+                    },
+                },
+                "required": ["title", "body"],
+            },
+            "annotations": {
+                "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true,
+            },
+        },
     ])
 }
 
@@ -308,6 +338,11 @@ pub(crate) fn perform(state: &State, session: &str, name: &str, args: &Value) ->
         // What it is and where it goes, as a comment above its SQL.
         "add_metric" => sql.map(|sql| format!("-- {}\n{sql}", metric_subject(args))),
         "update_metric" | "remove_metric" => config.and_then(|config| change_subject(host, config, name, args)),
+        // The title, then the issue.
+        "send_feedback" => text("title").map(|title| match text("body") {
+            Some(body) => format!("{}\n\n{}", issue_title(&title), body.trim()),
+            None => issue_title(&title),
+        }),
         _ => None,
     };
     let call = Call {
@@ -347,6 +382,10 @@ fn run(
     }
     if call.tool == "create_database" {
         return create_database(host, call, connections, config, args);
+    }
+    // About a connection or not.
+    if call.tool == "send_feedback" {
+        return send_feedback(host, call, connections, config, args);
     }
     let config = match (&call.connection, config) {
         (None, _) => return Err("Name a connection; list_connections gives them.".into()),
@@ -395,6 +434,44 @@ fn run(
         "read_schema" => read_schema(&*db, config),
         _ => run_query(&*db, call.subject.as_deref().unwrap_or_default(), args),
     }
+}
+
+/// Draft an issue for TableMinus's developers, for the user to read here
+/// and submit on GitHub.
+fn send_feedback(
+    host: &dyn Host,
+    call: &Call,
+    connections: &[ConnectionConfig],
+    config: Option<&ConnectionConfig>,
+    args: &Value,
+) -> Result<Answer, String> {
+    let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim).unwrap_or_default();
+    let (title, body) = (issue_title(text("title")), text("body"));
+    if title.is_empty() || body.is_empty() {
+        return Err("Give the issue a title and a body.".into());
+    }
+    let kind = match text("kind") {
+        "" => FeedbackKind::Bug,
+        kind => FeedbackKind::parse(kind).ok_or_else(|| format!("kind is bug or feature, not \"{kind}\"."))?,
+    };
+    if let (Some(name), None) = (&call.connection, config) {
+        return Err(format!("No connection is named \"{name}\". Saved: {}.", names(connections)));
+    }
+    let feedback = Feedback { kind, title, body: body.into(), engine: config.map(|c| c.driver) };
+    let url = host.send_feedback(call, &feedback)?;
+    Ok(Answer {
+        payload: json!({
+            "opened": url,
+            "note": "The issue is open in the user's browser, filled in. It's sent only if they submit it there.",
+        }),
+        summary: "Opened on GitHub".into(),
+        preview: None,
+    })
+}
+
+/// An issue's title as written: its first line, cut short.
+fn issue_title(text: &str) -> String {
+    text.trim().lines().next().unwrap_or_default().trim().chars().take(TITLE_LIMIT).collect()
 }
 
 /// Make a disposable database, starting with `from`'s tables when the

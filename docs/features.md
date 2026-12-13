@@ -164,7 +164,11 @@ system names it, a few of which differ there.
   and an open board shows it at once; list_boards reads what is there, and
   update_metric and remove_metric change or remove a metric by its id. A
   metric you made or changed yourself changes only when you allow it, each
-  time.
+  time. An agent that finds a bug in TableMinus, or misses a feature, can
+  draft an issue for its developers (send_feedback): you read it in Agent
+  Activity, and Open on GitHub opens it in your browser, filled in, with
+  TableMinus's version, the system's and the engine it is about (nothing
+  else of the connection). Nothing is sent until you submit it there.
   Agents can also read the connections, a connection's schema and a table's
   structure as `tableminus://` resources, and pick prompts that set them to
   work (explore_database, answer_question, optimize_query,

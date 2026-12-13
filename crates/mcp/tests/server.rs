@@ -9,7 +9,9 @@ use std::{
 use anyhow::Result;
 use serde_json::{Value, json};
 use tm_core::{ConnectionConfig, Database, Driver, disposable};
-use tm_mcp::{Board, Call, DatabaseRequest, Event, Host, Metric, MetricChange, Placed, Server, Tailnet};
+use tm_mcp::{
+    Board, Call, DatabaseRequest, Event, Feedback, FeedbackKind, Host, Metric, MetricChange, Placed, Server, Tailnet,
+};
 
 struct TestHost {
     db: Arc<dyn Database>,
@@ -22,6 +24,8 @@ struct TestHost {
     dropped: Mutex<Vec<u64>>,
     /// Shop's metrics boards.
     boards: Mutex<Vec<Board>>,
+    /// Issues drafted for TableMinus's developers.
+    feedback: Mutex<Vec<Feedback>>,
 }
 
 impl Host for TestHost {
@@ -113,6 +117,14 @@ impl Host for TestHost {
         }
         Ok(())
     }
+
+    fn send_feedback(&self, _: &Call, feedback: &Feedback) -> Result<String, String> {
+        if !self.allow {
+            return Err("The user declined.".into());
+        }
+        self.feedback.lock().unwrap().push(feedback.clone());
+        Ok(feedback.issue_url("TableMinus 0.1.0"))
+    }
 }
 
 fn start(allow: bool) -> (Server, Arc<TestHost>) {
@@ -136,6 +148,7 @@ fn start_with(allow: bool, tailnet: Option<Tailnet>, token: Option<&str>) -> (Se
         made: Mutex::default(),
         dropped: Mutex::default(),
         boards: Mutex::default(),
+        feedback: Mutex::default(),
     });
     (Server::start_on(0, host.clone(), tailnet, token.map(String::from)).unwrap(), host)
 }
@@ -249,7 +262,8 @@ fn an_agent_reads_a_database() {
         "list_boards",
         "add_metric",
         "update_metric",
-        "remove_metric"
+        "remove_metric",
+        "send_feedback"
     ]);
 
     let (text, _) = call(port, &session, "list_connections", json!({}));
@@ -351,6 +365,57 @@ fn resources_prompts_and_completions() {
         json!({ "ref": { "type": "ref/prompt", "name": "explore_database" }, "argument": { "name": "connection", "value": "sh" } }),
     );
     assert_eq!(complete["result"]["completion"]["values"], json!(["Shop"]));
+}
+
+#[test]
+fn agents_draft_feedback_for_the_user_to_submit() {
+    let (server, host) = start(true);
+    let port = server.port();
+    let session = initialize(port);
+    let issue = json!({ "title": " Dates sort as text\nmore ", "body": "Sorting by created_at puts 10 before 9.", "connection": "shop" });
+    let (text, error) = call(port, &session, "send_feedback", issue);
+    assert!(!error, "{text}");
+    let answer: Value = serde_json::from_str(&text).unwrap();
+    let opened = answer["opened"].as_str().unwrap();
+    assert!(opened.starts_with("https://github.com/Mujhtech/tableminus/issues/new?labels=bug&title=Dates%20sort%20as%20text&body="), "{opened}");
+    // Of the connection, only its engine goes with it.
+    let drafted = Feedback {
+        kind: FeedbackKind::Bug,
+        title: "Dates sort as text".into(),
+        body: "Sorting by created_at puts 10 before 9.".into(),
+        engine: Some(Driver::Sqlite),
+    };
+    assert_eq!(*host.feedback.lock().unwrap(), [drafted]);
+    // The user is shown the title, then the issue.
+    let events = host.events.lock().unwrap().clone();
+    let started = events.iter().find_map(|e| match e {
+        Event::Started(call) if call.tool == "send_feedback" => Some(call.clone()),
+        _ => None,
+    });
+    let started = started.unwrap();
+    assert_eq!(started.subject.as_deref(), Some("Dates sort as text\n\nSorting by created_at puts 10 before 9."));
+    assert_eq!((started.connection.as_deref(), started.changes), (Some("Shop"), false));
+
+    let feature = json!({ "kind": "feature", "title": "Export to Parquet", "body": "Please." });
+    let (text, error) = call(port, &session, "send_feedback", feature);
+    assert!(!error && text.contains("labels=enhancement"), "{text}");
+    assert_eq!(host.feedback.lock().unwrap()[1].engine, None);
+
+    for (args, said) in [
+        (json!({ "title": "x", "body": " " }), "Give the issue a title and a body."),
+        (json!({ "title": "x", "body": "y", "kind": "question" }), "kind is bug or feature, not \"question\"."),
+        (json!({ "title": "x", "body": "y", "connection": "Nope" }), "No connection is named \"Nope\". Saved: \"Shop\"."),
+    ] {
+        assert_eq!(call(port, &session, "send_feedback", args), (said.to_string(), true));
+    }
+    assert_eq!(host.feedback.lock().unwrap().len(), 2);
+
+    // Declined, nothing opens.
+    let (server, host) = start(false);
+    let session = initialize(server.port());
+    let (text, error) = call(server.port(), &session, "send_feedback", json!({ "title": "x", "body": "y" }));
+    assert_eq!((text.as_str(), error), ("The user declined.", true));
+    assert!(host.feedback.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -595,6 +660,7 @@ fn stopping_frees_the_port() {
         made: Mutex::default(),
         dropped: Mutex::default(),
         boards: Mutex::default(),
+        feedback: Mutex::default(),
     });
     let again = Server::start(port, host).expect("the port is free again");
     assert_eq!(again.port(), port);
@@ -737,6 +803,7 @@ fn empty_host() -> Arc<TestHost> {
         made: Mutex::default(),
         dropped: Mutex::default(),
         boards: Mutex::default(),
+        feedback: Mutex::default(),
     })
 }
 

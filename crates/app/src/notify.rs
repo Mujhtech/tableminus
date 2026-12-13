@@ -79,9 +79,10 @@ pub fn agent_asks(call: &tm_mcp::Call, agent: &str, cx: &mut App) {
         return;
     }
     let (title, body) = asked(call, agent);
-    // A metric only reads, Production or not.
-    let board = matches!(call.tool.as_str(), "add_metric" | "update_metric" | "remove_metric");
-    let actions = if (call.tag.is_guarded() && !board) || call.elsewhere.is_some() {
+    // A metric only reads, and feedback only opens the browser, Production
+    // or not.
+    let harmless = matches!(call.tool.as_str(), "add_metric" | "update_metric" | "remove_metric" | "send_feedback");
+    let actions = if (call.tag.is_guarded() && !harmless) || call.elsewhere.is_some() {
         Vec::new()
     } else {
         vec![
@@ -107,6 +108,11 @@ fn asked(call: &tm_mcp::Call, agent: &str) -> (String, String) {
         // it is.
         "create_database" => (format!("{agent} asks for a disposable database"), one_line(subject, 200)),
         "drop_database" => (format!("{agent} asks to remove {connection}"), "Its data goes with it".into()),
+        // The issue's title; Allow opens it on GitHub, where it's submitted.
+        "send_feedback" => {
+            let title = subject.lines().next().unwrap_or_default();
+            (format!("{agent} asks to send feedback to TableMinus's developers"), one_line(title, 200))
+        }
         // What it is and where, then its SQL; for a change or removal,
         // what happens to which.
         "add_metric" | "update_metric" | "remove_metric" => {
@@ -159,6 +165,9 @@ mod tests {
         let removal = call("remove_metric", "-- Remove your bar chart \"Sales\" from Board 1\nSELECT day, sum(total) FROM orders");
         let told = ("Claude asks to remove a metric from the boards of Shop".into(), "Remove your bar chart \"Sales\" from Board 1".into());
         assert_eq!(asked(&removal, "Claude"), told);
+        let feedback = call("send_feedback", "Sorting by a date sorts as text\n\nIn a table tab, …");
+        let told = ("Claude asks to send feedback to TableMinus's developers".into(), "Sorting by a date sorts as text".into());
+        assert_eq!(asked(&feedback, "Claude"), told);
     }
 
     #[test]

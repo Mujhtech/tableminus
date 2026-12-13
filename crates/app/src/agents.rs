@@ -456,6 +456,17 @@ impl tm_mcp::Host for AppHost {
         }
     }
 
+    fn send_feedback(&self, call: &Call, feedback: &tm_mcp::Feedback) -> Result<String, String> {
+        // What opens in the browser is the user's to look at first, each
+        // time; nothing is sent until they submit it there.
+        self.ask_user(call, false)?;
+        let agent = self.agents.lock().unwrap().get(&call.session).cloned().unwrap_or_else(|| "an agent".into());
+        let url = feedback.issue_url(&feedback_about(&agent, feedback.engine));
+        let opened = url.clone();
+        self.on_app(move |cx| cx.open_url(&opened))?;
+        Ok(url)
+    }
+
     fn drop_database(&self, call: &Call, config: &ConnectionConfig) -> Result<(), String> {
         if matches!(*self.changes.lock().unwrap(), AgentChanges::Never) {
             return Err(READ_ONLY.into());
@@ -733,6 +744,41 @@ pub fn activity(cx: &App) -> Entity<Activity> {
     cx.global::<Agents>().activity.clone()
 }
 
+/// What an issue an agent drafts says under its body: this TableMinus, the
+/// system, the engine it's about and who drafted it. Nothing of the
+/// connection's but its engine.
+fn feedback_about(agent: &str, engine: Option<tm_core::Driver>) -> String {
+    let mut about = vec![format!("TableMinus {}", env!("CARGO_PKG_VERSION")), system()];
+    about.extend(engine.map(|engine| engine.label().to_string()));
+    format!("{}\nDrafted by {agent}, through TableMinus's agent tools.", about.join(" · "))
+}
+
+/// The system's name, version and processor, as `macOS 15.2 (aarch64)`.
+fn system() -> String {
+    #[cfg(target_os = "macos")]
+    let name = std::process::Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|version| format!("macOS {}", version.trim()))
+        .unwrap_or_else(|| "macOS".into());
+    #[cfg(target_os = "linux")]
+    let name = std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|text| {
+            let line = text.lines().find_map(|line| line.strip_prefix("PRETTY_NAME="))?;
+            Some(line.trim_matches('"').to_string())
+        })
+        .unwrap_or_else(|| "Linux".into());
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let name = match std::env::consts::OS {
+        "windows" => "Windows".to_string(),
+        os => os.to_string(),
+    };
+    format!("{name} ({})", std::env::consts::ARCH)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,6 +795,18 @@ mod tests {
             changes,
             elsewhere: None,
         }
+    }
+
+    #[test]
+    fn feedback_says_what_it_ran_on_and_who_drafted_it() {
+        let about = feedback_about("Claude Code", Some(tm_core::Driver::Postgres));
+        let (first, second) = about.split_once('\n').unwrap();
+        assert!(first.starts_with(&format!("TableMinus {} · ", env!("CARGO_PKG_VERSION"))), "{first}");
+        assert!(first.ends_with(&format!("({}) · PostgreSQL", std::env::consts::ARCH)), "{first}");
+        #[cfg(target_os = "macos")]
+        assert!(first.contains(" · macOS "), "{first}");
+        assert_eq!(second, "Drafted by Claude Code, through TableMinus's agent tools.");
+        assert!(!feedback_about("Cursor", None).contains("PostgreSQL"));
     }
 
     #[test]

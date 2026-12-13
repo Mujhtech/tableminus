@@ -36,7 +36,8 @@ Call list_connections first, then list_tables and describe_table to learn a sche
 SQL in that connection's dialect (add a LIMIT to big reads). A connection's whole schema, a line per table, \
 is also the resource tableminus://connection/{name}/schema. add_metric puts a query on one of the connection's \
 metrics boards, as a table, a figure or a chart, for the user to watch; update_metric and remove_metric change \
-or remove one by its id. The user sees each call in TableMinus. \
+or remove one by its id. To report a bug in TableMinus or ask for a feature, send_feedback drafts an issue \
+for its developers, which the user reads and submits. The user sees each call in TableMinus. \
 Statements that change data run only if the user allows it there; if one is declined, don't retry it.";
 
 /// How long who is at a tailnet address is remembered: let in, and not.

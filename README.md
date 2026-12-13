@@ -35,7 +35,8 @@
 - **AI assistant** that sees your schema, never your rows (Anthropic, OpenAI,
   Gemini, Ollama and others).
 - **Agents over MCP**: Claude Code, Cursor and VS Code use your connections
-  without seeing a password, and changes wait for your approval.
+  without seeing a password, and changes wait for your approval. They can
+  draft a bug report for you to submit, too.
 - **Disposable databases**: PostgreSQL, MySQL or Redis in Docker for an hour
   to a week, empty or with a saved connection's tables, removed when time is
   up. Agents can ask for one too.

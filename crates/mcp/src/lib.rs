@@ -1,7 +1,8 @@
 //! A local [MCP](https://modelcontextprotocol.io) server: agents on this
 //! machine (Claude Code, Cursor, Codex, …) list the user's connections,
 //! read their schemas, run SQL and put metrics on their boards through
-//! TableMinus, which keeps the passwords to itself.
+//! TableMinus, which keeps the passwords to itself. They can draft an issue
+//! for TableMinus's developers too, which the user reads and submits.
 //!
 //! Beside its tools it offers resources (the connections, a connection's
 //! schema, a table's structure), prompts (tasks such as exploring a
@@ -19,6 +20,7 @@
 //! sender is looked up and let in only as the app says, and pages never.
 
 pub mod clients;
+mod feedback;
 mod http;
 pub mod tailnet;
 mod prompts;
@@ -30,6 +32,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Result;
 use tm_core::{ConnectionConfig, Database, Driver, Tag};
 
+pub use feedback::{Feedback, FeedbackKind, NEW_ISSUE};
 pub use http::{Server, Tailnet, new_token};
 
 /// The protocol versions the server speaks, newest first.
@@ -88,6 +91,14 @@ pub trait Host: Send + Sync + 'static {
     fn remove_metric(&self, call: &Call, config: &ConnectionConfig, id: &str) -> Result<(), String> {
         let _ = (call, config, id);
         Err("This TableMinus doesn't keep metrics boards.".into())
+    }
+
+    /// Show the user `feedback` for TableMinus's developers and, once they
+    /// allow it, open it in their browser as a GitHub issue, filled in, for
+    /// them to submit there. Gives the link opened.
+    fn send_feedback(&self, call: &Call, feedback: &Feedback) -> Result<String, String> {
+        let _ = (call, feedback);
+        Err("This TableMinus doesn't send feedback.".into())
     }
 }
 

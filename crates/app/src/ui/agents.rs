@@ -458,8 +458,10 @@ impl AgentsView {
         let theme = cx.theme();
         let id = entry.call.id;
         let metric = matches!(entry.call.tool.as_str(), "add_metric" | "update_metric" | "remove_metric");
-        // A metric only reads, Production or not.
-        let production = entry.call.tag.is_guarded() && !metric;
+        let feedback = entry.call.tool == "send_feedback";
+        // A metric only reads, Production or not, and feedback only opens
+        // the browser.
+        let production = entry.call.tag.is_guarded() && !metric && !feedback;
         let for_session = matches!(entry.state, CallState::Asking { for_session: true, .. });
         let connection = entry.call.connection.clone().unwrap_or_default();
         let (wants, place) = match entry.call.tool.as_str() {
@@ -469,6 +471,7 @@ impl AgentsView {
             "add_metric" => ("wants to add to a metrics board", "of"),
             "update_metric" => ("wants to change a metric on the boards", "of"),
             "remove_metric" => ("wants to remove a metric from the boards", "of"),
+            "send_feedback" => ("wants to send feedback", "about"),
             _ => ("wants to change data", "on"),
         };
         let session_tip = match metric {
@@ -495,7 +498,8 @@ impl AgentsView {
                         let place = (!place.is_empty()).then(|| div().text_color(theme.muted_foreground).child(place));
                         this.children(place).child(connection_label(&entry.call, cx))
                     })
-                    .when_some(super::workspace::tag_color(entry.call.tag, cx), |this, color| {
+                    // Feedback doesn't touch the connection it's about.
+                    .when_some(super::workspace::tag_color(entry.call.tag, cx).filter(|_| !feedback), |this, color| {
                         this.child(super::connections::tag_chip(entry.call.tag.label(), color))
                     }),
             )
@@ -528,6 +532,7 @@ impl AgentsView {
                                     "add_metric" => "It's added only if you allow it.",
                                     "update_metric" => "It changes only if you allow it.",
                                     "remove_metric" => "It's removed only if you allow it.",
+                                    "send_feedback" => "Nothing is sent until you submit it on GitHub.",
                                     _ => "It runs only if you allow it.",
                                 }
                             )),
@@ -553,7 +558,11 @@ impl AgentsView {
                         Button::new(("ask-allow", id as usize))
                             .small()
                             .map(|b| if production { b.danger() } else { b.primary() })
-                            .label(if production { "Allow on Production" } else { "Allow" })
+                            .label(match (production, feedback) {
+                                (true, _) => "Allow on Production",
+                                (_, true) => "Open on GitHub",
+                                _ => "Allow",
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| this.answer(id, Reply::Allow, cx))),
                     ),
             )
@@ -621,6 +630,7 @@ impl AgentsView {
         let theme = cx.theme();
         let (tool, _) = tool_name(&entry.call.tool);
         let subject = entry.call.subject.clone().unwrap_or_default();
+        let copied = if entry.call.tool == "send_feedback" { "the issue" } else { "the SQL" };
         let outcome = match &entry.state {
             CallState::Done(outcome) => Some(outcome),
             _ => None,
@@ -656,7 +666,7 @@ impl AgentsView {
                                 .xsmall()
                                 .icon(IconName::Copy)
                                 .tooltip("Copy")
-                                .on_click(cx.listener(move |this, _, window, cx| this.copy(text.clone(), "the SQL", window, cx))),
+                                .on_click(cx.listener(move |this, _, window, cx| this.copy(text.clone(), copied, window, cx))),
                         )
                     })
                     .child(
@@ -944,6 +954,7 @@ fn tool_name(tool: &str) -> (&'static str, IconName) {
         "add_metric" => ("Add metric", IconName::ChartColumn),
         "update_metric" => ("Change metric", IconName::Pencil),
         "remove_metric" => ("Remove metric", IconName::Trash),
+        "send_feedback" => ("Feedback", IconName::Send),
         _ => ("Tool", IconName::Bot),
     }
 }
