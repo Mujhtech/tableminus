@@ -1407,11 +1407,18 @@ impl QueryTab {
     }
 
     fn render_hint(&self, cx: &App) -> impl IntoElement {
-        // Keys in a column of their own, so the words line up.
+        // Keys in a column of their own, so the words line up: ⌘ on macOS,
+        // Ctrl elsewhere (`secondary-`).
+        let os = cx.platform_info().os;
         let line = |keys: &'static str, text: &'static str| {
             h_flex()
                 .gap_2()
-                .child(h_flex().w(px(48.)).justify_end().child(Kbd::new(Keystroke::parse(keys).expect("a keystroke"))))
+                .child(
+                    h_flex()
+                        .w(px(48.))
+                        .justify_end()
+                        .child(Kbd::new(Keystroke::parse_with_os(keys, os).expect("a keystroke"))),
+                )
                 .child(text)
         };
         v_flex()
@@ -1423,8 +1430,8 @@ impl QueryTab {
             .child(
                 v_flex()
                     .gap_2()
-                    .child(line("cmd-enter", "runs the statement under the cursor"))
-                    .child(line("cmd-shift-enter", "runs every statement")),
+                    .child(line("secondary-enter", "runs the statement under the cursor"))
+                    .child(line("secondary-shift-enter", "runs every statement")),
             )
     }
 

@@ -37,6 +37,7 @@ mod query_tab;
 mod sessions;
 pub mod settings;
 mod sql_dialog;
+pub mod system;
 mod toast;
 mod users;
 mod structure_view;
@@ -44,7 +45,7 @@ mod table_tab;
 mod workspace;
 
 use gpui_kit::{
-    component::{ActiveTheme as _, WindowExt as _},
+    component::{ActiveTheme as _, WindowExt as _, h_flex},
     prelude::FluentBuilder as _,
     *,
 };
@@ -291,6 +292,12 @@ pub struct AppView {
     asking: bool,
     /// Told to close all the same: it does, without asking again.
     close_anyway: bool,
+    /// The menus, in the window: on Linux and Windows, which have no menu
+    /// bar of the system's to put them in.
+    menu_bar: Option<Entity<gpui_kit::component::menu::AppMenuBar>>,
+    /// The menu bar's bare part moves the window where the app draws its
+    /// frame.
+    drag: chrome::WindowDrag,
 }
 
 impl AppView {
@@ -333,6 +340,8 @@ impl AppView {
             }),
             asking: false,
             close_anyway: false,
+            menu_bar: (!system::MAC).then(|| gpui_kit::component::menu::AppMenuBar::new(cx)),
+            drag: chrome::WindowDrag::default(),
         };
         let view = this.show_connections(window, cx);
         if let Some(path) = std::env::args().nth(1).filter(|_| first) {
@@ -762,6 +771,13 @@ impl AppView {
     /// Whether the window may close now: with changes pending, not before
     /// it has asked, and been told to.
     fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // On Linux and Windows closing the last window quits, as apps do
+        // there: as quitting, it keeps the window's connections to open
+        // again, and asks about any changes pending.
+        if !system::MAC && !self.close_anyway && views().len() <= 1 {
+            quit(cx);
+            return false;
+        }
         let pending = self.pending(cx);
         if self.close_anyway || pending.is_empty() {
             return true;
@@ -931,11 +947,55 @@ impl AppView {
     }
 }
 
+impl AppView {
+    /// The menus, on Linux and Windows; where the app draws the window's
+    /// frame, its buttons too, and a bare stretch to move it by.
+    fn render_menu_bar(
+        &self,
+        menu_bar: Entity<gpui_kit::component::menu::AppMenuBar>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        // The close button asks as the desktop's would.
+        let weak = cx.weak_entity();
+        let close: std::rc::Rc<dyn Fn(&mut Window, &mut App)> = std::rc::Rc::new(move |window, cx| {
+            weak.update(cx, |this, cx| {
+                if this.should_close(window, cx) {
+                    window.remove_window();
+                }
+            })
+            .ok();
+        });
+        self.drag
+            .area(
+                h_flex()
+                    .id("menu-bar")
+                    .h(px(chrome::MENU_BAR_HEIGHT))
+                    .flex_shrink_0()
+                    .pl_1()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().title_bar),
+            )
+            .child(div().flex_1().min_w_0().h_full().child(menu_bar))
+            .child(chrome::window_buttons(Some(close), window, cx))
+    }
+}
+
+/// The menus changed (a shortcut in them, say): each window's menu bar
+/// shows them again.
+pub fn reload_menus(cx: &mut App) {
+    for (_, view) in views() {
+        if let Some(bar) = view.read(cx).menu_bar.clone() {
+            bar.update(cx, |bar, cx| bar.reload(cx));
+        }
+    }
+}
+
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let body = div()
             .relative()
-            .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(|this, _: &actions::OpenConnection, window, cx| this.open_another(window, cx)))
@@ -946,7 +1006,17 @@ impl Render for AppView {
                 (None, Some(session)) => d.child(session.workspace.clone()),
                 (None, None) => d,
             })
-            .children(toast::layer(window, cx))
+            .children(toast::layer(window, cx));
+        match self.menu_bar.clone() {
+            None => body.size_full().into_any_element(),
+            Some(bar) => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(self.render_menu_bar(bar, window, cx))
+                .child(body.w_full().flex_1().min_h_0())
+                .into_any_element(),
+        }
     }
 }
 

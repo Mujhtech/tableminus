@@ -291,7 +291,7 @@ impl Items {
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(div().font_semibold().child(format!("{} {}", self.kind.to_uppercase(), self.row + 1)))
-                .when(!self.inputs.is_empty(), |d| d.child("Applies on leaving a field · ⌘↩"))
+                .when(!self.inputs.is_empty(), |d| d.child(super::system::pick("Applies on leaving a field · ⌘↩", "Applies on leaving a field · Ctrl+Enter")))
                 .into_any_element(),
             Some(col) => self.field(col, window, cx),
         };

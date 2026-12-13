@@ -496,7 +496,10 @@ impl AssistantPanel {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Pick a provider in Preferences → AI: a cloud API with your key, or a model on this Mac."),
+                    .child(format!(
+                        "Pick a provider in Preferences → AI: a cloud API with your key, or a model on {}.",
+                        super::system::this_machine()
+                    )),
             )
             .child(
                 Button::new("assistant-setup")
@@ -788,7 +791,7 @@ impl Render for AssistantPanel {
                                 .flex_1()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(if streaming { "Answering…" } else { "↩ to send, ⇧↩ for a new line" }),
+                                .child(if streaming { "Answering…" } else { super::system::pick("↩ to send, ⇧↩ for a new line", "Enter to send, Shift+Enter for a new line") }),
                         )
                         .child(if streaming {
                             Button::new("assistant-stop")

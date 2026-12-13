@@ -221,16 +221,12 @@ pub fn save_to(source: Rc<ExportSource>, format: Format, all: bool, path: PathBu
 }
 
 pub fn dirs_downloads() -> PathBuf {
-    std::env::var("HOME")
-        .map(|home| PathBuf::from(home).join("Downloads"))
-        .unwrap_or_else(|_| PathBuf::from("."))
+    std::env::home_dir().map(|home| home.join("Downloads")).unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Where `.sql` files are suggested to go.
 pub fn dirs_documents() -> PathBuf {
-    std::env::var("HOME")
-        .map(|home| PathBuf::from(home).join("Documents"))
-        .unwrap_or_else(|_| PathBuf::from("."))
+    std::env::home_dir().map(|home| home.join("Documents")).unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// What each format is for, under its name.

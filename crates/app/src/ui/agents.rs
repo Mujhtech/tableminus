@@ -107,19 +107,22 @@ impl AgentsView {
 impl Render for AgentsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = AppState::settings(cx).agents;
+        let buttons = super::chrome::window_buttons(None, window, cx);
         let theme = cx.theme();
         let title_bar = self.drag.area(
             h_flex()
                 .id("agents-bar")
                 .h(px(super::chrome::BAR_HEIGHT))
                 .flex_shrink_0()
+                .relative()
                 .justify_center()
                 .border_b_1()
                 .border_color(theme.border)
                 .bg(theme.title_bar)
                 .text_sm()
                 .font_semibold()
-                .child("Agent Activity"),
+                .child("Agent Activity")
+                .child(div().absolute().top_0().right_0().h_full().child(buttons)),
         );
         let activity = self.activity.read(cx);
         let body = if !settings.enabled {
@@ -228,7 +231,7 @@ impl AgentsView {
                 Switch::new("agents-on")
                     .small()
                     .checked(settings.enabled)
-                    .tooltip("Let agents on this Mac connect")
+                    .tooltip(format!("Let agents on {} connect", super::system::this_machine()))
                     .on_click(cx.listener(|this, on: &bool, window, cx| this.save(|s| s.enabled = *on, window, cx))),
             )
     }
@@ -250,11 +253,12 @@ impl AgentsView {
                     .text_center()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(
-                        "Agents on this Mac, such as Claude Code and Cursor, connect to TableMinus over MCP to list \
+                    .child(format!(
+                        "Agents on {}, such as Claude Code and Cursor, connect to TableMinus over MCP to list \
                          your connections, read schemas, run SQL and put metrics on your boards. Passwords stay \
                          here, and you watch every call in this window.",
-                    ),
+                        super::system::this_machine()
+                    )),
             )
             .child(
                 Button::new("agents-turn-on")
@@ -859,10 +863,11 @@ fn render_help(
             v_flex()
                 .gap_1()
                 .child(div().text_base().font_semibold().child("Connect an agent"))
-                .child(div().text_sm().text_color(theme.muted_foreground).child(
-                    "TableMinus serves MCP over HTTP on this Mac only. Add it to an agent, then ask the agent about \
+                .child(div().text_sm().text_color(theme.muted_foreground).child(format!(
+                    "TableMinus serves MCP over HTTP on {} only. Add it to an agent, then ask the agent about \
                      your data; its calls show here as they happen.",
-                )),
+                    super::system::this_machine()
+                ))),
         )
         .child(setup.clone())
         .children(snippets.into_iter().enumerate().map(|(ix, (title, hint, text))| {

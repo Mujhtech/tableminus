@@ -308,7 +308,7 @@ impl Render for DisposableForm {
             .w_full()
             .justify_start()
             .icon(if self.host.is_empty() { IconName::Laptop } else { IconName::Network })
-            .label(if self.host.is_empty() { "This Mac".to_string() } else { self.host.clone() })
+            .label(if self.host.is_empty() { super::system::this_machine_label().to_string() } else { self.host.clone() })
             .dropdown_caret(true)
             .disabled(busy)
             .dropdown_menu(move |menu, _, _| {
@@ -318,7 +318,7 @@ impl Render for DisposableForm {
                         view.update(cx, |this, cx| this.set_host(host.clone(), cx)).ok();
                     }
                 };
-                let here = PopupMenuItem::new("This Mac").checked(current.is_empty());
+                let here = PopupMenuItem::new(super::system::this_machine_label()).checked(current.is_empty());
                 let menu = menu.item(here.on_click(choose(String::new())));
                 hosts.iter().fold(menu.separator(), |menu, (name, address)| {
                     let item = PopupMenuItem::new(format!("{name} · {address}")).checked(current == *name);
@@ -326,12 +326,14 @@ impl Render for DisposableForm {
                 })
             });
         let image = self.engine.image();
+        let here = super::system::this_machine();
+        let store = super::system::pick("your Keychain", super::system::password_store());
         let (about, caution): (String, Option<String>) = match &self.reach {
-            None if self.host.is_empty() => (format!("Runs {image} in Docker on this Mac."), None),
+            None if self.host.is_empty() => (format!("Runs {image} in Docker on {here}."), None),
             None => (format!("Runs {image} in Docker on {}.", self.host), None),
             Some(reach) if reach.local => (
                 format!(
-                    "Runs {image} in Docker on this Mac, on 127.0.0.1 and without a password. It's removed with its \
+                    "Runs {image} in Docker on {here}, on 127.0.0.1 and without a password. It's removed with its \
                      data when its time is up."
                 ),
                 None,
@@ -339,14 +341,14 @@ impl Render for DisposableForm {
             Some(reach) if reach.tailnet => (
                 format!(
                     "Runs {image} in Docker on {}, on its Tailscale address ({}), so only your tailnet reaches it, \
-                     with a password kept in your Keychain. It's removed with its data when its time is up.",
+                     with a password kept in {store}. It's removed with its data when its time is up.",
                     reach.host, reach.address
                 ),
                 None,
             ),
             Some(reach) => (
                 format!(
-                    "Runs {image} in Docker on {}, at {}, with a password kept in your Keychain. It's removed with \
+                    "Runs {image} in Docker on {}, at {}, with a password kept in {store}. It's removed with \
                      its data when its time is up.",
                     reach.host, reach.address
                 ),

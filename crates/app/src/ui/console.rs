@@ -381,7 +381,8 @@ pub(super) fn clock(at: std::time::SystemTime) -> String {
     format!("{:02}:{:02}:{:02}", day / 3600, day % 3600 / 60, day % 60)
 }
 
-/// The local UTC offset, from `localtime_r`.
+/// The local UTC offset, from `localtime_r` (on Windows, which lacks it,
+/// from the system's time zone).
 fn local_offset_seconds() -> i64 {
     #[cfg(unix)]
     unsafe {
@@ -411,7 +412,7 @@ fn local_offset_seconds() -> i64 {
         tm.gmtoff as i64
     }
     #[cfg(not(unix))]
-    0
+    i64::from(jiff::tz::TimeZone::system().to_offset(jiff::Timestamp::now()).seconds())
 }
 
 impl Render for ConsolePanel {

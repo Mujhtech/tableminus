@@ -1048,7 +1048,10 @@ impl DiagramTab {
                     .text_right()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Drag to move · pinch or ⌘-scroll to zoom · double-click to open"),
+                    .child(super::system::pick(
+                        "Drag to move · pinch or ⌘-scroll to zoom · double-click to open",
+                        "Drag to move · pinch or Ctrl-scroll to zoom · double-click to open",
+                    )),
             )
             .child(
                 Button::new("diagram-export")

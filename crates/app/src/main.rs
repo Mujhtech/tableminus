@@ -1,3 +1,7 @@
+// A windowed app on Windows: no console window of its own beside it.
+// Debug builds keep theirs, for what they print.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod agents;
 mod assets;
 mod disposable;
@@ -26,20 +30,34 @@ fn main() {
             state::apply_appearance(None, cx);
             ui::actions::bind_keys(cx);
             ui::picker::bind_keys(cx);
-            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+            cx.bind_keys(KeyBinding::load("secondary-q", Box::new(Quit), None, false, None, cx).ok());
             cx.on_action(|_: &Quit, cx| ui::quit(cx));
             cx.on_action(|_: &NewWindow, cx| open_main_window(false, Vec::new(), cx));
-            cx.on_action(|_: &OpenSettings, cx| open_settings(cx));
-            cx.on_action(|_: &ShowAgents, cx| open_agents(cx));
+            // Once the key's window is no longer being updated: pressed in
+            // the window itself, its handle couldn't reach it, which reads
+            // as closed and would open a second.
+            cx.on_action(|_: &OpenSettings, cx| cx.defer(open_settings));
+            cx.on_action(|_: &ShowAgents, cx| cx.defer(open_agents));
             // Shortcuts changed in Preferences, and the menus naming them.
             ui::actions::apply_keymap(cx);
-            cx.set_menus(menus());
+            set_menus(cx);
             cx.observe_global::<state::AppState>(|cx| {
                 if ui::actions::apply_keymap(cx) {
-                    cx.set_menus(menus());
+                    set_menus(cx);
                 }
             })
             .detach();
+            // Linux and Windows quit with the last main window (see
+            // `AppView::should_close`); should every window close some
+            // other way, the app goes too, rather than run on unseen.
+            if !ui::system::MAC {
+                cx.on_window_closed(|cx, _| {
+                    if cx.windows().is_empty() {
+                        cx.quit();
+                    }
+                })
+                .detach();
+            }
             cx.on_app_quit(|cx| {
                 ui::remember_open(cx);
                 async {}
@@ -134,18 +152,40 @@ pub fn open_agents(cx: &mut App) {
     }
 }
 
-/// The menu bar: every action with its shortcut, as on a native Mac app.
+/// The menus: macOS's menu bar; on Linux and Windows, the one each main
+/// window shows (`ui::AppView`), which reads them from gpui-kit.
+fn set_menus(cx: &mut App) {
+    cx.set_menus(menus());
+    if !ui::system::MAC {
+        let menus = cx.get_menus().unwrap_or_default();
+        gpui_kit::component::GlobalState::global_mut(cx).set_app_menus(menus);
+        ui::reload_menus(cx);
+    }
+}
+
+/// Every action with its shortcut, as on a native Mac app. Off macOS there
+/// is no app menu: Preferences and Quit end the File menu, as apps there
+/// have them.
 fn menus() -> Vec<Menu> {
-    vec![
-        Menu {
-            name: "TableMinus".into(),
-            items: vec![
-                MenuItem::action("Preferences…", OpenSettings),
-                MenuItem::separator(),
-                MenuItem::action("Quit TableMinus", Quit),
-            ],
-            disabled: false,
-        },
+    let app_menu = Menu {
+        name: "TableMinus".into(),
+        items: vec![
+            MenuItem::action("Preferences…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Quit TableMinus", Quit),
+        ],
+        disabled: false,
+    };
+    let file_end = match ui::system::MAC {
+        true => vec![],
+        false => vec![
+            MenuItem::separator(),
+            MenuItem::action("Preferences…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action(if ui::system::WINDOWS { "Exit" } else { "Quit" }, Quit),
+        ],
+    };
+    let menus = vec![
         Menu {
             name: "File".into(),
             items: vec![
@@ -172,7 +212,10 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Save", SaveQuery),
                 MenuItem::action("Save As…", SaveQueryAs),
                 MenuItem::action("Close Tab", CloseTab),
-            ],
+            ]
+            .into_iter()
+            .chain(file_end)
+            .collect(),
             disabled: false,
         },
         Menu {
@@ -245,5 +288,9 @@ fn menus() -> Vec<Menu> {
             ],
             disabled: false,
         },
-    ]
+    ];
+    match ui::system::MAC {
+        true => std::iter::once(app_menu).chain(menus).collect(),
+        false => menus,
+    }
 }

@@ -3030,7 +3030,7 @@ impl Workspace {
     fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pending = self.pending_changes(cx);
         let driver = self.config.driver;
-        let left_pad = if window.is_fullscreen() { px(12.) } else { super::chrome::TRAFFIC_LIGHTS };
+        let left_pad = super::chrome::bar_start(window);
         // The room between the paddings (`pr_3`).
         let room = f32::from(window.viewport_size().width - left_pad) - 12.;
         let database = match self.config.current_database() {
@@ -3752,7 +3752,7 @@ impl Workspace {
             SidebarMode::History if !query.is_empty() => "No queries match",
             SidebarMode::History if !self.history.is_empty() => "No queries run in this database yet",
             SidebarMode::History => "Queries you run appear here",
-            _ => "Save a query with ⌘⇧S",
+            _ => super::system::pick("Save a query with ⌘⇧S", "Save a query with Ctrl+D"),
         });
         let mode_ix = match self.sidebar_mode {
             SidebarMode::Items => 0,

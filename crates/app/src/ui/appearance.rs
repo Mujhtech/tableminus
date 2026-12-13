@@ -624,7 +624,8 @@ impl AppearancePane {
         let note: SharedString = match settings.appearance {
             Appearance::System => {
                 let mode = if dark { "dark" } else { "light" };
-                if in_use { format!("In use now, while macOS is {mode}") } else { format!("Used while macOS is {mode}") }.into()
+                let system = super::system::system_name();
+                if in_use { format!("In use now, while {system} is {mode}") } else { format!("Used while {system} is {mode}") }.into()
             }
             _ if in_use => "In use now".into(),
             Appearance::Light => "Not in use while Appearance is Light".into(),
@@ -835,7 +836,7 @@ impl AppearancePane {
                         return menu;
                     }
                     menu.item(item("Rename…", IconName::Pencil, |this, name, _, window, cx| this.rename(name, window, cx)))
-                        .item(item("Show in Finder", IconName::FolderOpen, |this, _, file, window, cx| this.show_in_finder(file, window, cx)))
+                        .item(item(super::system::show_in_files(), IconName::FolderOpen, |this, _, file, window, cx| this.show_in_finder(file, window, cx)))
                         .separator()
                         .item(item("Delete…", IconName::Trash, |this, name, _, window, cx| this.delete(name, window, cx)).danger())
                 }

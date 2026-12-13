@@ -231,7 +231,8 @@ impl CompareView {
             return;
         }
         let here = label(&self.config);
-        let header = format!("-- Makes {here} match {}. Review, then run (⇧⌘↩).\n\n", self.against);
+        let keys = super::system::pick("⇧⌘↩", "Ctrl+Shift+Enter");
+        let header = format!("-- Makes {here} match {}. Review, then run ({keys}).\n\n", self.against);
         window.close_dialog(cx);
         (self.on_open)(format!("{header}{}", self.sql), window, cx);
     }

@@ -762,7 +762,7 @@ impl ConnectionsView {
             .filter(|c| query.is_empty() || c.name.to_lowercase().contains(&query) || c.group.to_lowercase().contains(&query))
             .cloned()
             .collect();
-        let home = std::env::var("HOME").map(std::path::PathBuf::from).unwrap_or_default();
+        let home = std::env::home_dir().unwrap_or_default();
         let path = cx.prompt_for_new_path(&home.join("Downloads"), Some("tableminus-connections.json"));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = path.await else {
@@ -1159,7 +1159,7 @@ impl ConnectionsView {
         let item = |ix: usize, source: Option<std::path::PathBuf>, cx: &mut Context<Self>| {
             let label = match &source {
                 Some(folder) => folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                None => "This Mac".to_string(),
+                None => super::system::this_machine_label().to_string(),
             };
             let icon = if source.is_some() { IconName::FolderSync } else { IconName::Laptop };
             h_flex()

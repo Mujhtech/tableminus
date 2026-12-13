@@ -37,7 +37,7 @@ enum Change {
 
 impl AgentSetup {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let home = std::env::home_dir().unwrap_or_default();
         let mut this = Self { home, statuses: None, busy: None, _read: None };
         this.refresh(cx);
         this
@@ -149,7 +149,7 @@ impl Render for AgentSetup {
             let busy = self.busy == Some(client);
             let path = tilde(&client.config_path(&self.home), &self.home);
             let (text, color): (SharedString, Hsla) = match &status {
-                Status::NotInstalled => ("Not on this Mac".into(), muted),
+                Status::NotInstalled => (format!("Not on {}", super::system::this_machine()).into(), muted),
                 Status::Missing => (path.clone().into(), muted),
                 Status::Added { url: added, token: sent } if current(added, sent) => {
                     (format!("Added · {path}").into(), success)
@@ -218,7 +218,7 @@ impl Render for AgentSetup {
         v_flex()
             .flex_shrink_0()
             .gap_1p5()
-            .child(div().px_1().text_xs().font_semibold().text_color(muted).child("Agents on this Mac"))
+            .child(div().px_1().text_xs().font_semibold().text_color(muted).child(format!("Agents on {}", super::system::this_machine())))
             .child(
                 v_flex()
                     .rounded(px(8.))

@@ -34,7 +34,8 @@ use tm_store::{
     AgentChanges, CompleteKey, CsvDelimiter, CsvQuoting, DataFolder, DecimalMark, LineBreak, Moved, Settings,
 };
 
-use super::actions::{self, SHORTCUTS, Shortcut};
+use super::actions::{self, SHORTCUTS, Shortcut, same_keys};
+use super::system;
 use crate::state::AppState;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,8 +101,9 @@ pub struct SettingsView {
     _subscriptions: Vec<Subscription>,
 }
 
-/// The window's width, whichever pane shows.
-pub const WIDTH: f32 = 680.;
+/// The window's width, whichever pane shows: wider off macOS, whose
+/// system fonts are wider, so every pane's name fits in a row.
+pub const WIDTH: f32 = if super::system::MAC { 680. } else { 740. };
 /// Its height as it opens, on General (each page then fits its own).
 pub const START_HEIGHT: f32 = 561.;
 
@@ -311,7 +313,7 @@ impl SettingsView {
         let store = AppState::store(cx);
         if provider.takes_key() && store.ai_key(provider).unwrap_or_default() != key.trim() {
             if let Err(err) = store.set_ai_key(provider, &key) {
-                window.push_toast(Toast::error(format!("Could not keep the key in the Keychain: {err}")), cx);
+                window.push_toast(Toast::error(format!("Could not keep the key in {}: {err}", system::pick("the Keychain", system::password_store()))), cx);
             }
             self.ai_status = None;
         }
@@ -445,29 +447,30 @@ impl Render for SettingsView {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .relative()
-            .child(self.render_chrome(cx))
+            .child(self.render_chrome(window, cx))
             .child(div().id("page").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(content))
             .children(super::toast::layer(window, cx))
     }
 }
 
 /// A few words under the group before, as macOS puts them.
-fn note(text: &'static str, cx: &App) -> AnyElement {
+fn note(text: impl Into<SharedString>, cx: &App) -> AnyElement {
     div()
         .flex_shrink_0()
         .mt(px(-12.))
         .px_1()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-        .child(text)
+        .child(text.into())
         .into_any_element()
 }
 
 /// Space under the last group.
 const PAD_BOTTOM: f32 = 20.;
-/// `path` with the home folder as `~`.
+/// `path` with the home folder as `~` (on Windows, which has no `~`, as it
+/// is).
 fn tilde(path: &Path) -> String {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::home_dir().filter(|_| !cfg!(windows));
     match home.and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
@@ -586,12 +589,14 @@ pub(super) fn section(heading: Option<&'static str>, rows: Vec<Row>, cx: &App) -
 impl SettingsView {
     /// The title bar and the panes under it, in one bar as on the Mac: the
     /// title names the pane shown.
-    fn render_chrome(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_chrome(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pane = |page: Page, icon: IconName, cx: &mut Context<Self>| {
             let selected = self.page == page;
             v_flex()
                 .id(page.title())
-                .w(px(68.))
+                // Wider where the system's font is (Linux's, say), not wrapped.
+                .min_w(px(68.))
+                .when(!super::system::MAC, |this| this.px_1p5())
                 .pt_1()
                 .pb_1()
                 .gap_0p5()
@@ -604,7 +609,7 @@ impl SettingsView {
                         .hover(|this| this.bg(cx.theme().secondary_hover).text_color(cx.theme().foreground))
                 })
                 .child(Icon::new(icon).size_5())
-                .child(page.title())
+                .child(div().whitespace_nowrap().child(page.title()))
                 // A pane, not a bare area: a press here doesn't move the window.
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(move |this, _, window, cx| this.show_page(page, window, cx)))
@@ -620,10 +625,19 @@ impl SettingsView {
                     h_flex()
                         // Level with the traffic lights, which centre in the bar.
                         .h(px(super::chrome::BAR_HEIGHT))
+                        .relative()
                         .justify_center()
                         .text_sm()
                         .font_semibold()
-                        .child(self.page.title()),
+                        .child(self.page.title())
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .h_full()
+                                .child(super::chrome::window_buttons(None, window, cx)),
+                        ),
                 )
                 .child(
                     h_flex()
@@ -776,7 +790,10 @@ impl SettingsView {
                 Some("SQL editor"),
                 vec![
                     Row::new("Save query files as you type")
-                        .description("A query opened from or saved to a .sql file writes back to it; ⌘S does otherwise")
+                        .description(system::pick(
+                            "A query opened from or saved to a .sql file writes back to it; ⌘S does otherwise",
+                            "A query opened from or saved to a .sql file writes back to it; Ctrl+S does otherwise",
+                        ))
                         .control(Self::switch("autosave-files", typing.autosave_files, |s, on| {
                             s.editor.autosave_files = on
                         }, cx)),
@@ -944,7 +961,7 @@ impl SettingsView {
                 ),
             );
         }
-        let mut sources = vec![Row::new("This Mac").description("The connections kept in the data folder above")];
+        let mut sources = vec![Row::new(system::this_machine_label()).description("The connections kept in the data folder above")];
         for (ix, folder) in settings.connection_folders.iter().enumerate() {
             let path = PathBuf::from(folder);
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| folder.clone());
@@ -972,14 +989,22 @@ impl SettingsView {
         vec![
             section(Some("Data folders"), rows, cx),
             note(
-                "A folder in Dropbox or iCloud Drive shares them between Macs. Moving copies over what the folder \
-                 lacks and uses what it has; settings and passwords stay on this Mac.",
+                system::pick(
+                    "A folder in Dropbox or iCloud Drive shares them between Macs. Moving copies over what the folder \
+                     lacks and uses what it has; settings and passwords stay on this Mac.",
+                    "A folder in Dropbox or OneDrive shares them between computers. Moving copies over what the \
+                     folder lacks and uses what it has; settings and passwords stay on this computer.",
+                ),
                 cx,
             ),
             section(Some("Connection sources"), sources, cx),
             note(
-                "Each folder shows under Sources on the connections screen: a team's shared connections, say. \
-                 Passwords stay in each Mac's keychain.",
+                system::pick(
+                    "Each folder shows under Sources on the connections screen: a team's shared connections, say. \
+                     Passwords stay in each Mac's keychain.",
+                    "Each folder shows under Sources on the connections screen: a team's shared connections, say. \
+                     Passwords stay on each computer.",
+                ),
                 cx,
             ),
         ]
@@ -1101,11 +1126,12 @@ impl SettingsView {
     fn shortcut_row(&self, ix: usize, shortcut: &'static Shortcut, settings: &Settings, cx: &mut Context<Self>) -> Row {
         let id = shortcut.id();
         let keys = shortcut.keys_in(&settings.keymap);
+        let os = cx.platform_info().os;
         let shown = |keys: &[String]| match keys {
             [] => "None".to_string(),
             keys => keys
                 .iter()
-                .filter_map(|k| Keystroke::parse_with_os(k, OperatingSystem::Mac).ok())
+                .filter_map(|k| Keystroke::parse_with_os(k, os).ok())
                 .map(|k| Kbd::format(&k))
                 .collect::<Vec<_>>()
                 .join("  "),
@@ -1136,7 +1162,7 @@ impl SettingsView {
         let clash = SHORTCUTS.iter().find(|other| {
             other.id() != id
                 && shortcut.shares_context(other)
-                && other.keys_in(&settings.keymap).iter().any(|k| keys.contains(k))
+                && other.keys_in(&settings.keymap).iter().any(|k| keys.iter().any(|mine| same_keys(k, mine, os)))
         });
         let row = Row::new(shortcut.label);
         let row = match clash {
@@ -1186,13 +1212,23 @@ impl SettingsView {
             "backspace" | "delete" if bare => self.change(|s| _ = s.keymap.insert(id.into(), String::new()), window, cx),
             // A bare key would be typed rather than typing in the editor.
             _ if bare && !function_key => {
-                self.key_note = Some("Hold ⌘, ⌃ or ⌥ with the key (F-keys need none), or press Escape".into());
+                self.key_note = Some(
+                    system::pick(
+                        "Hold ⌘, ⌃ or ⌥ with the key (F-keys need none), or press Escape",
+                        "Hold Ctrl or Alt with the key (F-keys need none), or press Escape",
+                    )
+                    .into(),
+                );
                 cx.notify();
                 return;
             }
             _ => {
-                let keys = keystroke.unparse(OperatingSystem::Mac);
-                let own = SHORTCUTS.iter().find(|s| s.id() == id).is_some_and(|s| s.keys == [keys.as_str()]);
+                let os = cx.platform_info().os;
+                let keys = keystroke.unparse(os);
+                let own = SHORTCUTS
+                    .iter()
+                    .find(|s| s.id() == id)
+                    .is_some_and(|s| matches!(s.keys, [own] if same_keys(own, &keys, os)));
                 self.change(
                     |s| match own {
                         true => _ = s.keymap.remove(id),
@@ -1282,7 +1318,10 @@ impl SettingsView {
                     .child(div().font_family(cx.theme().mono_font_family.clone()).child(url)),
             ),
             (None, Some(error)) => server.status(format!("Not running: {error}"), cx.theme().danger),
-            (None, None) => server.description("Claude Code, Cursor and other agents on this Mac connect over MCP. Passwords stay here."),
+            (None, None) => server.description(format!(
+                "Claude Code, Cursor and other agents on {} connect over MCP. Passwords stay here.",
+                system::this_machine()
+            )),
         };
         let token = Row::new("Require a token").control(
             Switch::new("agents-token")
@@ -1395,8 +1434,14 @@ impl SettingsView {
                     server,
                     Row::new("Port")
                         .description(match settings.agents.tailnet {
-                            false => "On 127.0.0.1, so only this Mac can connect",
-                            true => "On 127.0.0.1, and on this Mac's tailnet address for the machines let in below",
+                            false => system::pick(
+                                "On 127.0.0.1, so only this Mac can connect",
+                                "On 127.0.0.1, so only this computer can connect",
+                            ),
+                            true => system::pick(
+                                "On 127.0.0.1, and on this Mac's tailnet address for the machines let in below",
+                                "On 127.0.0.1, and on this computer's tailnet address for the machines let in below",
+                            ),
                         })
                         .control(div().w(px(96.)).child(Input::new(&self.agents_port).small())),
                     token,
@@ -1449,7 +1494,7 @@ impl SettingsView {
                     .item(item("Google Gemini", Some(Provider::Gemini)))
                     .item(item("OpenRouter", Some(Provider::OpenRouter)))
                     .separator()
-                    .label("On this Mac")
+                    .label(system::pick("On this Mac", "On this computer"))
                     .item(item("Ollama", Some(Provider::Ollama)))
                     .item(item("LM Studio", Some(Provider::LmStudio)))
                     .separator()
@@ -1461,8 +1506,14 @@ impl SettingsView {
             Some(Provider::OpenAi) => "OpenAI's models, with your OpenAI key",
             Some(Provider::Gemini) => "Google's Gemini models, with a key from AI Studio",
             Some(Provider::OpenRouter) => "One key for many providers' models",
-            Some(Provider::Ollama) => "Start Ollama and pull a model first; nothing leaves this Mac",
-            Some(Provider::LmStudio) => "Start LM Studio's server and load a model first; nothing leaves this Mac",
+            Some(Provider::Ollama) => system::pick(
+                "Start Ollama and pull a model first; nothing leaves this Mac",
+                "Start Ollama and pull a model first; nothing leaves this computer",
+            ),
+            Some(Provider::LmStudio) => system::pick(
+                "Start LM Studio's server and load a model first; nothing leaves this Mac",
+                "Start LM Studio's server and load a model first; nothing leaves this computer",
+            ),
             Some(Provider::Compatible) => "vLLM, llama.cpp, LocalAI or a company gateway: any server that speaks OpenAI's API",
         };
         let mut sections =
@@ -1474,7 +1525,7 @@ impl SettingsView {
         if provider.takes_key() {
             rows.push(
                 Row::new("API key")
-                    .description("Kept in the macOS Keychain")
+                    .description(format!("Kept in {}", system::password_store()))
                     .control(div().w(px(260.)).child(Input::new(&self.ai_key).small().mask_toggle())),
             );
         }
@@ -1530,7 +1581,7 @@ impl SettingsView {
         });
         sections.push(section(Some("Connection"), rows, cx));
         let destination = if tm_ai::is_local_url(&settings.ai.base_url(provider)) {
-            "It stays on this Mac".to_string()
+            format!("It stays on {}", system::this_machine())
         } else {
             format!("It goes to {}", provider.label())
         };
