@@ -67,9 +67,13 @@ system names it, a few of which differ there.
   the engine keeps them), indexes and foreign keys (SQLite's by rebuilding
   the table) with the DDL shown before it runs; triggers, table info (rows,
   size), DDL; new table. Compare Structure (File menu) sets this database's
-  tables and views against another saved connection's and writes what makes
-  them match, to open in a query tab or run from the dialog (in one
-  transaction where the engine can undo DDL)
+  tables and views (the target) against another saved connection's (the
+  source) and writes what makes them match, to open in a query tab or run
+  from the dialog (in one transaction where the engine can undo DDL). It
+  counts what is to be made, changed and dropped, marks each column, index,
+  key and check added (+), dropped (−) or changed (~), and shows a
+  difference's statements when you click it; tick all or none at once, and
+  drops wait to be ticked
 - **SQL tabs**: highlighted editor, run statement under cursor (⌘↩) or all
   (⌘⇧↩), one result tab per statement, EXPLAIN (⌘⇧E), format (⌘I), comment
   lines out or back in (⌘/), cancel (⌘.), save to favourites (⌘⇧S); open and
