@@ -36,6 +36,11 @@
   Gemini, Ollama and others).
 - **Agents over MCP**: Claude Code, Cursor and VS Code use your connections
   without seeing a password, and changes wait for your approval.
+- **Disposable databases**: PostgreSQL, MySQL or Redis in Docker for an hour
+  to a week, empty or with a saved connection's tables, removed when time is
+  up. Agents can ask for one too.
+- **Metrics boards**: queries as figures, tables and charts, with inputs that
+  feed them, refreshed on a timer if you like. An agent can build one.
 - **Safe mode** per connection, SSH tunnels, TLS, passwords in the system
   keychain, and themes.
 

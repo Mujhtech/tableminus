@@ -20,6 +20,15 @@ system names it, a few of which differ there.
   connection per window (⌘N), or several in one window as tabs (⌘⇧O opens
   another, ⌃⌘] and ⌃⌘[ switch; right-click one to close it, the others or
   all)
+- **Disposable databases** (New disposable database… on the connections
+  screen, or an agent's create_database): PostgreSQL 17, MySQL 8.4 or Redis 8
+  in Docker for an hour, eight hours, a day or a week, then removed with its
+  data (looked for at launch and every five minutes). It starts empty, or
+  with a saved connection's tables, keys, indexes, views and routines,
+  without its rows. On this Mac it listens on 127.0.0.1 without a password;
+  on another machine (a Docker context, picked under Run on) it gets a
+  password and that machine's tailnet address. They're listed in the
+  Disposable group, with the time left
 - **Safe mode**, per connection, in TablePlus's levels: silent, alert before
   writes or before every statement, the password before writes or before
   every statement, or read only (no editing, no Drop); left empty, a
@@ -118,6 +127,12 @@ system names it, a few of which differ there.
   only that schema's tables; a menu switches where there are several, and
   keys to other schemas are counted, not drawn. Export saves it as PNG or
   SVG.
+- **Metrics boards** (⌥⌘M, or View → Metrics Board): boards for each
+  connection of tables, scoreboards, and bar, line and pie charts; inputs,
+  dropdowns and buttons whose values go into queries as `$name`; exporters,
+  importers and connection objects. Link objects so one sets off the next;
+  each refreshes by hand, on events, or every so many seconds. Boards
+  import and export as files
 - **Assistant** (⌘⇧A, beside Details): a chat about the connection's schema
   (it sees table and column names and types, never rows); **Fix with AI** on
   a failed statement, with Replace to put the fix in its place; **Explain with
