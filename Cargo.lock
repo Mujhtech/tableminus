@@ -9092,7 +9092,7 @@ dependencies = [
 
 [[package]]
 name = "tableminus"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -9427,7 +9427,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tm-ai"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -9437,7 +9437,7 @@ dependencies = [
 
 [[package]]
 name = "tm-aws"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
@@ -9451,7 +9451,7 @@ dependencies = [
 
 [[package]]
 name = "tm-connect"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "tm-core",
@@ -9479,7 +9479,7 @@ dependencies = [
 
 [[package]]
 name = "tm-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -9488,7 +9488,7 @@ dependencies = [
 
 [[package]]
 name = "tm-diagram"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "resvg",
  "tm-core",
@@ -9496,7 +9496,7 @@ dependencies = [
 
 [[package]]
 name = "tm-disposable"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -9507,7 +9507,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-athena"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "jiff",
@@ -9520,7 +9520,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-bigquery"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -9532,7 +9532,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-cassandra"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9548,7 +9548,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-clickhouse"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -9559,7 +9559,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-d1"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -9570,7 +9570,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-duckdb"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "duckdb",
@@ -9580,7 +9580,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-dynamodb"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -9594,7 +9594,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-elasticsearch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -9606,7 +9606,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-influxdb"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -9617,7 +9617,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-libsql"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -9629,7 +9629,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-mongo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "json5",
@@ -9641,7 +9641,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-mysql"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "mysql",
@@ -9651,7 +9651,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-oracle"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "oracle",
@@ -9661,7 +9661,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-postgres"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "native-tls",
@@ -9673,7 +9673,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-redis"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "redis",
@@ -9683,7 +9683,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-snowflake"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -9694,7 +9694,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-sqlite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -9704,7 +9704,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-sqlserver"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -9718,7 +9718,7 @@ dependencies = [
 
 [[package]]
 name = "tm-driver-vertica"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "md-5 0.10.6",
@@ -9730,7 +9730,7 @@ dependencies = [
 
 [[package]]
 name = "tm-dump"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "tm-connect",
@@ -9741,7 +9741,7 @@ dependencies = [
 
 [[package]]
 name = "tm-edit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "tm-core",
@@ -9749,7 +9749,7 @@ dependencies = [
 
 [[package]]
 name = "tm-export"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "tm-core",
@@ -9757,7 +9757,7 @@ dependencies = [
 
 [[package]]
 name = "tm-http"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -9767,7 +9767,7 @@ dependencies = [
 
 [[package]]
 name = "tm-import"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "csv",
@@ -9778,7 +9778,7 @@ dependencies = [
 
 [[package]]
 name = "tm-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "getrandom 0.3.4",
@@ -9792,7 +9792,7 @@ dependencies = [
 
 [[package]]
 name = "tm-migrate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -9803,7 +9803,7 @@ dependencies = [
 
 [[package]]
 name = "tm-schema"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tm-connect",
  "tm-core",
@@ -9812,7 +9812,7 @@ dependencies = [
 
 [[package]]
 name = "tm-sql"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sqlformat",
  "tm-core",
@@ -9820,7 +9820,7 @@ dependencies = [
 
 [[package]]
 name = "tm-ssh"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "tm-core",
@@ -9828,7 +9828,7 @@ dependencies = [
 
 [[package]]
 name = "tm-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
