@@ -7,7 +7,7 @@
 //! and most sign-in helpers do), else from the environment
 //! (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`).
 
-use std::{collections::BTreeMap, path::Path, process::Command};
+use std::{collections::BTreeMap, path::Path};
 
 use anyhow::{Context as _, Result, bail};
 use hmac::{Hmac, Mac as _};
@@ -119,8 +119,10 @@ fn from_profile(home: &Path, profile: &str) -> Result<Option<Credentials>> {
     let Some(process) = entries.get("credential_process") else {
         return Ok(None);
     };
-    let output = Command::new("/bin/sh")
-        .arg("-c")
+    // The AWS CLI runs it through the system's shell too.
+    let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("/bin/sh", "-c") };
+    let output = tm_core::process::command(shell)
+        .arg(flag)
         .arg(process)
         .output()
         .with_context(|| format!("running the profile {profile}'s credential_process"))?;

@@ -25,7 +25,7 @@ use std::{
     io::Read as _,
     net::{IpAddr, Ipv4Addr, TcpListener, ToSocketAddrs as _},
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Stdio,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -237,21 +237,33 @@ pub struct Docker {
 impl Docker {
     /// The `docker` tool, wherever Docker Desktop, OrbStack or Homebrew put
     /// it (apps started from Finder don't get the shell's PATH), for this
-    /// Mac's Docker.
+    /// machine's Docker.
     pub fn find() -> Result<Docker> {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        let home = std::env::home_dir().unwrap_or_default();
         let path = tm_dump::find_in_path("docker").or_else(|| {
-            [
-                home.join(".orbstack/bin/docker"),
-                home.join(".docker/bin/docker"),
-                PathBuf::from("/Applications/Docker.app/Contents/Resources/bin/docker"),
-            ]
-            .into_iter()
-            .find(|path| path.is_file())
+            let places: Vec<PathBuf> = if cfg!(target_os = "macos") {
+                vec![
+                    home.join(".orbstack/bin/docker"),
+                    home.join(".docker/bin/docker"),
+                    PathBuf::from("/Applications/Docker.app/Contents/Resources/bin/docker"),
+                ]
+            } else if cfg!(windows) {
+                vec![tm_core::process::program_files().join(r"Docker\Docker\resources\bin\docker.exe")]
+            } else {
+                vec![home.join(".docker/bin/docker")]
+            };
+            places.into_iter().find(|path| path.is_file())
         });
+        let apps = if cfg!(target_os = "macos") {
+            "Docker Desktop, OrbStack or Colima"
+        } else if cfg!(windows) {
+            "Docker Desktop"
+        } else {
+            "Docker Engine or Docker Desktop"
+        };
         match path {
             Some(path) => Ok(Docker { path, host: String::new() }),
-            None => bail!("Docker isn't installed: disposable databases run in Docker Desktop, OrbStack or Colima"),
+            None => bail!("Docker isn't installed: disposable databases run in {apps}"),
         }
     }
 
@@ -528,13 +540,15 @@ impl Docker {
         if let Some(path) = std::env::var_os("PATH") {
             dirs.extend(std::env::split_paths(&path));
         }
-        dirs.extend(["/usr/local/bin", "/opt/homebrew/bin"].map(PathBuf::from));
+        if cfg!(target_os = "macos") {
+            dirs.extend(["/usr/local/bin", "/opt/homebrew/bin"].map(PathBuf::from));
+        }
         let host: Vec<&str> = match self.host.as_str() {
             "" => Vec::new(),
             address if address.contains("://") => vec!["--host", address],
             context => vec!["--context", context],
         };
-        let mut child = Command::new(&self.path)
+        let mut child = tm_core::process::command(&self.path)
             .args(host)
             .args(args)
             .env("PATH", std::env::join_paths(dirs).unwrap_or_default())

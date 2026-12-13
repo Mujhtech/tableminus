@@ -40,7 +40,7 @@ impl Tunnel {
         if !extra.is_empty() {
             let mut args: Vec<std::ffi::OsString> = command.get_args().map(Into::into).collect();
             let destination = args.pop().unwrap();
-            command = Command::new(command.get_program());
+            command = tm_core::process::command(command.get_program());
             command.args(args).args(extra).arg(destination);
         }
         if !ssh.password.is_empty() {
@@ -97,7 +97,7 @@ impl Drop for Tunnel {
 
 /// The `ssh` invocation for a tunnel, separate so it can be tested.
 fn command(ssh: &SshConfig, local_port: u16, remote_host: &str, remote_port: u16) -> Command {
-    let mut command = Command::new("ssh");
+    let mut command = tm_core::process::command("ssh");
     command
         .arg("-N")
         .arg("-L")
@@ -143,6 +143,14 @@ fn askpass_script() -> Result<std::path::PathBuf> {
         .map_err(|e| anyhow::anyhow!(e))
 }
 
+/// Windows' OpenSSH has no shell to run the helper with: a key or the
+/// ssh-agent signs in there.
+#[cfg(not(unix))]
+fn write_askpass() -> Result<std::path::PathBuf> {
+    bail!("SSH passwords aren't supported on Windows yet: use a private key or the ssh-agent")
+}
+
+#[cfg(unix)]
 fn write_askpass() -> Result<std::path::PathBuf> {
     use std::{fs, io::Write as _, os::unix::fs::OpenOptionsExt as _};
     let path = std::env::temp_dir().join(format!("tableminus-askpass-{}.sh", std::process::id()));
@@ -161,8 +169,8 @@ fn write_askpass() -> Result<std::path::PathBuf> {
 }
 
 fn expand_home(path: &str) -> String {
-    match (path.strip_prefix("~/"), std::env::var("HOME")) {
-        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+    match (path.strip_prefix("~/"), std::env::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
         _ => path.to_string(),
     }
 }
@@ -262,8 +270,8 @@ mod tests {
 
     #[test]
     fn expands_home() {
-        let home = std::env::var("HOME").unwrap();
-        assert_eq!(expand_home("~/.ssh/id"), format!("{home}/.ssh/id"));
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(expand_home("~/.ssh/id"), home.join(".ssh/id").to_string_lossy());
         assert_eq!(expand_home("/abs"), "/abs");
     }
 

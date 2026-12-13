@@ -114,7 +114,7 @@ pub(crate) fn list() -> Value {
         {
             "name": "create_database",
             "title": "Create a disposable database",
-            "description": "Start a database of its own (PostgreSQL, MySQL or Redis, in Docker on this Mac or on \
+            "description": "Start a database of its own (PostgreSQL, MySQL or Redis, in Docker on the user's computer or on \
                 the machine the user chose) to try a migration, load test data or run tests against without \
                 touching a real one. It starts empty, or \
                 with the tables of a saved connection of the same engine: their columns, keys, indexes and views, \

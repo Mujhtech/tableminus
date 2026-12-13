@@ -340,13 +340,19 @@ pub fn native_tool(driver: Driver) -> Option<PathBuf> {
     find_in_path(name)
 }
 
-/// Searches PATH and the usual Homebrew / Postgres.app folders (apps
-/// started from Finder don't get the shell's PATH).
+/// Searches PATH, then where each system's installers put the tools (apps
+/// started from Finder or a desktop launcher don't get the shell's PATH).
 pub fn find_in_path(name: &str) -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    dirs.extend(
+    tm_core::process::find_program(name, tool_dirs())
+}
+
+/// Homebrew's and Postgres.app's folders on macOS; PostgreSQL's and MySQL's
+/// own on Windows and Linux, the newest version first (a newer `pg_dump`
+/// reads an older server, not the reverse).
+fn tool_dirs() -> Vec<PathBuf> {
+    use tm_core::process::{program_files, versioned_dirs};
+    let bin = |dirs: Vec<PathBuf>| dirs.into_iter().map(|dir| dir.join("bin"));
+    if cfg!(target_os = "macos") {
         [
             "/opt/homebrew/bin",
             "/usr/local/bin",
@@ -354,15 +360,26 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
             "/opt/homebrew/opt/mysql-client/bin",
             "/Applications/Postgres.app/Contents/Versions/latest/bin",
         ]
-        .map(PathBuf::from),
-    );
-    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
+        .map(PathBuf::from)
+        .into()
+    } else if cfg!(windows) {
+        let programs = program_files();
+        let mut dirs: Vec<PathBuf> = bin(versioned_dirs(&programs.join("PostgreSQL"), "")).collect();
+        dirs.extend(bin(versioned_dirs(&programs.join("MySQL"), "MySQL Server ")));
+        dirs
+    } else {
+        let mut dirs: Vec<PathBuf> = ["/usr/local/bin", "/snap/bin"].map(PathBuf::from).into();
+        // Debian and Ubuntu, then Fedora and Red Hat (PostgreSQL's own packages).
+        dirs.extend(bin(versioned_dirs(Path::new("/usr/lib/postgresql"), "")));
+        dirs.extend(bin(versioned_dirs(Path::new("/usr"), "pgsql-")));
+        dirs
+    }
 }
 
 /// `pg_dump` / `mysqldump` / `sqlite3 .dump` writing to `file`. Passwords go
 /// through the environment, never the command line.
 pub fn native_dump(config: &ConnectionConfig, tool: &Path, file: &Path) -> Result<Command> {
-    let mut command = Command::new(tool);
+    let mut command = tm_core::process::command(tool);
     match config.driver {
         Driver::Postgres | Driver::Cockroach => {
             command
@@ -407,7 +424,7 @@ pub fn native_restore(config: &ConnectionConfig, file: &Path) -> Result<Command>
     let mut command;
     match config.driver {
         Driver::Postgres | Driver::Cockroach => {
-            command = Command::new(tool("psql")?);
+            command = tm_core::process::command(tool("psql")?);
             command
                 .args(["--set", "ON_ERROR_STOP=1", "--single-transaction", "--file"])
                 .arg(file)
@@ -421,7 +438,7 @@ pub fn native_restore(config: &ConnectionConfig, file: &Path) -> Result<Command>
             command.args(["--dbname", &config.database]);
         }
         Driver::Mysql => {
-            command = Command::new(tool("mysql")?);
+            command = tm_core::process::command(tool("mysql")?);
             command.args(["--host", host(config), "--port", &port(config).to_string()]);
             if !config.user.is_empty() {
                 command.args(["--user", &config.user]);
@@ -432,7 +449,7 @@ pub fn native_restore(config: &ConnectionConfig, file: &Path) -> Result<Command>
             command.arg(&config.database).arg("-e").arg(format!("source {}", file.display()));
         }
         Driver::Sqlite => {
-            command = Command::new(tool("sqlite3")?);
+            command = tm_core::process::command(tool("sqlite3")?);
             command.arg(&config.path).arg(format!(".read {}", file.display()));
         }
         other => bail!("{} has no native restore tool here", other.label()),

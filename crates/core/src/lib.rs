@@ -9,6 +9,7 @@ mod dialect;
 pub mod disposable;
 mod logged;
 mod param_style;
+pub mod process;
 mod safe_mode;
 mod server_error;
 mod swappable;

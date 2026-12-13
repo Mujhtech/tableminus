@@ -181,8 +181,12 @@ impl Postgres {
         let socket_port = socket.file_name().and_then(|n| n.to_str()?.strip_prefix(".s.PGSQL.")?.parse().ok());
         match (socket.as_os_str().is_empty(), socket_port) {
             (true, _) => pg.host(if config.host.is_empty() { "localhost" } else { &config.host }),
+            #[cfg(unix)]
             (false, Some(_)) => pg.host_path(socket.parent().unwrap_or(socket)),
+            #[cfg(unix)]
             (false, None) => pg.host_path(socket),
+            #[cfg(not(unix))]
+            (false, _) => anyhow::bail!("a socket file is for macOS and Linux: on Windows, connect by host and port"),
         };
         pg.port(socket_port.unwrap_or(if config.port == 0 { 5432 } else { config.port }))
         .user(&config.user)

@@ -116,7 +116,9 @@ impl BigQuery {
         let (token, lifetime) = match &self.auth {
             Auth::Token(token) => (token.clone(), Duration::from_secs(3600)),
             Auth::Gcloud => {
-                let output = std::process::Command::new("gcloud")
+                // A batch file on Windows, which needs its extension named.
+                let gcloud = if cfg!(windows) { "gcloud.cmd" } else { "gcloud" };
+                let output = tm_core::process::command(gcloud)
                     .args(["auth", "print-access-token"])
                     .output()
                     .context("no key file set, and the gcloud CLI isn't installed")?;

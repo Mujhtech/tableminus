@@ -7,7 +7,7 @@ use std::{
     io::Read as _,
     net::IpAddr,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Stdio,
     thread,
     time::{Duration, Instant},
 };
@@ -45,15 +45,22 @@ pub struct Peer {
 }
 
 impl Tailscale {
-    /// The tool, wherever the app or Homebrew put it.
+    /// The tool, wherever the app, Homebrew or the system's packages put it.
     pub fn find() -> Option<Tailscale> {
+        let file = tm_core::process::program_file("tailscale");
         let mut places: Vec<PathBuf> = std::env::var_os("PATH")
-            .map(|path| std::env::split_paths(&path).map(|dir| dir.join("tailscale")).collect())
+            .map(|path| std::env::split_paths(&path).map(|dir| dir.join(&file)).collect())
             .unwrap_or_default();
-        places.extend(
-            ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
-                .map(PathBuf::from),
-        );
+        if cfg!(target_os = "macos") {
+            places.extend(
+                ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
+                    .map(PathBuf::from),
+            );
+        } else if cfg!(windows) {
+            places.push(tm_core::process::program_files().join(r"Tailscale\tailscale.exe"));
+        } else {
+            places.extend(["/usr/bin/tailscale", "/usr/local/bin/tailscale"].map(PathBuf::from));
+        }
         places.into_iter().find(|path| path.is_file()).map(|path| Tailscale { path })
     }
 
@@ -68,7 +75,7 @@ impl Tailscale {
     }
 
     fn json(&self, args: &[&str]) -> Result<Value> {
-        let mut child = Command::new(&self.path)
+        let mut child = tm_core::process::command(&self.path)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
