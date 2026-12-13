@@ -37,6 +37,7 @@ fn main() {
             // the window itself, its handle couldn't reach it, which reads
             // as closed and would open a second.
             cx.on_action(|_: &OpenSettings, cx| cx.defer(open_settings));
+            cx.on_action(|_: &About, cx| cx.defer(open_about));
             cx.on_action(|_: &ShowAgents, cx| cx.defer(open_agents));
             // Shortcuts changed in Preferences, and the menus naming them.
             ui::actions::apply_keymap(cx);
@@ -106,15 +107,29 @@ fn shots_only() -> bool {
 }
 
 thread_local! {
-    static SETTINGS_WINDOW: std::cell::RefCell<Option<AnyWindowHandle>> = const { std::cell::RefCell::new(None) };
+    static SETTINGS_WINDOW: std::cell::RefCell<Option<(AnyWindowHandle, WeakEntity<ui::settings::SettingsView>)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The preferences window; brought forward when already open.
 fn open_settings(cx: &mut App) {
-    if let Some(handle) = SETTINGS_WINDOW.with(|w| *w.borrow()) {
-        if handle.update(cx, |_, window, _| window.activate_window()).is_ok() {
-            return;
-        }
+    settings_view(cx);
+}
+
+/// Preferences, on its About pane.
+fn open_about(cx: &mut App) {
+    if let Some((handle, view)) = settings_view(cx) {
+        handle.update(cx, |_, window, cx| view.update(cx, |view, cx| view.show_about(window, cx))).ok();
+    }
+}
+
+/// The preferences window, opened or brought forward, and its view.
+fn settings_view(cx: &mut App) -> Option<(AnyWindowHandle, Entity<ui::settings::SettingsView>)> {
+    if let Some((handle, view)) = SETTINGS_WINDOW.with(|w| w.borrow().clone())
+        && let Some(view) = view.upgrade()
+        && handle.update(cx, |_, window, _| window.activate_window()).is_ok()
+    {
+        return Some((handle, view));
     }
     let bounds = Bounds::centered(None, size(px(ui::settings::WIDTH), px(ui::settings::START_HEIGHT)), cx);
     let options = WindowOptions {
@@ -123,8 +138,14 @@ fn open_settings(cx: &mut App) {
         ..ui::chrome::window_options("Preferences", bounds, ui::chrome::BAR_HEIGHT)
     };
     match gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| ui::settings::SettingsView::new(window, cx))) {
-        Ok((handle, _)) => SETTINGS_WINDOW.with(|w| *w.borrow_mut() = Some(handle)),
-        Err(err) => eprintln!("could not open preferences: {err:#}"),
+        Ok((handle, view)) => {
+            SETTINGS_WINDOW.with(|w| *w.borrow_mut() = Some((handle, view.downgrade())));
+            Some((handle, view))
+        }
+        Err(err) => {
+            eprintln!("could not open preferences: {err:#}");
+            None
+        }
     }
 }
 
@@ -170,6 +191,8 @@ fn menus() -> Vec<Menu> {
     let app_menu = Menu {
         name: "TableMinus".into(),
         items: vec![
+            MenuItem::action("About TableMinus", About),
+            MenuItem::separator(),
             MenuItem::action("Preferences…", OpenSettings),
             MenuItem::separator(),
             MenuItem::action("Quit TableMinus", Quit),
@@ -289,8 +312,14 @@ fn menus() -> Vec<Menu> {
             disabled: false,
         },
     ];
+    // Off macOS, About ends the bar in a Help menu, as apps there have it.
+    let help = Menu {
+        name: "Help".into(),
+        items: vec![MenuItem::action("About TableMinus", About)],
+        disabled: false,
+    };
     match ui::system::MAC {
         true => std::iter::once(app_menu).chain(menus).collect(),
-        false => menus,
+        false => menus.into_iter().chain(std::iter::once(help)).collect(),
     }
 }

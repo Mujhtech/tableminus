@@ -211,7 +211,9 @@ system names it, a few of which differ there.
   of the interface, grid and editor, with a live preview, kept with its theme
   and mode; themes of your own as JSON files in the themes folder, from Add
   Theme…, Save as Theme… or Duplicate…, to rename, export or delete; a theme
-  file needs only the colours it wants, the rest are mixed from them); AI and
-  Agents
+  file needs only the colours it wants, the rest are mixed from them); AI,
+  Agents, and About (also About TableMinus in the app menu, Help off macOS:
+  the version and system, to copy; release notes, website and source; Report
+  a Bug and Request a Feature open a GitHub issue with them noted)
 - ⌘P open anything, ⌘K switch database, ⌘T new query, ⌘W close tab, ⌘R
   reload, ⌘0 sidebar

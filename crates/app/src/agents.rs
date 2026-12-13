@@ -754,7 +754,8 @@ fn feedback_about(agent: &str, engine: Option<tm_core::Driver>) -> String {
 }
 
 /// The system's name, version and processor, as `macOS 15.2 (aarch64)`.
-fn system() -> String {
+/// The system TableMinus runs on, with its architecture: "macOS 15.2 (aarch64)".
+pub(crate) fn system() -> String {
     #[cfg(target_os = "macos")]
     let name = std::process::Command::new("sw_vers")
         .arg("-productVersion")

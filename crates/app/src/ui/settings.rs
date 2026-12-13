@@ -2,7 +2,8 @@
 //! page, history), Appearance (themes, fonts and colours; see
 //! [`super::appearance`]), Editor (how the SQL editor helps while
 //! typing), Security (safe mode), AI (the assistant's
-//! provider, key, address and model) and Agents (the local MCP server).
+//! provider, key, address and model), Agents (the local MCP server) and
+//! About (the version, links and feedback).
 //! Changes apply at once and are saved; API keys go to the keychain.
 
 use std::{
@@ -49,6 +50,7 @@ enum Page {
     Security,
     Ai,
     Agents,
+    About,
 }
 
 impl Page {
@@ -63,6 +65,7 @@ impl Page {
             Page::Security => "Security",
             Page::Ai => "AI",
             Page::Agents => "Agents",
+            Page::About => "About",
         }
     }
 }
@@ -103,7 +106,7 @@ pub struct SettingsView {
 
 /// The window's width, whichever pane shows: wider off macOS, whose
 /// system fonts are wider, so every pane's name fits in a row.
-pub const WIDTH: f32 = if super::system::MAC { 680. } else { 740. };
+pub const WIDTH: f32 = if super::system::MAC { 750. } else { 820. };
 /// Its height as it opens, on General (each page then fits its own).
 pub const START_HEIGHT: f32 = 561.;
 
@@ -241,6 +244,11 @@ impl SettingsView {
         };
         this.load_ai_fields(window, cx);
         this
+    }
+
+    /// The About pane, as the app menu's About TableMinus opens it.
+    pub fn show_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_page(Page::About, window, cx);
     }
 
     fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -419,6 +427,7 @@ impl Render for SettingsView {
             Page::Security => self.security(&settings, cx),
             Page::Ai => self.ai(&settings, cx),
             Page::Agents => self.agents(&settings, cx),
+            Page::About => self.about(cx),
         };
         // The window takes the height of what the page shows.
         let fitted = self.fitted.clone();
@@ -537,6 +546,12 @@ impl Row {
 /// Rows in a rounded group, a hairline apart, under an optional heading.
 /// A token as shown: its prefix and last four characters, enough to tell
 /// it from another without showing it.
+/// The system TableMinus runs on, read once.
+fn running_on() -> &'static str {
+    static SYSTEM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SYSTEM.get_or_init(crate::agents::system)
+}
+
 fn masked(token: &str) -> String {
     let chars: Vec<char> = token.chars().collect();
     match chars.len() > 10 {
@@ -652,9 +667,89 @@ impl SettingsView {
                         .child(pane(Page::Keymap, IconName::Keyboard, cx))
                         .child(pane(Page::Security, IconName::ShieldCheck, cx))
                         .child(pane(Page::Ai, IconName::MessageSquareText, cx))
-                        .child(pane(Page::Agents, IconName::Bot, cx)),
+                        .child(pane(Page::Agents, IconName::Bot, cx))
+                        .child(pane(Page::About, IconName::Info, cx)),
                 ),
         )
+    }
+
+    /// What TableMinus is, which version, and where to read more or say
+    /// what's wrong.
+    fn about(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let muted = cx.theme().muted_foreground;
+        let version = env!("CARGO_PKG_VERSION");
+        let line = format!("TableMinus {version} · {}", running_on());
+        let open = |id: &'static str, url: String| {
+            Button::new(id).outline().small().label("Open").on_click(move |_, _, cx| cx.open_url(&url))
+        };
+        // A new issue with the version and system already written under it.
+        let report = |id: &'static str, label: &'static str, kind: tm_mcp::FeedbackKind| {
+            let line = line.clone();
+            Button::new(id).outline().small().label(label).on_click(move |_, _, cx| {
+                let issue = tm_mcp::Feedback { kind, title: String::new(), body: String::new(), engine: None };
+                cx.open_url(&issue.issue_url(&line));
+            })
+        };
+        let repository = env!("CARGO_PKG_REPOSITORY");
+        let homepage = env!("CARGO_PKG_HOMEPAGE");
+        let bare = |url: &'static str| url.trim_start_matches("https://");
+        vec![
+            v_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1()
+                .pt_2()
+                .child(img(super::connections::app_icon()).size(px(96.)).mb_1())
+                .child(div().text_xl().font_semibold().child("TableMinus"))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(format!("Version {version} on {}", running_on()))
+                        .child(Button::new("about-copy").xsmall().link().label("Copy").on_click({
+                            let line = line.clone();
+                            move |_, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(line.clone()));
+                                window.push_toast(Toast::success("Copied the version"), cx);
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("A native, keyboard-driven database client written in Rust with GPUI"),
+                )
+                .into_any_element(),
+            section(
+                None,
+                vec![
+                    Row::new("What's new")
+                        .description(format!("The notes of version {version}"))
+                        .control(open("about-notes", format!("{repository}/releases/tag/v{version}"))),
+                    Row::new("Website").description(bare(homepage)).control(open("about-website", homepage.into())),
+                    Row::new("Source code").description(bare(repository)).control(open("about-source", repository.into())),
+                    Row::new("Feedback")
+                        .description("A GitHub issue to fill in, with your version and system noted")
+                        .control(
+                            h_flex()
+                                .gap_2()
+                                .child(report("about-bug", "Report a Bug", tm_mcp::FeedbackKind::Bug))
+                                .child(report("about-feature", "Request a Feature", tm_mcp::FeedbackKind::Feature)),
+                        ),
+                ],
+                cx,
+            ),
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .text_center()
+                .text_xs()
+                .text_color(muted)
+                .child("MIT License · © 2026 Muhideen Mujeeb Adeoye")
+                .into_any_element(),
+        ]
     }
 
     /// A number with − and + beside it.

@@ -109,7 +109,7 @@ pub fn driver_badge(driver: Driver, size: f32, cx: &App) -> Div {
 }
 
 /// The default macOS appearance exported from the Icon Composer document.
-fn app_icon() -> Arc<Image> {
+pub(super) fn app_icon() -> Arc<Image> {
     static ICON: std::sync::OnceLock<Arc<Image>> = std::sync::OnceLock::new();
     ICON.get_or_init(|| {
         Arc::new(Image::from_bytes(
