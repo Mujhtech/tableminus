@@ -9,6 +9,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         h_flex,
+        searchable_list::SearchableVec,
         select::{Select, SelectState},
         v_flex,
     },
@@ -23,7 +24,7 @@ use super::sql_dialog;
 
 pub type Done = Rc<dyn Fn(&mut Window, &mut App)>;
 
-type ColumnSelect = SelectState<Vec<SharedString>>;
+type ColumnSelect = SelectState<SearchableVec<SharedString>>;
 const SKIP: &str = "(skip)";
 
 /// Ask for a CSV or JSON file, then show the import dialog for it.
@@ -170,7 +171,8 @@ impl ImportView {
             let selected = target.map(|ix| ix + 1).unwrap_or(0);
             let labels = labels.clone();
             self.selects.push(cx.new(|cx| {
-                SelectState::new(labels, Some(IndexPath::default().row(selected)), window, cx).searchable(true)
+                SelectState::new(SearchableVec::new(labels), Some(IndexPath::default().row(selected)), window, cx)
+                    .searchable(true)
             }));
         }
         cx.notify();

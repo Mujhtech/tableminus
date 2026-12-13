@@ -12,6 +12,7 @@ use gpui_kit::{
         h_flex,
         input::{Input, InputEvent, InputState},
         menu::{ContextMenuExt as _, PopupMenuItem},
+        searchable_list::SearchableVec,
         select::{Select, SelectEvent, SelectItem, SelectState},
         v_flex,
     },
@@ -199,7 +200,7 @@ struct Form {
     /// their values from here.
     base: ConnectionConfig,
     driver: Driver,
-    engine: Entity<SelectState<Vec<EngineItem>>>,
+    engine: Entity<SelectState<SearchableVec<EngineItem>>>,
     tag: Entity<SelectState<Vec<TagItem>>>,
     use_ssh: bool,
     name: Entity<InputState>,
@@ -512,13 +513,14 @@ impl ConnectionsView {
         let ssh = config.ssh.clone().unwrap_or_default();
         let selected = Driver::ALL.iter().position(|d| *d == driver).unwrap_or(0);
         let engine = cx.new(|cx| {
-            SelectState::new(Driver::ALL.map(EngineItem).to_vec(), Some(IndexPath::default().row(selected)), window, cx)
+            let engines = SearchableVec::new(Driver::ALL.map(EngineItem).to_vec());
+            SelectState::new(engines, Some(IndexPath::default().row(selected)), window, cx)
                 .searchable(true)
         });
         let subscription = cx.subscribe_in(
             &engine,
             window,
-            |this, _, event: &SelectEvent<Vec<EngineItem>>, window, cx| {
+            |this, _, event: &SelectEvent<SearchableVec<EngineItem>>, window, cx| {
                 if let SelectEvent::Confirm(Some(driver)) = event {
                     this.set_driver(*driver, window, cx);
                 }

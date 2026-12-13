@@ -16,6 +16,7 @@ use gpui_kit::{
         checkbox::Checkbox,
         h_flex,
         input::{Input, InputState},
+        searchable_list::SearchableVec,
         select::{Select, SelectEvent, SelectState},
         v_flex,
     },
@@ -27,7 +28,8 @@ use tm_schema::KeyFeatures;
 
 use super::toast::{Toast, ToastExt as _};
 
-type Choices = SelectState<Vec<SharedString>>;
+type Items = SearchableVec<SharedString>;
+type Choices = SelectState<Items>;
 /// Gets the key as filled in; an error keeps the form open, said.
 type Done = Rc<dyn Fn(ForeignKey, &mut Window, &mut App) -> Result<(), String>>;
 
@@ -99,8 +101,8 @@ fn find_table(table: &TableInfo, tables: &[TableInfo]) -> Option<usize> {
         .or_else(|| tables.iter().position(|t| t.name == table.name))
 }
 
-fn items(names: &[String]) -> Vec<SharedString> {
-    names.iter().map(|n| SharedString::from(n.clone())).collect()
+fn items(names: &[String]) -> Items {
+    SearchableVec::new(names.iter().map(|n| SharedString::from(n.clone())).collect::<Vec<_>>())
 }
 
 fn row(i: usize) -> Option<IndexPath> {
@@ -155,7 +157,8 @@ impl KeyForm {
             .then(|| cx.new(|cx| SelectState::new(actions(), row(action_at(&start.on_update)), window, cx)));
         let full = start.match_type.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("FULL"));
         let match_type = cx.new(|cx| {
-            SelectState::new(MATCHES.iter().map(|m| SharedString::from(*m)).collect(), row(full as usize), window, cx)
+            let matches: Vec<SharedString> = MATCHES.iter().map(|m| SharedString::from(*m)).collect();
+            SelectState::new(SearchableVec::new(matches), row(full as usize), window, cx)
         });
         let comment = cx.new(|cx| {
             InputState::new(window, cx).placeholder("What it's for").default_value(start.comment.clone().unwrap_or_default())
@@ -163,14 +166,15 @@ impl KeyForm {
         let subscriptions = vec![cx.subscribe_in(
             &ref_table,
             window,
-            |this, select, event: &SelectEvent<Vec<SharedString>>, window, cx| {
-                if let SelectEvent::Confirm(Some(_)) = event
-                    && let Some(ix) = select.read(cx).selected_index(cx)
+            |this, _, event: &SelectEvent<Items>, window, cx| {
+                // By its name: a search narrows the menu's rows, not the tables.
+                if let SelectEvent::Confirm(Some(name)) = event
+                    && let Some(ix) = this.tables.iter().position(|t| t.display_name() == name.as_ref())
                 {
                     for pair in &mut this.pairs {
                         pair.wanted = None;
                     }
-                    this.load_columns(ix.row, window, cx);
+                    this.load_columns(ix, window, cx);
                 }
             },
         )];
@@ -222,14 +226,15 @@ impl KeyForm {
         });
         let first = self.pairs.is_empty();
         let column = cx.new(|cx| SelectState::new(items(&self.columns), at.and_then(row), window, cx).searchable(true));
-        let ref_column = cx.new(|cx| SelectState::new(self.ref_columns.clone(), None, window, cx).searchable(true));
+        let ref_column =
+            cx.new(|cx| SelectState::new(SearchableVec::new(self.ref_columns.clone()), None, window, cx).searchable(true));
         if first {
             // The key's first column renames a key whose name wasn't typed,
             // and guesses the table it references.
             self._subscriptions.push(cx.subscribe_in(
                 &column,
                 window,
-                |this, _, event: &SelectEvent<Vec<SharedString>>, window, cx| {
+                |this, _, event: &SelectEvent<Items>, window, cx| {
                     let SelectEvent::Confirm(Some(column)) = event else {
                         return;
                     };
@@ -303,7 +308,7 @@ impl KeyForm {
             let wanted = pair.wanted.clone().or(chosen);
             let at = wanted.and_then(|w| names.iter().position(|n| n.as_ref() == w.as_str()));
             pair.ref_column.update(cx, |select, cx| {
-                select.set_items(names, window, cx);
+                select.set_items(SearchableVec::new(names), window, cx);
                 select.set_selected_index(at.and_then(row), window, cx);
             });
         }
@@ -312,8 +317,11 @@ impl KeyForm {
 
     /// The key as filled in, or what's missing.
     fn key(&self, cx: &App) -> Result<ForeignKey, &'static str> {
-        let ix = self.ref_table.read(cx).selected_index(cx).ok_or("Choose the table it references")?;
-        let ref_table = self.tables.get(ix.row).cloned().ok_or("Choose the table it references")?;
+        let name = self.ref_table.read(cx).selected_value().ok_or("Choose the table it references")?;
+        let ref_table = (self.tables.iter())
+            .find(|t| t.display_name() == name.as_ref())
+            .cloned()
+            .ok_or("Choose the table it references")?;
         let mut columns = Vec::new();
         let mut ref_columns = Vec::new();
         for pair in &self.pairs {

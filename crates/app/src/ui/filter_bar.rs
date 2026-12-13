@@ -8,6 +8,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, InputEvent, InputState},
+        searchable_list::SearchableVec,
         select::{Select, SelectEvent, SelectState},
         v_flex,
     },
@@ -28,9 +29,11 @@ pub enum FilterBarEvent {
 impl EventEmitter<FilterBarEvent> for FilterBar {}
 
 type Choices = SelectState<Vec<SharedString>>;
+/// Columns, which a search narrows.
+type ColumnChoices = SelectState<SearchableVec<SharedString>>;
 
 struct FilterRow {
-    column: Entity<Choices>,
+    column: Entity<ColumnChoices>,
     op: Entity<Choices>,
     value: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
@@ -85,7 +88,7 @@ impl FilterBar {
         for row in &self.rows {
             row.column.update(cx, |select, cx| {
                 let current = select.selected_value().cloned();
-                select.set_items(items.clone(), window, cx);
+                select.set_items(SearchableVec::new(items.clone()), window, cx);
                 if let Some(current) = current {
                     select.set_selected_value(&current, window, cx);
                 }
@@ -143,7 +146,7 @@ impl FilterBar {
             .and_then(|c| items.iter().position(|item| item.as_ref() == c))
             .unwrap_or(if self.columns.is_empty() { 0 } else { 1 });
         let column = cx.new(|cx| {
-            SelectState::new(items, Some(IndexPath::default().row(column_ix)), window, cx)
+            SelectState::new(SearchableVec::new(items), Some(IndexPath::default().row(column_ix)), window, cx)
                 .searchable(true)
         });
         let ops: Vec<SharedString> = Operator::ALL.iter().map(|op| op.label().into()).collect();
