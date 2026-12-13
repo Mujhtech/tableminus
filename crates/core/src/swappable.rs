@@ -65,6 +65,12 @@ impl Database for Swappable {
     fn stats(&self, table: &TableInfo) -> Result<TableStats> {
         self.current().stats(table)
     }
+    fn table_options(&self, table: &TableInfo) -> Result<crate::TableOptions> {
+        self.current().table_options(table)
+    }
+    fn table_choices(&self) -> Result<crate::TableChoices> {
+        self.current().table_choices()
+    }
     fn databases(&self) -> Result<Vec<String>> {
         self.current().databases()
     }

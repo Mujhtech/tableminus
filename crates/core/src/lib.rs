@@ -414,6 +414,84 @@ pub struct TableStructure {
     pub checks: Vec<CheckInfo>,
     /// `CREATE TABLE` / `CREATE VIEW` text, when the server can produce it.
     pub ddl: Option<String>,
+    /// What the table itself is set to: comment, storage, engine…
+    pub options: TableOptions,
+}
+
+/// A table's own settings, as far as its engine has them: PostgreSQL's
+/// persistence, tablespace and storage parameters, MySQL's engine,
+/// character set, collation, row format and next AUTO_INCREMENT,
+/// SQLite's STRICT and WITHOUT ROWID; a comment on both of the first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableOptions {
+    pub comment: Option<String>,
+    /// PostgreSQL: `UNLOGGED`, kept out of the write-ahead log.
+    pub unlogged: bool,
+    /// PostgreSQL: none for the database's default.
+    pub tablespace: Option<String>,
+    /// PostgreSQL's storage parameters, `name=value` (`fillfactor=70`).
+    pub params: Vec<String>,
+    /// MySQL: `InnoDB`, `MyISAM`…
+    pub engine: Option<String>,
+    /// MySQL: the table's default character set and collation, which its
+    /// new columns take.
+    pub charset: Option<String>,
+    pub collation: Option<String>,
+    /// MySQL: `Dynamic`, `Compact`, `Compressed`, `Redundant`.
+    pub row_format: Option<String>,
+    /// MySQL: the next AUTO_INCREMENT value.
+    pub auto_increment: Option<u64>,
+    /// SQLite: values must match their column's type.
+    pub strict: bool,
+    /// SQLite: the rows kept by their primary key, without a rowid.
+    pub without_rowid: bool,
+}
+
+/// Where a CREATE TABLE's column list ends: the byte just past its `)`,
+/// before the table's options (`STRICT`, `WITHOUT ROWID`, `ENGINE=…`).
+/// Quotes and nested parentheses are stepped over.
+pub fn create_table_end(sql: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    for (at, c) in sql.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q || (q == '[' && c == ']') => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"' | '`' | '[') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') if depth == 1 => return Some(at + 1),
+            (None, ')') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// SQLite's STRICT and WITHOUT ROWID, from the table's CREATE TABLE.
+pub fn sqlite_options(ddl: &str) -> TableOptions {
+    let Some(end) = create_table_end(ddl) else {
+        return TableOptions::default();
+    };
+    let tail = ddl[end..].split(';').next().unwrap_or_default().to_ascii_uppercase();
+    let words: Vec<&str> = tail.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()).collect();
+    TableOptions {
+        strict: words.contains(&"STRICT"),
+        without_rowid: words.windows(2).any(|w| w == ["WITHOUT", "ROWID"]),
+        ..TableOptions::default()
+    }
+}
+
+/// What a table's settings can be set to on a server, for choosing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableChoices {
+    /// MySQL's storage engines, the default first.
+    pub engines: Vec<String>,
+    /// MySQL's character sets, each with its default collation.
+    pub charsets: Vec<(String, String)>,
+    /// MySQL's collations, each with its character set.
+    pub collations: Vec<(String, String)>,
+    /// PostgreSQL's tablespaces.
+    pub tablespaces: Vec<String>,
 }
 
 /// What every driver provides. Implementations must be safe to call from any
@@ -465,7 +543,22 @@ pub trait Database: Send + Sync {
         Ok(vec![])
     }
 
-    /// Columns, indexes, foreign keys, triggers, checks and DDL together.
+    /// The table's own settings. SQLite's (and libSQL's, D1's) are read
+    /// from its CREATE TABLE.
+    fn table_options(&self, table: &TableInfo) -> Result<TableOptions> {
+        if self.dialect() == Dialect::Sqlite && table.kind == TableKind::Table {
+            return Ok(self.ddl(table)?.map(|ddl| sqlite_options(&ddl)).unwrap_or_default());
+        }
+        Ok(TableOptions::default())
+    }
+
+    /// What tables' settings can be set to here.
+    fn table_choices(&self) -> Result<TableChoices> {
+        Ok(TableChoices::default())
+    }
+
+    /// Columns, indexes, foreign keys, triggers, checks, DDL and the
+    /// table's settings together.
     fn structure(&self, table: &TableInfo) -> Result<TableStructure> {
         Ok(TableStructure {
             columns: self.columns(table)?,
@@ -474,6 +567,7 @@ pub trait Database: Send + Sync {
             triggers: self.triggers(table)?,
             checks: self.checks(table)?,
             ddl: self.ddl(table)?,
+            options: self.table_options(table)?,
         })
     }
 

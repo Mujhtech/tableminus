@@ -27,7 +27,7 @@ use postgres::{
 use postgres_native_tls::MakeTlsConnector;
 use tm_core::{
     CheckInfo, ColumnInfo, ConnectionConfig, Database, Dialect, Driver, ForeignKey, IndexInfo, IndexKey, ObjectInfo, ObjectKind,
-    QueryResult, TableColumns, TableInfo, TableKind, TableStats, TableStructure, TriggerInfo, Value,
+    QueryResult, TableChoices, TableColumns, TableInfo, TableKind, TableOptions, TableStats, TableStructure, TriggerInfo, Value,
 };
 
 /// `format('%I.%I', schema, name)::regclass`, for catalog queries.
@@ -302,7 +302,15 @@ impl Postgres {
                 Dialect::Postgres.quote_ident(&constraint)
             ));
         }
-        let mut ddl = format!("CREATE TABLE {name} (\n{}\n)", lines.join(",\n"));
+        let options = self.options_with(&mut client, schema, &table.name)?;
+        let unlogged = if options.unlogged { "UNLOGGED " } else { "" };
+        let mut ddl = format!("CREATE {unlogged}TABLE {name} (\n{}\n)", lines.join(",\n"));
+        if !options.params.is_empty() {
+            ddl.push_str(&format!("\nWITH ({})", options.params.join(", ")));
+        }
+        if let Some(tablespace) = &options.tablespace {
+            ddl.push_str(&format!("\nTABLESPACE {}", Dialect::Postgres.quote_ident(tablespace)));
+        }
         // How Greenplum spreads the rows over its segments.
         if self.engine == Driver::Greenplum {
             let spread = self
@@ -326,7 +334,34 @@ impl Postgres {
         )? {
             ddl.push_str(&format!("\n{};", row.get::<_, String>(0)));
         }
+        if let Some(comment) = &options.comment {
+            ddl.push_str(&format!("\nCOMMENT ON TABLE {name} IS {};", Dialect::Postgres.quote_str(comment)));
+        }
         Ok(Some(ddl))
+    }
+
+    /// The table's persistence, tablespace, storage parameters and comment.
+    fn options_with(&self, client: &mut Client, schema: &str, table: &str) -> Result<TableOptions> {
+        if self.redshift() {
+            return Ok(TableOptions::default());
+        }
+        let row = self.catalog_one(
+            client,
+            &format!(
+                "SELECT c.relpersistence = 'u', t.spcname::text, coalesce(c.reloptions, '{{}}')::text[], \
+                        obj_description(c.oid, 'pg_class') \
+                 FROM pg_class c LEFT JOIN pg_tablespace t ON t.oid = c.reltablespace \
+                 WHERE c.oid = {REGCLASS}"
+            ),
+            &[&schema, &table],
+        )?;
+        Ok(TableOptions {
+            unlogged: row.get(0),
+            tablespace: row.get(1),
+            params: row.get(2),
+            comment: tm_core::comment(row.get(3)),
+            ..TableOptions::default()
+        })
     }
 
     /// `sql`'s rows, prepared once for the connection (see `prepared`).
@@ -713,8 +748,26 @@ impl Database for Postgres {
             triggers: self.triggers(table)?,
             checks: self.checks(table)?,
             ddl: self.ddl_with(table, &columns)?,
+            options: self.table_options(table)?,
             columns,
         })
+    }
+
+    fn table_options(&self, table: &TableInfo) -> Result<TableOptions> {
+        let schema = table.schema.as_deref().unwrap_or("public");
+        self.options_with(&mut self.client.lock().unwrap(), schema, &table.name)
+    }
+
+    fn table_choices(&self) -> Result<TableChoices> {
+        if self.redshift() {
+            return Ok(TableChoices::default());
+        }
+        let rows = self.catalog(
+            &mut self.client.lock().unwrap(),
+            "SELECT spcname::text FROM pg_tablespace WHERE spcname <> 'pg_global' ORDER BY 1",
+            &[],
+        )?;
+        Ok(TableChoices { tablespaces: rows.iter().map(|row| row.get(0)).collect(), ..TableChoices::default() })
     }
 
     /// A check on one column names it, as a column's own check is kept.

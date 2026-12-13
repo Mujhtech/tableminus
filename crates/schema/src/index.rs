@@ -409,7 +409,7 @@ fn collation_sql(d: Dialect, collation: &str) -> String {
     }
 }
 
-fn params_sql(params: &[String]) -> Result<Vec<String>, SchemaError> {
+pub(crate) fn params_sql(params: &[String]) -> Result<Vec<String>, SchemaError> {
     params
         .iter()
         .map(|p| {
@@ -425,7 +425,7 @@ fn params_sql(params: &[String]) -> Result<Vec<String>, SchemaError> {
         .collect()
 }
 
-fn param_name(param: &str) -> &str {
+pub(crate) fn param_name(param: &str) -> &str {
     param.split_once('=').map_or(param, |(name, _)| name).trim()
 }
 

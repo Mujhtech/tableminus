@@ -21,7 +21,7 @@ use gpui_kit::{
 };
 use super::actions::{DeleteRows, InsertRow};
 use super::toast::{Toast, ToastExt as _};
-use tm_core::{Database, Dialect, ForeignKey, IndexInfo, QueryResult, TableInfo, TableKind, TableStats, TableStructure, Value};
+use tm_core::{Database, Dialect, ForeignKey, IndexInfo, QueryResult, TableOptions, TableInfo, TableKind, TableStats, TableStructure, Value};
 use tm_edit::{ChangeSet, Pending};
 
 use super::{
@@ -65,6 +65,8 @@ pub struct Queued {
 enum Made {
     Index(IndexInfo),
     Key(ForeignKey),
+    /// The table's settings.
+    Options(TableOptions),
 }
 
 impl Queued {
@@ -536,6 +538,7 @@ impl StructureView {
                     (false, Some(row), Some(Made::Key(key))) if row < self.structure.foreign_keys.len() => {
                         self.structure.foreign_keys[row] = key;
                     }
+                    (false, None, Some(Made::Options(options))) => self.structure.options = options,
                     _ => {}
                 }
             }
@@ -877,6 +880,72 @@ impl StructureView {
         let columns = s.columns.iter().map(|c| c.name.clone()).collect();
         let triggers = s.triggers.iter().filter_map(|t| t.definition.clone()).collect();
         (s.ddl.clone(), columns, triggers)
+    }
+
+    /// The table's settings as they'll be: a pending change's, else as read.
+    fn options_shown(&self) -> (&TableOptions, bool) {
+        let pending = self.queued.iter().rev().find_map(|q| match &q.made {
+            Some(Made::Options(options)) => Some(options),
+            _ => None,
+        });
+        (pending.unwrap_or(&self.structure.options), pending.is_some())
+    }
+
+    /// Change the table's settings: comment, engine, storage…
+    fn edit_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.frozen || !self.editable() {
+            return;
+        }
+        let dialect = self.db.dialect();
+        let (start, _) = self.options_shown();
+        let (start, table, weak) = (start.clone(), self.table.clone(), cx.entity().downgrade());
+        super::table_options::open(
+            self.db.clone(),
+            &self.table,
+            &start,
+            move |options, window, cx| {
+                let Some(this) = weak.upgrade() else {
+                    return Ok(());
+                };
+                this.update(cx, |this, cx| {
+                    let (ddl, columns, triggers) = this.rebuild_parts();
+                    let rebuild = ddl.as_deref().map(|ddl| tm_schema::Rebuild { ddl, columns: &columns, triggers: &triggers });
+                    let statements =
+                        tm_schema::alter_table_options(dialect, &table, &this.structure.options, &options, rebuild.as_ref())
+                            .map_err(|e| e.to_string())?;
+                    // This change stands for any made before it.
+                    let mine = |q: &Queued| matches!(q.made, Some(Made::Options(_)));
+                    let earlier: Vec<Queued> = this.queued.iter().filter(|q| mine(q)).cloned().collect();
+                    this.queued.retain(|q| !mine(q));
+                    if statements.is_empty() {
+                        this.show(cx);
+                        cx.notify();
+                        return Ok(());
+                    }
+                    let sqlite = dialect == Dialect::Sqlite;
+                    let queued = Queued {
+                        section: Section::Info,
+                        drop: false,
+                        statements,
+                        rebuild: sqlite,
+                        row: None,
+                        adds: None,
+                        edits: Some(vec![]),
+                        made: Some(Made::Options(options)),
+                    };
+                    let before = this.queued.len();
+                    this.queue(queued, window, cx);
+                    if this.queued.len() == before {
+                        this.queued.extend(earlier);
+                        this.show(cx);
+                    }
+                    cx.notify();
+                    Ok(())
+                })
+            },
+            window,
+            cx,
+        );
     }
 
     fn new_foreign_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1375,19 +1444,36 @@ impl StructureView {
                     .into_any_element(),
             ),
             Section::Info => Some(
-                Button::new("reload-stats")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::RefreshCw)
-                    .label("Refresh")
-                    .loading(self.stats_spin.turning() || self.stats.is_none())
-                    .loading_icon(IconName::RefreshCw)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.stats_spin.start(cx);
-                        this.stats = None;
-                        this.load_stats(cx);
-                        this.show(cx);
-                    }))
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("reload-stats")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .label("Refresh")
+                            .loading(self.stats_spin.turning() || self.stats.is_none())
+                            .loading_icon(IconName::RefreshCw)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.stats_spin.start(cx);
+                                this.stats = None;
+                                this.load_stats(cx);
+                                this.show(cx);
+                            })),
+                    )
+                    .when(self.editable() && tm_schema::table_features(self.db.dialect()).any(), |row| {
+                        row.child(
+                            Button::new("edit-options")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::SquarePen)
+                                .label("Edit Options")
+                                .accessibility_label("Edit the table's options")
+                                .tooltip("Comment, storage and the table's other settings")
+                                .disabled(self.frozen)
+                                .on_click(cx.listener(|this, _, window, cx| this.edit_options(window, cx))),
+                        )
+                    })
                     .into_any_element(),
             ),
             _ => None,
@@ -1428,12 +1514,20 @@ impl StructureView {
                 .child(div().text_xs().text_color(muted).child(note.unwrap_or(" ")))
         };
         let storage = stats.filter(|s| s.data_bytes.is_some() || s.index_bytes.is_some() || !s.more_sizes.is_empty());
+        let view = self.table.kind == TableKind::View;
+        let features = tm_schema::table_features(self.db.dialect());
+        // Settings show under Options, which can change them.
+        let in_options = features.any() && !view;
         let mut details: Vec<(String, String)> = Vec::new();
-        if let Some(comment) = stats.and_then(|s| s.comment.clone()) {
+        if let Some(comment) = stats.and_then(|s| s.comment.clone()).filter(|_| !in_options) {
             details.push(("Comment".into(), comment));
         }
-        details.extend(stats.map(|s| s.extra.clone()).unwrap_or_default());
-        let view = self.table.kind == TableKind::View;
+        let settings = ["Engine", "Row format", "Collation", "Next auto-increment"];
+        details.extend(
+            stats.map(|s| s.extra.clone()).unwrap_or_default().into_iter().filter(|(key, _)| !(in_options && settings.contains(&key.as_str()))),
+        );
+        let (options, pending) = self.options_shown();
+        let options = option_rows(features, options);
         v_flex()
             .id("info")
             .size_full()
@@ -1461,6 +1555,55 @@ impl StructureView {
             .when_some(self.stats.as_ref().and_then(|s| s.as_ref().err()), |this, err| {
                 this.child(
                     div().text_xs().text_color(theme.danger).child(format!("Couldn't read its size and row count: {err}")),
+                )
+            })
+            .when(in_options, |this| {
+                this.child(
+                    v_flex()
+                        .max_w(px(820.))
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .px_1()
+                                .gap_2()
+                                .child(div().text_xs().font_semibold().text_color(muted).child("Options"))
+                                .when(pending, |row| {
+                                    row.child(
+                                        div()
+                                            .px_1p5()
+                                            .rounded(px(4.))
+                                            .bg(theme.warning.opacity(0.15))
+                                            .text_xs()
+                                            .text_color(theme.warning)
+                                            .child("Changes at the commit"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            v_flex()
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(border)
+                                .bg(fill)
+                                .children(options.into_iter().enumerate().map(|(ix, (key, value))| {
+                                    let unset = value.is_none();
+                                    h_flex()
+                                        .px_3()
+                                        .py_2()
+                                        .gap_4()
+                                        .items_start()
+                                        .text_sm()
+                                        .when(ix > 0, |this| this.border_t_1().border_color(border))
+                                        .child(div().w(px(160.)).flex_shrink_0().text_color(muted).child(key))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .when(unset, |d| d.text_color(muted))
+                                                .child(value.unwrap_or_else(|| "—".into())),
+                                        )
+                                })),
+                        ),
                 )
             })
             .when(!details.is_empty(), |this| {
@@ -1491,6 +1634,30 @@ impl StructureView {
             })
             .into_any_element()
     }
+}
+
+/// The table's settings, as Info lists them: each the engine has, `None`
+/// where it isn't set.
+fn option_rows(f: tm_schema::TableFeatures, o: &TableOptions) -> Vec<(&'static str, Option<String>)> {
+    let yes = |on: bool| Some(if on { "Yes" } else { "No" }.to_string());
+    let mut rows = Vec::new();
+    let mut add = |has: bool, key: &'static str, value: Option<String>| {
+        if has {
+            rows.push((key, value));
+        }
+    };
+    add(f.comment, "Comment", o.comment.clone());
+    add(f.engine, "Engine", o.engine.clone());
+    add(f.charset, "Character set", o.charset.clone());
+    add(f.charset, "Collation", o.collation.clone());
+    add(f.row_format, "Row format", o.row_format.clone());
+    add(f.auto_increment, "Next auto-increment", o.auto_increment.map(|n| n.to_string()));
+    add(f.tablespace, "Tablespace", Some(o.tablespace.clone().unwrap_or_else(|| "Default".into())));
+    add(f.params, "Storage parameters", (!o.params.is_empty()).then(|| o.params.join(", ")));
+    add(f.unlogged, "Unlogged", yes(o.unlogged));
+    add(f.strict, "Strict", yes(o.strict));
+    add(f.without_rowid, "Without rowid", yes(o.without_rowid));
+    rows
 }
 
 /// Info's Storage: what of the size is rows and what indexes, as a bar and

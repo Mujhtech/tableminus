@@ -323,6 +323,12 @@ impl Database for Held {
     fn stats(&self, table: &TableInfo) -> Result<TableStats> {
         self.db.stats(table)
     }
+    fn table_options(&self, table: &TableInfo) -> Result<tm_core::TableOptions> {
+        self.db.table_options(table)
+    }
+    fn table_choices(&self) -> Result<tm_core::TableChoices> {
+        self.db.table_choices()
+    }
     fn databases(&self) -> Result<Vec<String>> {
         self.db.databases()
     }

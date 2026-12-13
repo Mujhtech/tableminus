@@ -134,6 +134,12 @@ impl Database for Sessions {
     fn stats(&self, table: &TableInfo) -> Result<TableStats> {
         self.reader().stats(table)
     }
+    fn table_options(&self, table: &TableInfo) -> Result<tm_core::TableOptions> {
+        self.reader().table_options(table)
+    }
+    fn table_choices(&self) -> Result<tm_core::TableChoices> {
+        self.reader().table_choices()
+    }
     fn databases(&self) -> Result<Vec<String>> {
         self.reader().databases()
     }

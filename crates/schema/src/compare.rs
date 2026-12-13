@@ -240,6 +240,9 @@ impl Compare<'_> {
             Some(ddl) => {
                 diff.push(Step::CreateTables, self.retarget(ddl));
                 self.schema_note(&mut diff);
+                if let Some(space) = &s.options.tablespace {
+                    diff.notes.push(format!("It's kept in the tablespace {space}, which the target needs too."));
+                }
             }
             None => {
                 let columns: Vec<ColumnDef> = s.columns.iter().map(ColumnDef::from).collect();
@@ -711,6 +714,17 @@ mod tests {
         assert!(diffs[0].statements[0].1.contains("DROP CONSTRAINT \"b\", ADD CONSTRAINT \"b\""), "{:?}", diffs[0].statements);
         // MySQL can't say it: the keys are the same.
         assert!(diff(Dialect::Mysql, ("a", &[(orders.clone(), s)]), ("b", &target)).is_empty());
+    }
+
+    #[test]
+    fn a_new_table_says_where_it_was_kept() {
+        let ddl = "CREATE TABLE \"public\".\"logs\" (\n  \"id\" integer NOT NULL\n)\nTABLESPACE \"fast\";";
+        let mut logs = table("logs", vec![column("id", "integer", false)], Some(ddl));
+        let diffs = diff(Dialect::Postgres, ("a", std::slice::from_ref(&logs)), ("b", &[]));
+        assert!(diffs[0].notes.is_empty(), "{:?}", diffs[0].notes);
+        logs.1.options.tablespace = Some("fast".into());
+        let diffs = diff(Dialect::Postgres, ("a", &[logs]), ("b", &[]));
+        assert_eq!(diffs[0].notes, ["It's kept in the tablespace fast, which the target needs too."]);
     }
 
     #[test]

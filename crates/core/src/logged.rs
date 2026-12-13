@@ -261,6 +261,12 @@ impl Database for Logged {
     fn stats(&self, table: &TableInfo) -> Result<TableStats> {
         self.log(|| format!("-- size of {}", table.display_name()), || self.db.stats(table))
     }
+    fn table_options(&self, table: &TableInfo) -> Result<crate::TableOptions> {
+        self.log(|| format!("-- settings of {}", table.display_name()), || self.db.table_options(table))
+    }
+    fn table_choices(&self) -> Result<crate::TableChoices> {
+        self.log(|| "-- engines, character sets and tablespaces".into(), || self.db.table_choices())
+    }
     fn databases(&self) -> Result<Vec<String>> {
         self.log(|| "-- list databases".into(), || self.db.databases())
     }

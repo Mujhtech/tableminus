@@ -17,6 +17,7 @@ mod ddl;
 mod enums;
 mod foreign;
 mod index;
+mod options;
 mod processes;
 mod routines;
 mod users;
@@ -41,6 +42,7 @@ pub use foreign::{
     foreign_key_features, has_on_update,
 };
 pub use index::{IndexFeatures, alter_index, index_features, make_index, parse_params, remove_index};
+pub use options::{ROW_FORMATS, TableFeatures, alter_table_options, create_table_with, table_features};
 pub use routines::{drop_object, makes_objects, new_object};
 pub use tables::{duplicate_table, move_to_schema, moves_to_schema, rename_table};
 pub use triggers::{drop_trigger, edit_trigger, makes_triggers, new_trigger};

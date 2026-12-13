@@ -18,7 +18,7 @@ use gpui_kit::{
 use super::toast::{Toast, ToastExt as _};
 use tm_core::{ColumnInfo, Database, Dialect, TableInfo};
 
-use super::{column_editor::ColumnEditor, sql_dialog};
+use super::{column_editor::ColumnEditor, sql_dialog, table_options::OptionsForm};
 
 pub type Created = Rc<dyn Fn(TableInfo, &mut Window, &mut App)>;
 
@@ -79,6 +79,9 @@ struct NewTable {
     schema: Option<String>,
     name: Entity<InputState>,
     columns: Entity<ColumnEditor>,
+    /// The table's own settings, where the engine has any; shown on asking.
+    options: Option<Entity<OptionsForm>>,
+    show_options: bool,
     on_created: Created,
     running: bool,
     _subscription: Subscription,
@@ -109,11 +112,18 @@ impl NewTable {
         // Start with an id column the user can change.
         let starters = starter_columns(dialect);
         columns.update(cx, |editor, cx| editor.add_rows(&starters, cx));
+        let options = tm_schema::table_features(dialect).any().then(|| {
+            let form = cx.new(|cx| OptionsForm::new(dialect, &Default::default(), window, cx));
+            super::table_options::load_choices(db.clone(), &form, window, cx);
+            form
+        });
         Self {
             db,
             schema,
             name,
             columns,
+            options,
+            show_options: false,
             on_created,
             running: false,
             _subscription: subscription,
@@ -132,15 +142,22 @@ impl NewTable {
         };
         let definitions = self.columns.update(cx, |editor, cx| editor.definitions(cx));
         let dialect = self.db.dialect();
-        let statement = match tm_schema::create_table(dialect, &table, &definitions) {
-            Ok(statement) => statement,
+        let options = match self.options.as_ref().map(|form| form.read(cx).options(cx)).transpose() {
+            Ok(options) => options.unwrap_or_default(),
+            Err(err) => {
+                self.show_options = true;
+                window.push_toast(Toast::info(err), cx);
+                return;
+            }
+        };
+        let mut to_run = match tm_schema::create_table_with(dialect, &table, &definitions, &options) {
+            Ok(statements) => statements,
             Err(err) => {
                 window.push_toast(Toast::error(err.to_string()), cx);
                 return;
             }
         };
         let weak = cx.entity().downgrade();
-        let mut to_run = vec![statement];
         to_run.extend(tm_schema::column_comments(dialect, &table, &definitions));
         sql_dialog::confirm(window, cx, "Create table?", None, &to_run.clone(), dialect, "Create", false, move |window, cx| {
             let (statements, table) = (to_run.clone(), table.clone());
@@ -246,6 +263,28 @@ impl Render for NewTable {
                             .child("Double-click a cell to type in it, or pick a value from its menu."),
                     ),
             )
+            .when_some(self.options.clone(), |d, form| {
+                let open = self.show_options;
+                d.child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex().child(
+                                Button::new("new-table-options")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if open { IconName::ChevronDown } else { IconName::ChevronRight })
+                                    .label("Table options")
+                                    .tooltip(if open { "Hide the table's options" } else { "Comment, storage and more" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_options = !this.show_options;
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                        .when(open, |d| d.child(form)),
+                )
+            })
             .child(
                 h_flex()
                     .gap_2()

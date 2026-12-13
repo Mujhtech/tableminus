@@ -12,7 +12,7 @@ use mysql::{
 };
 use tm_core::{
     CheckInfo, ColumnInfo, ConnectionConfig, Database, Dialect, Driver, ForeignKey, IndexInfo, IndexKey, ObjectInfo,
-    ObjectKind, QueryResult, TableColumns, TableInfo, TableKind, TableStats, TriggerInfo, Value,
+    ObjectKind, QueryResult, TableChoices, TableColumns, TableInfo, TableKind, TableOptions, TableStats, TriggerInfo, Value,
 };
 
 /// `character_set` of binary columns (BLOB, VARBINARY, BINARY).
@@ -75,6 +75,14 @@ impl Mysql {
     fn singlestore(&self) -> bool {
         self.engine == Driver::SingleStore
     }
+}
+
+/// The next AUTO_INCREMENT value SHOW CREATE TABLE gives, from the table
+/// options after its columns (`) ENGINE=InnoDB AUTO_INCREMENT=4 …`).
+fn next_auto_increment(ddl: &str) -> Option<u64> {
+    let options = &ddl[ddl.rfind("\n)")?..];
+    let at = options.find(" AUTO_INCREMENT=")? + " AUTO_INCREMENT=".len();
+    options[at..].split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
 /// Whether the server shows defaults as SQL: MariaDB from 10.2.7
@@ -545,6 +553,56 @@ impl Database for Mysql {
         Ok(row
             .and_then(|row| row.get_opt::<String, _>(1).and_then(|v| v.ok()))
             .map(|ddl| format!("{ddl};")))
+    }
+
+    fn table_options(&self, table: &TableInfo) -> Result<TableOptions> {
+        if table.kind != TableKind::Table {
+            return Ok(TableOptions::default());
+        }
+        type Row = (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+        let read: Option<Row> = {
+            let mut conn = self.conn.lock().unwrap();
+            conn.exec_first(
+                "SELECT CAST(t.ENGINE AS CHAR), CAST(t.TABLE_COLLATION AS CHAR), CAST(c.CHARACTER_SET_NAME AS CHAR), \
+                        CAST(t.ROW_FORMAT AS CHAR), CAST(t.TABLE_COMMENT AS CHAR) \
+                 FROM information_schema.TABLES t \
+                 LEFT JOIN information_schema.COLLATIONS c ON c.COLLATION_NAME = t.TABLE_COLLATION \
+                 WHERE t.TABLE_SCHEMA = COALESCE(?, DATABASE()) AND t.TABLE_NAME = ?",
+                (table.schema.clone(), table.name.clone()),
+            )?
+        };
+        let Some((engine, collation, charset, row_format, comment)) = read else {
+            return Ok(TableOptions::default());
+        };
+        // information_schema keeps AUTO_INCREMENT for a while (MySQL 8);
+        // SHOW CREATE TABLE has it as it is.
+        let auto_increment = self.ddl(table).ok().flatten().and_then(|ddl| next_auto_increment(&ddl));
+        Ok(TableOptions {
+            engine,
+            charset,
+            collation,
+            row_format,
+            auto_increment,
+            comment: tm_core::comment(comment),
+            ..TableOptions::default()
+        })
+    }
+
+    fn table_choices(&self) -> Result<TableChoices> {
+        let mut conn = self.conn.lock().unwrap();
+        let engines: Vec<String> = conn.query(
+            "SELECT CAST(ENGINE AS CHAR) FROM information_schema.ENGINES WHERE SUPPORT IN ('YES', 'DEFAULT') \
+             ORDER BY SUPPORT = 'DEFAULT' DESC, ENGINE",
+        )?;
+        let charsets: Vec<(String, String)> = conn.query(
+            "SELECT CAST(CHARACTER_SET_NAME AS CHAR), CAST(DEFAULT_COLLATE_NAME AS CHAR) \
+             FROM information_schema.CHARACTER_SETS ORDER BY 1",
+        )?;
+        let collations: Vec<(String, Option<String>)> = conn.query(
+            "SELECT CAST(COLLATION_NAME AS CHAR), CAST(CHARACTER_SET_NAME AS CHAR) FROM information_schema.COLLATIONS ORDER BY 1",
+        )?;
+        let collations = collations.into_iter().filter_map(|(name, charset)| Some((name, charset?))).collect();
+        Ok(TableChoices { engines, charsets, collations, ..TableChoices::default() })
     }
 
     fn triggers(&self, table: &TableInfo) -> Result<Vec<TriggerInfo>> {

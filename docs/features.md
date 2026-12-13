@@ -81,7 +81,13 @@ system names it, a few of which differ there.
   Edit, to change it: PostgreSQL renames, defers, validates and comments
   in place, other changes drop and add it in one ALTER TABLE (MySQL in two
   when the name stays; SQLite by rebuilding); triggers, table info (rows,
-  size), DDL; new table. Compare Structure (File menu) sets this database's
+  size) with the table's options, DDL; new table. A table's options are
+  set when it's made (New Table's Table options) and changed with Edit
+  Options on the Info tab: its comment; on PostgreSQL UNLOGGED, the
+  tablespace and storage parameters (fillfactor, autovacuum…); on MySQL the
+  engine, character set, collation, row format and next AUTO_INCREMENT,
+  picked from what the server offers; on SQLite STRICT and WITHOUT ROWID
+  (by rebuilding the table). Compare Structure (File menu) sets this database's
   tables and views (the target) against another saved connection's (the
   source) and writes what makes them match, to open in a query tab or run
   from the dialog (in one transaction where the engine can undo DDL). It
