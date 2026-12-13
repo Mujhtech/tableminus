@@ -272,6 +272,7 @@ impl Database for Vertica {
             columns: rows.iter().map(|row| text(&row[1])).collect(),
             unique: true,
             primary: true,
+            ..Default::default()
         }])
     }
 

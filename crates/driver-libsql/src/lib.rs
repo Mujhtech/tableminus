@@ -254,6 +254,7 @@ impl Database for Libsql {
                 columns: columns.into_iter().map(|c| c[2].clone()).collect(),
                 unique: row[2] == "1",
                 primary: row[3] == "pk",
+                ..Default::default()
             })
             .collect())
     }

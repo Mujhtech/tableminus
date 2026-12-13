@@ -617,7 +617,7 @@ mod tests {
     }
 
     fn index(name: &str, column: &str) -> IndexInfo {
-        IndexInfo { name: name.into(), columns: vec![column.into()], unique: false, primary: false }
+        IndexInfo { name: name.into(), columns: vec![column.into()], ..Default::default() }
     }
 
     fn table(name: &str, columns: Vec<ColumnInfo>, ddl: Option<&str>) -> (TableInfo, TableStructure) {

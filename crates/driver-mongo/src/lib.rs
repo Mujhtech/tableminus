@@ -815,6 +815,7 @@ impl Database for Mongo {
                         })
                         .collect(),
                     name,
+                    ..Default::default()
                 }
             })
             .collect())

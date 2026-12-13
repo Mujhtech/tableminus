@@ -5,7 +5,7 @@ use std::{sync::Mutex, time::Instant};
 use anyhow::{Context as _, Result};
 use rusqlite::{Connection, types::ValueRef};
 use tm_core::{
-    CheckInfo, ColumnInfo, Database, Dialect, ForeignKey, IndexInfo, QueryResult, TableColumns, TableInfo, TableKind,
+    CheckInfo, ColumnInfo, Database, Dialect, ForeignKey, IndexInfo, IndexKey, QueryResult, TableColumns, TableInfo, TableKind,
     TableStats, TriggerInfo, Value,
 };
 
@@ -184,25 +184,49 @@ impl Database for Sqlite {
 
     fn indexes(&self, table: &TableInfo) -> Result<Vec<IndexInfo>> {
         let conn = self.conn.lock().unwrap();
-        let list: Vec<(String, bool, String)> = conn
-            .prepare("SELECT name, \"unique\", origin FROM pragma_index_list(?1) ORDER BY seq DESC")?
+        let list: Vec<(String, bool, String, Option<String>)> = conn
+            .prepare(
+                "SELECT l.name, l.\"unique\", l.origin, m.sql FROM pragma_index_list(?1) l \
+                 LEFT JOIN sqlite_master m ON m.type = 'index' AND m.name = l.name ORDER BY l.seq DESC",
+            )?
             .query_map([&table.name], |row| {
-                Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?))
+                Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?, row.get(3)?))
             })?
             .collect::<Result<_, _>>()?;
         let mut indexes = Vec::new();
-        for (name, unique, origin) in list {
-            let columns = conn
-                .prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?
-                .query_map([&name], |row| {
-                    Ok(row.get::<_, Option<String>>(0)?.unwrap_or_else(|| "<expression>".into()))
-                })?
+        for (name, unique, origin, sql) in list {
+            // The keys as written, for the expressions SQLite doesn't name.
+            let (written, predicate) = sql.as_deref().and_then(index_parts).unwrap_or_default();
+            let mut columns = Vec::new();
+            let mut keys = Vec::new();
+            let parts: Vec<(Option<String>, bool, Option<String>)> = conn
+                .prepare("SELECT name, \"desc\", coll FROM pragma_index_xinfo(?1) WHERE key = 1 ORDER BY seqno")?
+                .query_map([&name], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?)))?
                 .collect::<Result<_, _>>()?;
+            for (ix, (column, descending, collation)) in parts.into_iter().enumerate() {
+                let expression = column.is_none();
+                columns.push(column.unwrap_or_else(|| {
+                    written.get(ix).map(|key| key_expression(key).to_string()).unwrap_or_else(|| "<expression>".into())
+                }));
+                keys.push(IndexKey {
+                    expression,
+                    descending,
+                    collation: collation.filter(|c| !c.eq_ignore_ascii_case("BINARY")),
+                    ..IndexKey::default()
+                });
+            }
+            while keys.last().is_some_and(|key| *key == IndexKey::default()) {
+                keys.pop();
+            }
             indexes.push(IndexInfo {
                 name,
                 columns,
                 unique,
                 primary: origin == "pk",
+                keys,
+                predicate,
+                constraint: origin == "u",
+                ..IndexInfo::default()
             });
         }
         // An INTEGER PRIMARY KEY is the rowid and has no index of its own.
@@ -219,6 +243,7 @@ impl Database for Sqlite {
                         columns: pk,
                         unique: true,
                         primary: true,
+                        ..IndexInfo::default()
                     },
                 );
             }
@@ -404,6 +429,102 @@ pub fn server_error(err: &(dyn std::error::Error + 'static)) -> Option<tm_core::
         code: (code.extended_code != 1).then(|| code.extended_code.to_string()),
         ..Default::default()
     })
+}
+
+/// The keys and condition of a `CREATE INDEX`: each key as written (its
+/// collation and order still on it), and what follows `WHERE`.
+fn index_parts(sql: &str) -> Option<(Vec<String>, Option<String>)> {
+    // The key list is the first parenthesis outside quotes: a name can't
+    // hold one unquoted.
+    let mut quote: Option<char> = None;
+    let mut depth = 0usize;
+    let (mut open, mut close) = (None, None);
+    let mut commas = Vec::new();
+    for (at, c) in sql.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            None if matches!(c, '\'' | '"' | '`') => quote = Some(c),
+            None if c == '[' => quote = Some(']'),
+            None => {}
+        }
+        match c {
+            '(' => {
+                if depth == 0 && open.is_none() {
+                    open = Some(at);
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 && close.is_none() {
+                    close = Some(at);
+                    break;
+                }
+            }
+            ',' if depth == 1 => commas.push(at),
+            _ => {}
+        }
+    }
+    let (open, close) = (open?, close?);
+    let mut keys = Vec::new();
+    let mut start = open + 1;
+    for comma in commas.into_iter().chain([close]) {
+        keys.push(sql[start..comma].trim().to_string());
+        start = comma + 1;
+    }
+    let rest = sql[close + 1..].trim().trim_end_matches(';').trim();
+    let predicate = rest
+        .get(..5)
+        .filter(|word| word.eq_ignore_ascii_case("WHERE"))
+        .map(|_| rest[5..].trim().to_string())
+        .filter(|p| !p.is_empty());
+    Some((keys, predicate))
+}
+
+/// A key as written, without its order and collation, nor the parentheses
+/// around the whole of it: `lower(name) COLLATE NOCASE DESC` gives
+/// `lower(name)`.
+fn key_expression(key: &str) -> &str {
+    let mut text = key.trim();
+    for word in ["ASC", "DESC"] {
+        if text.len() > word.len()
+            && text[text.len() - word.len()..].eq_ignore_ascii_case(word)
+            && text[..text.len() - word.len()].ends_with(char::is_whitespace)
+        {
+            text = text[..text.len() - word.len()].trim_end();
+        }
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() > 2 && words[words.len() - 2].eq_ignore_ascii_case("COLLATE") {
+        let cut = text.len() - words[words.len() - 1].len();
+        text = text[..cut].trim_end();
+        text = text[..text.len() - "COLLATE".len()].trim_end();
+    }
+    match text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        Some(inner) if balanced(inner) => inner,
+        _ => text,
+    }
+}
+
+/// Whether every parenthesis in `text` closes, none before it opens.
+fn balanced(text: &str) -> bool {
+    let mut depth = 0i32;
+    for c in text.chars() {
+        depth += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        if depth < 0 {
+            return false;
+        }
+    }
+    depth == 0
 }
 
 #[cfg(test)]
@@ -668,5 +789,41 @@ mod tests {
         let stats = db.stats(&TableInfo::new("t")).unwrap();
         assert_eq!((stats.rows, stats.estimated), (Some(2), false));
         assert_eq!(db.explain("SELECT * FROM t").unwrap().columns.len(), 4);
+    }
+
+    #[test]
+    fn indexes_say_their_order_collation_expressions_and_condition() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, email TEXT UNIQUE, gone INT); \
+             CREATE INDEX by_name ON people (name COLLATE NOCASE DESC, id); \
+             CREATE UNIQUE INDEX live_email ON people (lower(email), (id + 1) DESC) WHERE gone IS NULL;",
+        )
+        .unwrap();
+        let interrupt = conn.get_interrupt_handle();
+        let db = Sqlite { conn: Mutex::new(conn), interrupt };
+        let indexes = db.indexes(&TableInfo::new("people")).unwrap();
+        let find = |name: &str| indexes.iter().find(|i| i.name == name).unwrap().clone();
+        let by_name = find("by_name");
+        assert_eq!(by_name.columns, ["name", "id"]);
+        assert_eq!(by_name.keys_text(), "name COLLATE NOCASE DESC, id");
+        assert_eq!(by_name.predicate, None);
+        let live = find("live_email");
+        assert_eq!(live.columns, ["lower(email)", "id + 1"]);
+        assert!(live.unique && live.key(0).expression && live.key(1).expression && live.key(1).descending);
+        assert_eq!(live.predicate.as_deref(), Some("gone IS NULL"));
+        let constraint = indexes.iter().find(|i| i.name.starts_with("sqlite_autoindex")).unwrap();
+        assert!(constraint.constraint && constraint.unique && constraint.columns == ["email"]);
+        assert!(indexes[0].primary && indexes[0].columns == ["id"]);
+    }
+
+    #[test]
+    fn a_create_index_splits_into_keys_and_condition() {
+        let (keys, predicate) =
+            index_parts("CREATE INDEX \"a(b\" ON t (x, substr(y, 1, 2) DESC, \"c,d\") where x > 0;").unwrap();
+        assert_eq!(keys, ["x", "substr(y, 1, 2) DESC", "\"c,d\""]);
+        assert_eq!(predicate.as_deref(), Some("x > 0"));
+        assert_eq!(key_expression("(a + b) COLLATE nocase asc"), "a + b");
+        assert_eq!(key_expression("(a) + (b)"), "(a) + (b)");
     }
 }

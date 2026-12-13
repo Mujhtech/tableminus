@@ -199,6 +199,7 @@ impl Database for D1 {
                 columns,
                 unique: row[2] == "1",
                 primary: row[3] == "pk",
+                ..Default::default()
             });
         }
         Ok(indexes)

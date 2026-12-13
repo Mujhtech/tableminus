@@ -185,12 +185,86 @@ pub fn comment(text: Option<String>) -> Option<String> {
 }
 
 /// An index on a table. Expression indexes list their expression as a column.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What lies past the name, columns and uniqueness is read where the engine
+/// tells it (PostgreSQL, MySQL, SQLite), and left empty elsewhere.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IndexInfo {
     pub name: String,
     pub columns: Vec<String>,
     pub unique: bool,
     pub primary: bool,
+    /// How each of `columns` is kept, in order. It may be shorter than
+    /// `columns` (often empty): the rest are plain columns, ascending.
+    pub keys: Vec<IndexKey>,
+    /// The access method: `btree`, `gin`… (PostgreSQL), `BTREE`,
+    /// `FULLTEXT`… (MySQL).
+    pub method: Option<String>,
+    /// Columns stored in the index without being keys (`INCLUDE`).
+    pub include: Vec<String>,
+    /// A partial index's condition, without `WHERE`.
+    pub predicate: Option<String>,
+    /// Storage parameters (`WITH (fillfactor = 70)`), each `name=value`.
+    pub params: Vec<String>,
+    /// NULLs count as equal, so a unique index takes only one (PostgreSQL
+    /// 15 on).
+    pub nulls_not_distinct: bool,
+    pub comment: Option<String>,
+    /// Made for a `UNIQUE` (or exclusion) constraint, which owns it: it goes
+    /// when the constraint does, not by `DROP INDEX`.
+    pub constraint: bool,
+}
+
+impl IndexInfo {
+    /// How the `ix`th of `columns` is kept.
+    pub fn key(&self, ix: usize) -> IndexKey {
+        self.keys.get(ix).cloned().unwrap_or_default()
+    }
+
+    /// The keys as SQL shows them: `country COLLATE "C" text_pattern_ops,
+    /// created_at DESC NULLS LAST`.
+    pub fn keys_text(&self) -> String {
+        self.columns
+            .iter()
+            .enumerate()
+            .map(|(ix, column)| {
+                let key = self.key(ix);
+                let mut text = column.clone();
+                if let Some(length) = key.length {
+                    text.push_str(&format!("({length})"));
+                }
+                if let Some(collation) = &key.collation {
+                    text.push_str(&format!(" COLLATE {collation}"));
+                }
+                if let Some(opclass) = &key.opclass {
+                    text.push_str(&format!(" {opclass}"));
+                }
+                if key.descending {
+                    text.push_str(" DESC");
+                }
+                if let Some(nulls) = &key.nulls {
+                    text.push_str(&format!(" NULLS {nulls}"));
+                }
+                text
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// How one key of an index is kept, past its column.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IndexKey {
+    /// The column is an expression, as `lower(email)`, not a column's name.
+    pub expression: bool,
+    pub descending: bool,
+    /// `FIRST` or `LAST`, where it isn't the order's own.
+    pub nulls: Option<String>,
+    /// Where it isn't the column's own.
+    pub collation: Option<String>,
+    /// The operator class, where it isn't the type's default (PostgreSQL).
+    pub opclass: Option<String>,
+    /// How many leading characters are indexed (MySQL).
+    pub length: Option<u32>,
 }
 
 /// A foreign key: `columns` of this table reference `ref_columns` of

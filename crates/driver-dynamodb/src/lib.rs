@@ -346,6 +346,7 @@ impl Database for DynamoDb {
             columns: key_names(&described["KeySchema"]),
             unique: true,
             primary: true,
+            ..Default::default()
         }];
         for kind in ["GlobalSecondaryIndexes", "LocalSecondaryIndexes"] {
             for index in described[kind].as_array().into_iter().flatten() {
@@ -354,6 +355,7 @@ impl Database for DynamoDb {
                     columns: key_names(&index["KeySchema"]),
                     unique: false,
                     primary: false,
+                    ..Default::default()
                 });
             }
         }

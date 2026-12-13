@@ -298,6 +298,7 @@ impl Database for SqlServer {
                     unique: row[1] == "true",
                     primary: row[2] == "true",
                     columns: vec![row[3].clone()],
+                    ..Default::default()
                 }),
             }
         }

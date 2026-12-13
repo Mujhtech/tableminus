@@ -254,6 +254,7 @@ impl Database for Oracle {
                     unique: row[1] == "UNIQUE",
                     primary: row[2] == "Y",
                     columns: vec![row[3].clone()],
+                    ..Default::default()
                 }),
             }
         }

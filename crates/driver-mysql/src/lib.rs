@@ -11,8 +11,8 @@ use mysql::{
     prelude::Queryable,
 };
 use tm_core::{
-    CheckInfo, ColumnInfo, ConnectionConfig, Database, Dialect, Driver, ForeignKey, IndexInfo, ObjectInfo, ObjectKind,
-    QueryResult, TableColumns, TableInfo, TableKind, TableStats, TriggerInfo, Value,
+    CheckInfo, ColumnInfo, ConnectionConfig, Database, Dialect, Driver, ForeignKey, IndexInfo, IndexKey, ObjectInfo,
+    ObjectKind, QueryResult, TableColumns, TableInfo, TableKind, TableStats, TriggerInfo, Value,
 };
 
 /// `character_set` of binary columns (BLOB, VARBINARY, BINARY).
@@ -278,24 +278,53 @@ impl Database for Mysql {
 
     fn indexes(&self, table: &TableInfo) -> Result<Vec<IndexInfo>> {
         let mut conn = self.conn.lock().unwrap();
-        let rows: Vec<(String, i64, String)> = conn.exec(
-            "SELECT CAST(INDEX_NAME AS CHAR), NON_UNIQUE, \
-                    CAST(COALESCE(COLUMN_NAME, '<expression>') AS CHAR) \
-             FROM information_schema.STATISTICS \
-             WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ? \
-             ORDER BY INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME, SEQ_IN_INDEX",
-            (table.schema.clone(), table.name.clone()),
-        )?;
+        // A functional key part's expression is read from MySQL 8.0.13 on;
+        // before that (and on MariaDB) it shows as `<expression>`.
+        let query = |expression: &str| {
+            format!(
+                "SELECT CAST(INDEX_NAME AS CHAR), NON_UNIQUE, CAST(COLUMN_NAME AS CHAR), \
+                        CAST(COLLATION AS CHAR), SUB_PART, CAST(INDEX_TYPE AS CHAR), \
+                        CAST(INDEX_COMMENT AS CHAR), {expression} \
+                 FROM information_schema.STATISTICS \
+                 WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ? \
+                 ORDER BY INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME, SEQ_IN_INDEX"
+            )
+        };
+        type Row = (String, i64, Option<String>, Option<String>, Option<u64>, String, Option<String>, Option<String>);
+        let params = (table.schema.clone(), table.name.clone());
+        let rows: Vec<Row> = match conn.exec(query("CAST(EXPRESSION AS CHAR)"), params.clone()) {
+            Ok(rows) => rows,
+            Err(_) => conn.exec(query("CAST(NULL AS CHAR)"), params)?,
+        };
         let mut indexes: Vec<IndexInfo> = Vec::new();
-        for (name, non_unique, column) in rows {
-            match indexes.last_mut() {
-                Some(index) if index.name == name => index.columns.push(column),
-                _ => indexes.push(IndexInfo {
-                    primary: name == "PRIMARY",
-                    name,
-                    columns: vec![column],
-                    unique: non_unique == 0,
-                }),
+        for (name, non_unique, column, collation, length, method, comment, expression) in rows {
+            let key = IndexKey {
+                expression: column.is_none(),
+                descending: collation.as_deref() == Some("D"),
+                length: length.and_then(|n| u32::try_from(n).ok()),
+                ..IndexKey::default()
+            };
+            let column = column.or(expression).unwrap_or_else(|| "<expression>".into());
+            let index = match indexes.last_mut() {
+                Some(index) if index.name == name => index,
+                _ => {
+                    indexes.push(IndexInfo {
+                        primary: name == "PRIMARY",
+                        name,
+                        unique: non_unique == 0,
+                        method: Some(method),
+                        comment: tm_core::comment(comment),
+                        ..IndexInfo::default()
+                    });
+                    indexes.last_mut().unwrap()
+                }
+            };
+            index.keys.push(key);
+            index.columns.push(column);
+        }
+        for index in &mut indexes {
+            while index.keys.last().is_some_and(|key| *key == IndexKey::default()) {
+                index.keys.pop();
             }
         }
         Ok(indexes)
@@ -710,6 +739,32 @@ mod tests {
         assert_eq!(said.message, "Table 'shop.user' doesn't exist");
         assert_eq!(said.codes().as_deref(), Some("Error 1146 · SQLSTATE 42S02"));
         assert!(err.chain().next().and_then(server_error).is_none());
+    }
+
+    /// Indexes read with their type, key order, prefix lengths and comment,
+    /// against `TM_TEST_MYSQL`.
+    #[test]
+    fn indexes_against_a_live_server() {
+        let Some(url) = std::env::var("TM_TEST_MYSQL").ok() else {
+            return;
+        };
+        let db = Mysql::connect(&ConnectionConfig::from_url(&url).unwrap()).unwrap();
+        db.execute(
+            "DROP TABLE IF EXISTS tm_test_indexes; \
+             CREATE TABLE tm_test_indexes (id INT PRIMARY KEY, name VARCHAR(200), bio TEXT, born DATE, \
+               INDEX by_name (name(10), born DESC) COMMENT 'Lookups', FULLTEXT INDEX words (bio))",
+        )
+        .unwrap();
+        let table = TableInfo::new("tm_test_indexes");
+        let indexes = db.indexes(&table).unwrap();
+        let find = |indexes: &[IndexInfo], name: &str| indexes.iter().find(|i| i.name == name).cloned().unwrap();
+        assert!(indexes.iter().all(|i| !i.constraint));
+        assert!(indexes[0].primary && indexes[0].keys.is_empty());
+        let by_name = find(&indexes, "by_name");
+        assert_eq!(by_name.keys_text(), "name(10), born DESC");
+        assert_eq!((by_name.method.as_deref(), by_name.comment.as_deref()), (Some("BTREE"), Some("Lookups")));
+        assert_eq!(find(&indexes, "words").method.as_deref(), Some("FULLTEXT"));
+        db.execute("DROP TABLE tm_test_indexes").unwrap();
     }
 
     /// Checks listed, added and dropped as the Structure view does, against

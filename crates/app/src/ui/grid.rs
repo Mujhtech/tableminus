@@ -225,6 +225,8 @@ pub struct ResultGrid {
     /// keys and checks wait so for the toolbar's Commit.
     pub struck_rows: Vec<usize>,
     pub added_from: Option<usize>,
+    /// Rows changed in place (by load position), drawn as edited.
+    pub edited_rows: Vec<usize>,
     /// Adds a row; double-clicking the empty space below the last row (or
     /// an empty grid) calls it, as in TablePlus.
     new_row: Option<NewRowHandler>,
@@ -343,6 +345,7 @@ impl ResultGrid {
             column_types: HashMap::new(),
             quiet_inserts: false,
             struck_rows: vec![],
+            edited_rows: vec![],
             added_from: None,
             new_row: None,
             hovered_row: None,
@@ -706,6 +709,7 @@ impl ResultGrid {
         self.loading = false;
         self.editing = None;
         self.struck_rows.clear();
+        self.edited_rows.clear();
         self.added_from = None;
         // Read again while a commit runs: still nothing changes till it ends.
         let frozen = self.changes.as_ref().is_some_and(ChangeSet::is_frozen);
@@ -1173,7 +1177,7 @@ impl TableDelegate for ResultGrid {
             None => {
                 let at = self.load_index(row_ix);
                 let added = self.added_from.is_some_and(|from| at >= from && row_ix < self.rows.len());
-                (added, false, self.struck_rows.contains(&at))
+                (added, self.edited_rows.contains(&at), self.struck_rows.contains(&at))
             }
         };
         // The rows the grid draws past its last one, to fill the space.

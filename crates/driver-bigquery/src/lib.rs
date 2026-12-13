@@ -461,6 +461,7 @@ impl Database for BigQuery {
                 columns: primary,
                 unique: true,
                 primary: true,
+                ..Default::default()
             });
         }
         let clustering = strings(&resource["clustering"]["fields"]);
@@ -470,6 +471,7 @@ impl Database for BigQuery {
                 columns: clustering,
                 unique: false,
                 primary: false,
+                ..Default::default()
             });
         }
         let partition = &resource["timePartitioning"];
@@ -479,6 +481,7 @@ impl Database for BigQuery {
                 columns: vec![partition["field"].as_str().unwrap_or("_PARTITIONTIME").to_string()],
                 unique: false,
                 primary: false,
+                ..Default::default()
             });
         }
         Ok(indexes)

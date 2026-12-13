@@ -293,6 +293,7 @@ impl Database for ClickHouse {
                     columns: key_columns(&row[0]),
                     unique: false,
                     primary: true,
+                    ..Default::default()
                 });
             }
             if !row[1].is_empty() && row[1] != row[0] {
@@ -301,6 +302,7 @@ impl Database for ClickHouse {
                     columns: key_columns(&row[1]),
                     unique: false,
                     primary: false,
+                    ..Default::default()
                 });
             }
         }
@@ -315,6 +317,7 @@ impl Database for ClickHouse {
                 columns: key_columns(&row[2]),
                 unique: false,
                 primary: false,
+                ..Default::default()
             }),
         );
         Ok(indexes)

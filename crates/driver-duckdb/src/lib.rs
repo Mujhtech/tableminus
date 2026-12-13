@@ -313,6 +313,7 @@ impl Database for DuckDb {
                 name: row[1].clone().unwrap_or_default(),
                 columns: list(row[2].as_ref()),
                 unique: true,
+                ..Default::default()
             })
             .collect();
         indexes.extend(
@@ -326,6 +327,7 @@ impl Database for DuckDb {
                 unique: row[1].as_deref() == Some("true"),
                 primary: false,
                 columns: list(row[2].as_ref()),
+                ..Default::default()
             }),
         );
         Ok(indexes)

@@ -379,6 +379,7 @@ impl Database for Cassandra {
             columns: partition.iter().chain(&clustering).cloned().collect(),
             unique: true,
             primary: true,
+            ..Default::default()
         }];
         if !clustering.is_empty() {
             indexes.push(IndexInfo {
@@ -386,6 +387,7 @@ impl Database for Cassandra {
                 columns: partition,
                 unique: false,
                 primary: false,
+                ..Default::default()
             });
         }
         indexes.extend(
@@ -404,6 +406,7 @@ impl Database for Cassandra {
                     columns: vec![target],
                     unique: false,
                     primary: false,
+                    ..Default::default()
                 }
             }),
         );

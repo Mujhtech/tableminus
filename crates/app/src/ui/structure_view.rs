@@ -7,14 +7,13 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, FocusableExt as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
-        checkbox::Checkbox,
         h_flex,
         input::{Editor, EditorState, Input, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
         tab::{Tab, TabBar},
-        table::{TableState},
+        table::{TableEvent, TableState},
         v_flex,
     },
     prelude::FluentBuilder as _,
@@ -22,7 +21,7 @@ use gpui_kit::{
 };
 use super::actions::{DeleteRows, InsertRow};
 use super::toast::{Toast, ToastExt as _};
-use tm_core::{Database, Dialect, QueryResult, TableInfo, TableKind, TableStats, TableStructure, Value};
+use tm_core::{Database, Dialect, IndexInfo, QueryResult, TableInfo, TableKind, TableStats, TableStructure, Value};
 use tm_edit::{ChangeSet, Pending};
 
 use super::{
@@ -51,19 +50,38 @@ pub struct Queued {
     statements: Vec<String>,
     /// SQLite makes the table again for it.
     rebuild: bool,
-    /// The section's row it drops, by load position.
+    /// The section's row it drops or changes, by load position.
     row: Option<usize>,
     /// The row it adds to the section.
     adds: Option<Vec<Value>>,
+    /// What row `row` shows till the commit, for a change to it.
+    edits: Option<Vec<Value>>,
+    /// The index added or changed, to change again before the commit.
+    made: Option<Made>,
+}
+
+/// What a pending addition or change makes.
+#[derive(Clone)]
+enum Made {
+    Index(IndexInfo),
 }
 
 impl Queued {
     fn drop(section: Section, row: Option<usize>, statements: Vec<String>, rebuild: bool) -> Self {
-        Self { section, drop: true, statements, rebuild, row, adds: None }
+        Self { section, drop: true, statements, rebuild, row, adds: None, edits: None, made: None }
     }
 
     fn add(section: Section, cells: Vec<Value>, statements: Vec<String>, rebuild: bool) -> Self {
-        Self { section, drop: false, statements, rebuild, row: None, adds: Some(cells) }
+        Self { section, drop: false, statements, rebuild, row: None, adds: Some(cells), edits: None, made: None }
+    }
+
+    /// Row `row` changed to show `cells`.
+    fn edit(section: Section, row: usize, cells: Vec<Value>, statements: Vec<String>, rebuild: bool) -> Self {
+        Self { section, drop: false, statements, rebuild, row: Some(row), adds: None, edits: Some(cells), made: None }
+    }
+
+    fn making(self, made: Made) -> Self {
+        Self { made: Some(made), ..self }
     }
 }
 
@@ -171,7 +189,16 @@ impl StructureView {
         let triggers = cx.new(|cx| EditorState::new(window, cx).language("sql").line_number(true));
         let dialect = db.dialect();
         let columns = cx.new(|cx| ColumnEditor::new(dialect, window, cx));
-        let subscriptions = vec![cx.observe(&columns, |_, _, cx| cx.notify())];
+        let subscriptions = vec![
+            cx.observe(&columns, |_, _, cx| cx.notify()),
+            // A row double-clicked opens it to change.
+            cx.subscribe_in(&grid, window, |this, grid, event: &TableEvent, window, cx| {
+                if let TableEvent::DoubleClickedCell(row, _) | TableEvent::DoubleClickedRow(row) = event {
+                    let at = grid.read(cx).delegate().load_index(*row);
+                    this.edit_row(at, window, cx);
+                }
+            }),
+        ];
         Self {
             db,
             table,
@@ -303,25 +330,14 @@ impl StructureView {
     fn show(&mut self, cx: &mut Context<Self>) {
         let text = |s: &str| Value::from(s);
         let list = |items: &[String]| Value::from(items.join(", "));
-        let (columns, rows): (&[&str], Vec<Vec<Value>>) = match self.section {
-            Section::Columns | Section::Ddl | Section::Triggers | Section::Info => (&[], vec![]),
+        let (columns, rows): (Vec<&str>, Vec<Vec<Value>>) = match self.section {
+            Section::Columns | Section::Ddl | Section::Triggers | Section::Info => (vec![], vec![]),
             Section::Indexes => (
-                &["name", "columns", "unique", "primary"],
-                self.structure
-                    .indexes
-                    .iter()
-                    .map(|i| {
-                        vec![
-                            text(&i.name),
-                            list(&i.columns),
-                            text(if i.unique { "YES" } else { "NO" }),
-                            text(if i.primary { "YES" } else { "NO" }),
-                        ]
-                    })
-                    .collect(),
+                index_columns(self.db.dialect()),
+                self.structure.indexes.iter().map(|i| index_cells(self.db.dialect(), i)).collect(),
             ),
             Section::ForeignKeys => (
-                &["name", "columns", "references", "on update", "on delete"],
+                vec!["name", "columns", "references", "on update", "on delete"],
                 self.structure
                     .foreign_keys
                     .iter()
@@ -337,7 +353,7 @@ impl StructureView {
                     .collect(),
             ),
             Section::Checks => (
-                &["name", "condition", "column"],
+                vec!["name", "condition", "column"],
                 self.structure
                     .checks
                     .iter()
@@ -351,7 +367,17 @@ impl StructureView {
         let loaded = rows.len();
         let section = self.section;
         let struck: Vec<usize> =
-            self.queued.iter().filter(|q| q.section == section).filter_map(|q| q.row).collect();
+            self.queued.iter().filter(|q| q.section == section && q.drop).filter_map(|q| q.row).collect();
+        // Changed rows show as they'll be.
+        let mut edited = Vec::new();
+        for q in self.queued.iter().filter(|q| q.section == section) {
+            if let (Some(at), Some(cells)) = (q.row, &q.edits)
+                && at < rows.len()
+            {
+                rows[at] = cells.clone();
+                edited.push(at);
+            }
+        }
         rows.extend(self.queued.iter().filter(|q| q.section == section).filter_map(|q| q.adds.clone()));
         let added = rows.len() > loaded;
         let result = QueryResult {
@@ -363,6 +389,7 @@ impl StructureView {
             let grid = state.delegate_mut();
             grid.set_result(result, false);
             grid.struck_rows = struck;
+            grid.edited_rows = edited;
             grid.added_from = added.then_some(loaded);
             state.refresh(cx);
             cx.notify();
@@ -418,7 +445,13 @@ impl StructureView {
             .collect();
         items.extend(self.queued.iter().enumerate().map(|(ix, q)| Item {
             change: Change::Op(ix),
-            word: if q.drop { "drop" } else { "add" },
+            word: if q.drop {
+                "drop"
+            } else if q.edits.is_some() {
+                "edit"
+            } else {
+                "add"
+            },
             danger: q.drop,
             statements: Ok(q.statements.clone()),
         }));
@@ -507,6 +540,11 @@ impl StructureView {
                 let q = self.queued.remove(ix);
                 if let (true, Some(row)) = (q.drop, q.row) {
                     gone.push((q.section, row));
+                }
+                if let (false, Some(row), Some(Made::Index(index))) = (q.drop, q.row, q.made)
+                    && let Some(shown) = self.structure.indexes.get_mut(row)
+                {
+                    *shown = index;
                 }
             }
         }
@@ -607,7 +645,7 @@ impl StructureView {
         let section = self.section;
         let mine = self.queued.iter().enumerate().filter(|(_, q)| q.section == section);
         let found = match at.checked_sub(loaded) {
-            None => mine.filter(|(_, q)| q.row == Some(at)).map(|(ix, _)| ix).next(),
+            None => mine.filter(|(_, q)| q.drop && q.row == Some(at)).map(|(ix, _)| ix).next(),
             Some(added) => mine.filter(|(_, q)| q.adds.is_some()).map(|(ix, _)| ix).nth(added),
         };
         let Some(ix) = found else {
@@ -684,92 +722,121 @@ impl StructureView {
     }
 
     fn new_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let table = self.table.clone();
-        let name = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Index name")
-                .default_value(format!("{}_idx", table.name))
-        });
-        let columns = cx.new(|cx| InputState::new(window, cx).placeholder("Columns, comma separated"));
-        let unique = Rc::new(Cell::new(false));
         let weak = cx.entity().downgrade();
-        let dialect = self.db.dialect();
-        // The name comes filled in: typing starts in the columns.
-        let focus = Cell::new(true);
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if focus.replace(false) {
-                columns.update(cx, |input, cx| input.focus(window, cx));
-            }
-            let (name, columns, unique, weak, table) =
-                (name.clone(), columns.clone(), unique.clone(), weak.clone(), table.clone());
-            let checked = unique.get();
-            // Enter in either field reviews, as the Review button does.
-            let review: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new({
-                let (name, columns, unique, weak, table) =
-                    (name.clone(), columns.clone(), unique.clone(), weak.clone(), table.clone());
-                move |window, cx| {
-                    let index = name.read(cx).value().trim().to_string();
-                    let cols: Vec<String> = columns
-                        .read(cx)
-                        .value()
-                        .split(',')
-                        .map(|c| c.trim().to_string())
-                        .filter(|c| !c.is_empty())
-                        .collect();
-                    match tm_schema::create_index(dialect, &table, &index, &cols, unique.get()) {
-                        Ok(statement) => {
-                            window.close_dialog(cx);
-                            let yes = |on: bool| Value::from(if on { "YES" } else { "NO" });
-                            let cells = vec![Value::from(index.as_str()), Value::from(cols.join(", ")), yes(unique.get()), yes(false)];
-                            weak.update(cx, |this, cx| {
-                                this.queue(Queued::add(Section::Indexes, cells, vec![statement], false), window, cx)
-                            })
-                            .ok();
-                        }
-                        Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
-                    }
-                }
-            });
-            dialog
-                .title("New index")
-                .w(px(420.))
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .child(Input::new(&name))
-                        .child(Input::new(&columns))
-                        .child(Checkbox::new("unique").focus_ring(false).label("Unique").checked(checked).on_click({
-                            let unique = unique.clone();
-                            move |on: &bool, window, _| {
-                                unique.set(*on);
-                                window.refresh();
-                            }
-                        })),
-                )
-                .on_ok({
-                    let review = review.clone();
-                    move |_, window, cx| {
-                        review(window, cx);
-                        false
+        let (dialect, table) = (self.db.dialect(), self.table.clone());
+        let columns = self.structure.columns.iter().map(|c| c.name.clone()).collect();
+        super::index_form::open(
+            dialect,
+            table.clone(),
+            columns,
+            None,
+            move |index, window, cx| {
+                let statements = tm_schema::make_index(dialect, &table, &index).map_err(|e| e.to_string())?;
+                let cells = index_cells(dialect, &index);
+                weak.update(cx, |this, cx| {
+                    let queued = Queued::add(Section::Indexes, cells, statements, false).making(Made::Index(index));
+                    this.queue(queued, window, cx)
+                })
+                .ok();
+                Ok(())
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Change the selected index.
+    fn edit_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.selected(cx) {
+            Some(row) => self.edit_index_at(row, window, cx),
+            None => window.push_toast(Toast::info("Select an index first"), cx),
+        }
+    }
+
+    /// Change the index at `at` (by load position): one read from the
+    /// table, or one added and not yet committed.
+    fn edit_index_at(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.frozen || !self.editable() {
+            return;
+        }
+        let (dialect, table) = (self.db.dialect(), self.table.clone());
+        let columns: Vec<String> = self.structure.columns.iter().map(|c| c.name.clone()).collect();
+        let weak = cx.entity().downgrade();
+        let loaded = self.structure.indexes.len();
+        // An index added and not committed: its addition is made again.
+        if let Some(added) = at.checked_sub(loaded) {
+            let mine = self.queued.iter().filter(|q| q.section == Section::Indexes && q.adds.is_some());
+            let Some(Made::Index(index)) = mine.clone().nth(added).and_then(|q| q.made.clone()) else {
+                return;
+            };
+            let previous = mine.map(|q| q.statements.clone()).nth(added).unwrap_or_default();
+            super::index_form::open(
+                dialect,
+                table.clone(),
+                columns,
+                Some(index),
+                move |index, _, cx| {
+                    let statements = tm_schema::make_index(dialect, &table, &index).map_err(|e| e.to_string())?;
+                    let cells = index_cells(dialect, &index);
+                    weak.update(cx, |this, cx| {
+                        let Some(q) = this.queued.iter_mut().find(|q| q.adds.is_some() && q.statements == previous) else {
+                            return;
+                        };
+                        q.statements = statements;
+                        q.adds = Some(cells);
+                        q.made = Some(Made::Index(index));
+                        this.show(cx);
+                    })
+                    .ok();
+                    Ok(())
+                },
+                window,
+                cx,
+            );
+            return;
+        }
+        let Some(original) = self.structure.indexes.get(at).cloned() else {
+            return;
+        };
+        if original.primary {
+            window.push_toast(Toast::info("The primary key is part of the table: set it in Columns"), cx);
+            return;
+        }
+        let pending = |q: &Queued| q.section == Section::Indexes && q.row == Some(at);
+        if self.queued.iter().any(|q| pending(q) && q.drop) {
+            window.push_toast(Toast::info(format!("{} is dropped at the commit: undo that first", original.name)), cx);
+            return;
+        }
+        // A change already pending is changed again, from the index read.
+        let current = match self.queued.iter().find(|q| pending(q)).and_then(|q| q.made.clone()) {
+            Some(Made::Index(index)) => index,
+            None => original.clone(),
+        };
+        super::index_form::open(
+            dialect,
+            table.clone(),
+            columns,
+            Some(current),
+            move |index, window, cx| {
+                let statements = tm_schema::alter_index(dialect, &table, &original, &index).map_err(|e| e.to_string())?;
+                let cells = index_cells(dialect, &index);
+                weak.update(cx, |this, cx| {
+                    this.queued.retain(|q| !(q.section == Section::Indexes && q.row == Some(at) && !q.drop));
+                    if statements.is_empty() {
+                        // Back as it was: nothing to commit.
+                        this.show(cx);
+                        cx.notify();
+                    } else {
+                        let queued = Queued::edit(Section::Indexes, at, cells, statements, false).making(Made::Index(index));
+                        this.queue(queued, window, cx);
                     }
                 })
-                .footer(
-                    h_flex()
-                        .gap_2()
-                        .justify_end()
-                        .child(
-                            Button::new("create-index-cancel")
-                                .label("Cancel")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("create-index")
-                                .primary()
-                                .label("Add")
-                                .on_click(move |_, window, cx| review(window, cx)),
-                        ),
-                )
-        });
+                .ok();
+                Ok(())
+            },
+            window,
+            cx,
+        );
     }
 
     fn drop_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -783,14 +850,27 @@ impl StructureView {
         let Some(index) = self.structure.indexes.get(row).cloned() else {
             return;
         };
-        let statement = if index.primary {
-            Err(tm_schema::SchemaError("the primary key is part of the table; change it with ALTER TABLE".into()))
-        } else {
-            tm_schema::drop_index(self.db.dialect(), &self.table, &index.name)
-        };
-        match statement {
-            Ok(statement) => self.queue(Queued::drop(Section::Indexes, Some(row), vec![statement], false), window, cx),
+        match tm_schema::remove_index(self.db.dialect(), &self.table, &index) {
+            Ok(statement) => {
+                // A change waiting for it gives way to the drop.
+                let changed = |q: &Queued| q.section == Section::Indexes && q.row == Some(row) && !q.drop;
+                let undone: Vec<Queued> = self.queued.iter().filter(|q| changed(q)).cloned().collect();
+                self.queued.retain(|q| !changed(q));
+                let before = self.queued.len();
+                self.queue(Queued::drop(Section::Indexes, Some(row), vec![statement], false), window, cx);
+                if self.queued.len() == before {
+                    self.queued.extend(undone);
+                    self.show(cx);
+                }
+            }
             Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
+        }
+    }
+
+    /// A row double-clicked: changed, where its section's rows can be.
+    fn edit_row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.section == Section::Indexes && self.editable() {
+            self.edit_index_at(row, window, cx);
         }
     }
 
@@ -1093,6 +1173,17 @@ impl StructureView {
                             .tooltip_with_action("Drop the selected index", &DeleteRows, Some("TableTab"))
                             .disabled(self.structure.indexes.is_empty())
                             .on_click(cx.listener(|this, _, window, cx| this.drop_index(window, cx))),
+                    )
+                    .child(
+                        Button::new("edit-index")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::SquarePen)
+                            .label("Edit")
+                            .accessibility_label("Edit selected index")
+                            .tooltip("Change the selected index (or double-click it)")
+                            .disabled(self.structure.indexes.is_empty() && !self.queued.iter().any(|q| q.section == Section::Indexes))
+                            .on_click(cx.listener(|this, _, window, cx| this.edit_index(window, cx))),
                     )
                     .into_any_element(),
             ),
@@ -1431,9 +1522,76 @@ impl Render for StructureView {
     }
 }
 
+/// The Indexes section's columns: what the engine's indexes can say.
+fn index_columns(dialect: Dialect) -> Vec<&'static str> {
+    let f = tm_schema::index_features(dialect);
+    let mut columns = vec!["name", "columns"];
+    if !f.methods.is_empty() {
+        columns.push("method");
+    }
+    columns.extend(["unique", "primary"]);
+    for (has, column) in [(f.include, "include"), (f.predicate, "condition"), (f.params, "with"), (f.comment, "comment")] {
+        if has {
+            columns.push(column);
+        }
+    }
+    columns
+}
+
+/// An index as a row of the Indexes section, in [`index_columns`]' order.
+fn index_cells(dialect: Dialect, index: &IndexInfo) -> Vec<Value> {
+    let f = tm_schema::index_features(dialect);
+    let yes = |on: bool| Value::from(if on { "YES" } else { "NO" });
+    let mut cells = vec![Value::from(index.name.as_str()), Value::from(index.keys_text())];
+    if !f.methods.is_empty() {
+        cells.push(Value::from(index.method.clone().unwrap_or_default()));
+    }
+    cells.extend([yes(index.unique), yes(index.primary)]);
+    let with = index.params.iter().map(|p| p.replacen('=', " = ", 1)).collect::<Vec<_>>().join(", ");
+    for (has, text) in [
+        (f.include, index.include.join(", ")),
+        (f.predicate, index.predicate.clone().unwrap_or_default()),
+        (f.params, with),
+        (f.comment, index.comment.clone().unwrap_or_default()),
+    ] {
+        if has {
+            cells.push(Value::from(text));
+        }
+    }
+    cells
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{grouped, human_bytes};
+    use super::{grouped, human_bytes, index_cells, index_columns};
+    use tm_core::{Dialect, IndexInfo, IndexKey, Value};
+
+    #[test]
+    fn indexes_show_what_their_engine_tells() {
+        let index = IndexInfo {
+            name: "live".into(),
+            columns: vec!["lower(email)".into(), "born".into()],
+            keys: vec![IndexKey { expression: true, ..Default::default() }, IndexKey { descending: true, ..Default::default() }],
+            unique: true,
+            method: Some("btree".into()),
+            predicate: Some("gone IS NULL".into()),
+            params: vec!["fillfactor=70".into()],
+            ..Default::default()
+        };
+        let text = |cells: Vec<Value>| cells.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            index_columns(Dialect::Postgres),
+            ["name", "columns", "method", "unique", "primary", "include", "condition", "with", "comment"]
+        );
+        assert_eq!(
+            text(index_cells(Dialect::Postgres, &index)),
+            ["live", "lower(email), born DESC", "btree", "YES", "NO", "", "gone IS NULL", "fillfactor = 70", ""]
+        );
+        // Elsewhere, as ever.
+        assert_eq!(index_columns(Dialect::Oracle), ["name", "columns", "unique", "primary"]);
+        assert_eq!(index_cells(Dialect::Oracle, &index).len(), 4);
+        assert_eq!(index_columns(Dialect::Sqlite), ["name", "columns", "unique", "primary", "condition"]);
+    }
 
     #[test]
     fn counts_read_in_thousands() {

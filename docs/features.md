@@ -65,7 +65,16 @@ system names it, a few of which differ there.
   row
 - **Structure**: edit columns (add, rename, change, drop; comments too, where
   the engine keeps them), indexes and foreign keys (SQLite's by rebuilding
-  the table) with the DDL shown before it runs; triggers, table info (rows,
+  the table) with the DDL shown before it runs. Indexes show and take what
+  the engine lets them say: the method (btree, gin, brin…; MySQL's BTREE,
+  HASH, FULLTEXT, SPATIAL), each key's column or expression, order, NULLs'
+  place, collation and operator class (MySQL: prefix length), and
+  PostgreSQL's INCLUDE columns, condition (partial index; SQLite's too),
+  storage parameters, NULLS NOT DISTINCT and comment (MySQL's too).
+  Double-click one, or Edit, to change it: a rename, new storage parameters
+  or a new comment change it in place, anything else drops and makes it
+  again (MySQL in one ALTER TABLE); a UNIQUE constraint's index drops with
+  its constraint; triggers, table info (rows,
   size), DDL; new table. Compare Structure (File menu) sets this database's
   tables and views (the target) against another saved connection's (the
   source) and writes what makes them match, to open in a query tab or run

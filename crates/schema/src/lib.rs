@@ -16,6 +16,7 @@ mod databases;
 mod ddl;
 mod enums;
 mod foreign;
+mod index;
 mod processes;
 mod routines;
 mod users;
@@ -36,6 +37,7 @@ pub use users::{
 pub use processes::{cancels_queries, ends_sessions, kill_process, process_list};
 pub use enums::enum_type_edits;
 pub use foreign::{Rebuild, add_foreign_key, alters_foreign_keys, drop_foreign_key, foreign_key_actions, has_on_update};
+pub use index::{IndexFeatures, alter_index, index_features, make_index, parse_params, remove_index};
 pub use routines::{drop_object, makes_objects, new_object};
 pub use tables::{duplicate_table, move_to_schema, moves_to_schema, rename_table};
 pub use triggers::{drop_trigger, edit_trigger, makes_triggers, new_trigger};
@@ -554,31 +556,11 @@ pub fn truncate_table(d: Dialect, table: &TableInfo) -> Result<String, SchemaErr
     })
 }
 
+/// `CREATE INDEX` on plain columns (see [`make_index`] for the rest an
+/// index can say).
 pub fn create_index(d: Dialect, table: &TableInfo, name: &str, columns: &[String], unique: bool) -> Result<String, SchemaError> {
-    if columns.is_empty() {
-        return refuse("an index needs at least one column");
-    }
-    let unique = if unique { "UNIQUE " } else { "" };
-    let cols = columns.iter().map(|c| d.quote_ident(c)).collect::<Vec<_>>().join(", ");
-    let t = d.qualified(table);
-    Ok(match d {
-        Dialect::Mongo => {
-            let keys = columns.iter().map(|c| format!("{}: 1", json_key(c))).collect::<Vec<_>>().join(", ");
-            format!(
-                "{}.createIndex({{{keys}}}, {{name: {}, unique: {}}})",
-                mongo_collection(table),
-                json_key(name),
-                !unique.is_empty()
-            )
-        }
-        Dialect::Cassandra if columns.len() > 1 || !unique.is_empty() => {
-            return refuse("Cassandra indexes cover one column and aren't unique");
-        }
-        Dialect::ClickHouse | Dialect::BigQuery | Dialect::Snowflake | Dialect::Redis => {
-            return refuse("this engine has no CREATE INDEX");
-        }
-        _ => format!("CREATE {unique}INDEX {} ON {t} ({cols})", d.quote_ident(name)),
-    })
+    let index = tm_core::IndexInfo { name: name.into(), columns: columns.to_vec(), unique, ..Default::default() };
+    make_index(d, table, &index).map(|mut statements| statements.remove(0))
 }
 
 pub fn drop_index(d: Dialect, table: &TableInfo, name: &str) -> Result<String, SchemaError> {

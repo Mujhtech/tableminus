@@ -26,7 +26,7 @@ use postgres::{
 };
 use postgres_native_tls::MakeTlsConnector;
 use tm_core::{
-    CheckInfo, ColumnInfo, ConnectionConfig, Database, Dialect, Driver, ForeignKey, IndexInfo, ObjectInfo, ObjectKind,
+    CheckInfo, ColumnInfo, ConnectionConfig, Database, Dialect, Driver, ForeignKey, IndexInfo, IndexKey, ObjectInfo, ObjectKind,
     QueryResult, TableColumns, TableInfo, TableKind, TableStats, TableStructure, TriggerInfo, Value,
 };
 
@@ -495,32 +495,102 @@ impl Database for Postgres {
             return Ok(Vec::new());
         }
         let mut client = self.client.lock().unwrap();
+        let version = self.version(&mut client);
         // Before PostgreSQL 11 an index has no INCLUDE columns, so all its
         // columns are keys.
-        let keys = if (1..110000).contains(&self.version(&mut client)) { "indnatts" } else { "indnkeyatts" };
+        let keys = if (1..110000).contains(&version) { "indnatts" } else { "indnkeyatts" };
+        let nulls_not_distinct = if version >= 150000 { "i.indnullsnotdistinct" } else { "false" };
+        // Each key's options: its order (bit 1 DESC, bit 2 NULLS FIRST),
+        // whether it's an expression, its operator class where not the
+        // type's default, its collation where not the column's.
+        let each = |what: &str| format!("ARRAY(SELECT {what} FROM generate_series(1, i.{keys}) k ORDER BY k)");
         let rows = self.catalog(
             &mut client,
             &format!(
                 "SELECT ic.relname::text, i.indisunique, i.indisprimary, \
                         ARRAY(SELECT pg_get_indexdef(i.indexrelid, k, true) \
-                              FROM generate_series(1, i.{keys}) k ORDER BY k) \
+                              FROM generate_series(1, i.indnatts) k ORDER BY k), \
+                        i.{keys}::int, am.amname::text, {}, {}, {}, {}, \
+                        pg_get_expr(i.indpred, i.indrelid, true), \
+                        coalesce(ic.reloptions, '{{}}')::text[], \
+                        obj_description(i.indexrelid, 'pg_class'), \
+                        EXISTS (SELECT 1 FROM pg_constraint con \
+                                WHERE con.conindid = i.indexrelid AND con.conrelid = i.indrelid \
+                                  AND con.contype IN ('u', 'x')), \
+                        {nulls_not_distinct} \
                  FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid \
+                 JOIN pg_am am ON am.oid = ic.relam \
                  WHERE i.indrelid = {REGCLASS} \
-                 ORDER BY i.indisprimary DESC, ic.relname"
+                 ORDER BY i.indisprimary DESC, ic.relname",
+                each("i.indoption[k - 1]::int"),
+                each("i.indkey[k - 1] = 0"),
+                each(
+                    "(SELECT CASE WHEN opc.opcdefault THEN '' ELSE opc.opcname::text END \
+                      FROM pg_opclass opc WHERE opc.oid = i.indclass[k - 1])"
+                ),
+                each(
+                    "CASE WHEN i.indcollation[k - 1] IN (0, 100) \
+                               OR i.indcollation[k - 1] = coalesce((SELECT a.attcollation FROM pg_attribute a \
+                                   WHERE a.attrelid = i.indrelid AND a.attnum = i.indkey[k - 1]), 0) THEN '' \
+                          ELSE (SELECT coll.collname::text FROM pg_collation coll \
+                                WHERE coll.oid = i.indcollation[k - 1]) END"
+                ),
             ),
             &[&schema, &table.name],
         )?;
         Ok(rows
             .iter()
-            .map(|row| IndexInfo {
-                name: row.get(0),
-                unique: row.get(1),
-                primary: row.get(2),
-                columns: row
+            .map(|row| {
+                let mut columns: Vec<String> = row
                     .get::<_, Vec<String>>(3)
                     .into_iter()
                     .map(|c| strip_outer_parens(&c).to_string())
-                    .collect(),
+                    .collect();
+                let count = (row.get::<_, i32>(4).max(0) as usize).min(columns.len());
+                let include = columns.split_off(count);
+                let options: Vec<i32> = row.get(6);
+                let expressions: Vec<bool> = row.get(7);
+                let opclasses: Vec<Option<String>> = row.get(8);
+                let collations: Vec<Option<String>> = row.get(9);
+                let named = |list: &[Option<String>], ix: usize| list.get(ix).cloned().flatten().filter(|s| !s.is_empty());
+                let mut keys: Vec<IndexKey> = (0..count)
+                    .map(|ix| {
+                        let option = options.get(ix).copied().unwrap_or(0);
+                        let descending = option & 1 != 0;
+                        let nulls_first = option & 2 != 0;
+                        IndexKey {
+                            expression: expressions.get(ix).copied().unwrap_or(false),
+                            descending,
+                            // Said only where it isn't the order's own:
+                            // last ascending, first descending.
+                            nulls: match (descending, nulls_first) {
+                                (false, true) => Some("FIRST".into()),
+                                (true, false) => Some("LAST".into()),
+                                _ => None,
+                            },
+                            collation: named(&collations, ix),
+                            opclass: named(&opclasses, ix),
+                            length: None,
+                        }
+                    })
+                    .collect();
+                while keys.last().is_some_and(|key| *key == IndexKey::default()) {
+                    keys.pop();
+                }
+                IndexInfo {
+                    name: row.get(0),
+                    unique: row.get(1),
+                    primary: row.get(2),
+                    columns,
+                    keys,
+                    method: Some(row.get(5)),
+                    include,
+                    predicate: row.get(10),
+                    params: row.get(11),
+                    comment: tm_core::comment(row.get(12)),
+                    constraint: row.get(13),
+                    nulls_not_distinct: row.get(14),
+                }
             })
             .collect())
     }
@@ -1121,6 +1191,47 @@ mod tests {
         let definition = db.object_definition(mood).unwrap().unwrap();
         assert_eq!(definition, "CREATE TYPE \"public\".\"tm_mood\" AS ENUM ('sad', 'it''s fine', 'ok');");
         db.execute(&format!("DROP TYPE tm_mood; {definition} DROP TYPE tm_mood")).unwrap();
+    }
+
+    /// Indexes read with their method, keys' order, operator classes and
+    /// collations, INCLUDE columns, condition, storage parameters and
+    /// comment, against `TM_TEST_POSTGRES`.
+    #[test]
+    fn indexes_against_a_live_server() {
+        let Some(url) = std::env::var("TM_TEST_POSTGRES").ok() else {
+            return;
+        };
+        let db = Postgres::connect(&ConnectionConfig::from_url(&url).unwrap()).unwrap();
+        db.execute(
+            "DROP TABLE IF EXISTS tm_test_indexes; \
+             CREATE TABLE tm_test_indexes (id bigserial PRIMARY KEY, email text UNIQUE, name text, \
+               country text, created_at timestamptz, tags text[], gone timestamptz); \
+             CREATE UNIQUE INDEX tm_live_email ON tm_test_indexes (lower(email)) WHERE gone IS NULL; \
+             CREATE INDEX tm_country ON tm_test_indexes (country COLLATE \"C\" text_pattern_ops, created_at DESC NULLS LAST, \
+               name NULLS FIRST) INCLUDE (email) WITH (fillfactor = 70); \
+             CREATE INDEX tm_tags ON tm_test_indexes USING gin (tags); \
+             COMMENT ON INDEX tm_tags IS 'Tag search'",
+        )
+        .unwrap();
+        let table = TableInfo { schema: Some("public".into()), ..TableInfo::new("tm_test_indexes") };
+        let indexes = db.indexes(&table).unwrap();
+        let find = |name: &str| indexes.iter().find(|i| i.name == name).unwrap_or_else(|| panic!("{name}")).clone();
+        let pkey = &indexes[0];
+        assert!(pkey.primary && pkey.keys.is_empty() && pkey.method.as_deref() == Some("btree"));
+        let email = find("tm_test_indexes_email_key");
+        assert!(email.constraint && email.unique);
+        let live = find("tm_live_email");
+        assert_eq!(live.columns, ["lower(email)"]);
+        assert!(live.key(0).expression && !live.constraint);
+        assert_eq!(live.predicate.as_deref(), Some("gone IS NULL"));
+        let country = find("tm_country");
+        assert_eq!(country.keys_text(), "country COLLATE C text_pattern_ops, created_at DESC NULLS LAST, name NULLS FIRST");
+        assert_eq!(country.include, ["email"]);
+        assert_eq!(country.params, ["fillfactor=70"]);
+        let tags = find("tm_tags");
+        assert_eq!((tags.method.as_deref(), tags.comment.as_deref()), (Some("gin"), Some("Tag search")));
+        assert!(tags.keys.is_empty() && tags.include.is_empty() && tags.predicate.is_none());
+        db.execute("DROP TABLE tm_test_indexes").unwrap();
     }
 
     /// Checks listed, added and dropped as the Structure view does, against

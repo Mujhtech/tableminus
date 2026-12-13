@@ -373,6 +373,7 @@ impl Database for Snowflake {
                         columns: vec![column],
                         unique: true,
                         primary,
+                        ..Default::default()
                     }),
                 }
             }

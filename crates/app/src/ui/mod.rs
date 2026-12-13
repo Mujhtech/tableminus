@@ -25,6 +25,7 @@ mod guard;
 mod import;
 mod migrate;
 mod name_dialog;
+mod index_form;
 mod inspector;
 mod json_text;
 mod lookup;
