@@ -21,7 +21,7 @@ use gpui_kit::{
 };
 use super::actions::{DeleteRows, InsertRow};
 use super::toast::{Toast, ToastExt as _};
-use tm_core::{Database, Dialect, IndexInfo, QueryResult, TableInfo, TableKind, TableStats, TableStructure, Value};
+use tm_core::{Database, Dialect, ForeignKey, IndexInfo, QueryResult, TableInfo, TableKind, TableStats, TableStructure, Value};
 use tm_edit::{ChangeSet, Pending};
 
 use super::{
@@ -64,6 +64,7 @@ pub struct Queued {
 #[derive(Clone)]
 enum Made {
     Index(IndexInfo),
+    Key(ForeignKey),
 }
 
 impl Queued {
@@ -329,7 +330,6 @@ impl StructureView {
     /// Fill the grid with the current section.
     fn show(&mut self, cx: &mut Context<Self>) {
         let text = |s: &str| Value::from(s);
-        let list = |items: &[String]| Value::from(items.join(", "));
         let (columns, rows): (Vec<&str>, Vec<Vec<Value>>) = match self.section {
             Section::Columns | Section::Ddl | Section::Triggers | Section::Info => (vec![], vec![]),
             Section::Indexes => (
@@ -337,20 +337,8 @@ impl StructureView {
                 self.structure.indexes.iter().map(|i| index_cells(self.db.dialect(), i)).collect(),
             ),
             Section::ForeignKeys => (
-                vec!["name", "columns", "references", "on update", "on delete"],
-                self.structure
-                    .foreign_keys
-                    .iter()
-                    .map(|fk| {
-                        vec![
-                            text(&fk.name),
-                            list(&fk.columns),
-                            Value::from(format!("{} ({})", fk.ref_table.display_name(), fk.ref_columns.join(", "))),
-                            fk.on_update.clone().into(),
-                            fk.on_delete.clone().into(),
-                        ]
-                    })
-                    .collect(),
+                key_columns(self.db.dialect()),
+                self.structure.foreign_keys.iter().map(|fk| key_cells(self.db.dialect(), fk)).collect(),
             ),
             Section::Checks => (
                 vec!["name", "condition", "column"],
@@ -541,10 +529,14 @@ impl StructureView {
                 if let (true, Some(row)) = (q.drop, q.row) {
                     gone.push((q.section, row));
                 }
-                if let (false, Some(row), Some(Made::Index(index))) = (q.drop, q.row, q.made)
-                    && let Some(shown) = self.structure.indexes.get_mut(row)
-                {
-                    *shown = index;
+                match (q.drop, q.row, q.made) {
+                    (false, Some(row), Some(Made::Index(index))) if row < self.structure.indexes.len() => {
+                        self.structure.indexes[row] = index;
+                    }
+                    (false, Some(row), Some(Made::Key(key))) if row < self.structure.foreign_keys.len() => {
+                        self.structure.foreign_keys[row] = key;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -810,7 +802,7 @@ impl StructureView {
         // A change already pending is changed again, from the index read.
         let current = match self.queued.iter().find(|q| pending(q)).and_then(|q| q.made.clone()) {
             Some(Made::Index(index)) => index,
-            None => original.clone(),
+            _ => original.clone(),
         };
         super::index_form::open(
             dialect,
@@ -869,8 +861,13 @@ impl StructureView {
 
     /// A row double-clicked: changed, where its section's rows can be.
     fn edit_row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.section == Section::Indexes && self.editable() {
-            self.edit_index_at(row, window, cx);
+        if !self.editable() {
+            return;
+        }
+        match self.section {
+            Section::Indexes => self.edit_index_at(row, window, cx),
+            Section::ForeignKeys => self.edit_foreign_key_at(row, window, cx),
+            _ => {}
         }
     }
 
@@ -900,27 +897,120 @@ impl StructureView {
             self.table.clone(),
             columns,
             keyed,
+            None,
             move |key, window, cx| {
-                weak.update(cx, |this, cx| {
+                let Some(this) = weak.upgrade() else {
+                    return Ok(());
+                };
+                this.update(cx, |this, cx| {
                     let (ddl, columns, triggers) = this.rebuild_parts();
                     let rebuild = ddl.as_deref().map(|ddl| tm_schema::Rebuild { ddl, columns: &columns, triggers: &triggers });
-                    match tm_schema::add_foreign_key(dialect, &table, &key, rebuild.as_ref()) {
-                        Ok(statements) => {
-                            let sqlite = dialect == Dialect::Sqlite;
-                            let references = format!("{} ({})", key.ref_table.display_name(), key.ref_columns.join(", "));
-                            let cells = vec![
-                                Value::from(key.name.as_str()),
-                                Value::from(key.columns.join(", ")),
-                                Value::from(references),
-                                key.on_update.clone().into(),
-                                key.on_delete.clone().into(),
-                            ];
-                            this.queue(Queued::add(Section::ForeignKeys, cells, statements, sqlite), window, cx)
-                        }
-                        Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
-                    }
+                    let statements = tm_schema::add_foreign_key(dialect, &table, &key, rebuild.as_ref()).map_err(|e| e.to_string())?;
+                    let sqlite = dialect == Dialect::Sqlite;
+                    let cells = key_cells(dialect, &key);
+                    this.queue(Queued::add(Section::ForeignKeys, cells, statements, sqlite).making(Made::Key(key)), window, cx);
+                    Ok(())
                 })
-                .ok();
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Change the selected foreign key.
+    fn edit_foreign_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.selected(cx) {
+            Some(row) => self.edit_foreign_key_at(row, window, cx),
+            None => window.push_toast(Toast::info("Select a foreign key first"), cx),
+        }
+    }
+
+    /// Change the key at `at` (by load position): one read from the table,
+    /// or one added and not yet committed.
+    fn edit_foreign_key_at(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let dialect = self.db.dialect();
+        if self.frozen || !self.editable() || !tm_schema::alters_foreign_keys(dialect) {
+            return;
+        }
+        let table = self.table.clone();
+        let columns: Vec<String> = self.structure.columns.iter().map(|c| c.name.clone()).collect();
+        let weak = cx.entity().downgrade();
+        let loaded = self.structure.foreign_keys.len();
+        let sqlite = dialect == Dialect::Sqlite;
+        // A key added and not committed: its addition is made again.
+        if let Some(added) = at.checked_sub(loaded) {
+            let mine = self.queued.iter().filter(|q| q.section == Section::ForeignKeys && q.adds.is_some());
+            let Some(Made::Key(key)) = mine.clone().nth(added).and_then(|q| q.made.clone()) else {
+                return;
+            };
+            let previous = mine.map(|q| q.statements.clone()).nth(added).unwrap_or_default();
+            super::foreign_key::open(
+                self.db.clone(),
+                table.clone(),
+                columns,
+                vec![],
+                Some(key),
+                move |key, _, cx| {
+                    let Some(this) = weak.upgrade() else {
+                        return Ok(());
+                    };
+                    this.update(cx, |this, cx| {
+                        let (ddl, columns, triggers) = this.rebuild_parts();
+                        let rebuild = ddl.as_deref().map(|ddl| tm_schema::Rebuild { ddl, columns: &columns, triggers: &triggers });
+                        let statements =
+                            tm_schema::add_foreign_key(dialect, &table, &key, rebuild.as_ref()).map_err(|e| e.to_string())?;
+                        if let Some(q) = this.queued.iter_mut().find(|q| q.adds.is_some() && q.statements == previous) {
+                            q.statements = statements;
+                            q.adds = Some(key_cells(dialect, &key));
+                            q.made = Some(Made::Key(key));
+                        }
+                        this.show(cx);
+                        Ok(())
+                    })
+                },
+                window,
+                cx,
+            );
+            return;
+        }
+        let Some(original) = self.structure.foreign_keys.get(at).cloned() else {
+            return;
+        };
+        let pending = |q: &Queued| q.section == Section::ForeignKeys && q.row == Some(at);
+        if self.queued.iter().any(|q| pending(q) && q.drop) {
+            window.push_toast(Toast::info(format!("{} is dropped at the commit: undo that first", original.name)), cx);
+            return;
+        }
+        let current = match self.queued.iter().find(|q| pending(q)).and_then(|q| q.made.clone()) {
+            Some(Made::Key(key)) => key,
+            _ => original.clone(),
+        };
+        super::foreign_key::open(
+            self.db.clone(),
+            table.clone(),
+            columns,
+            vec![],
+            Some(current),
+            move |key, window, cx| {
+                let Some(this) = weak.upgrade() else {
+                    return Ok(());
+                };
+                this.update(cx, |this, cx| {
+                    let (ddl, columns, triggers) = this.rebuild_parts();
+                    let rebuild = ddl.as_deref().map(|ddl| tm_schema::Rebuild { ddl, columns: &columns, triggers: &triggers });
+                    let statements = tm_schema::alter_foreign_key(dialect, &table, &original, &key, rebuild.as_ref())
+                        .map_err(|e| e.to_string())?;
+                    let cells = key_cells(dialect, &key);
+                    this.queued.retain(|q| !(q.section == Section::ForeignKeys && q.row == Some(at) && !q.drop));
+                    if statements.is_empty() {
+                        this.show(cx);
+                        cx.notify();
+                    } else {
+                        let queued = Queued::edit(Section::ForeignKeys, at, cells, statements, sqlite).making(Made::Key(key));
+                        this.queue(queued, window, cx);
+                    }
+                    Ok(())
+                })
             },
             window,
             cx,
@@ -944,7 +1034,16 @@ impl StructureView {
         match tm_schema::drop_foreign_key(dialect, &self.table, &key, rebuild.as_ref()) {
             Ok(statements) => {
                 let sqlite = dialect == Dialect::Sqlite;
-                self.queue(Queued::drop(Section::ForeignKeys, Some(row), statements, sqlite), window, cx)
+                // A change waiting for it gives way to the drop.
+                let changed = |q: &Queued| q.section == Section::ForeignKeys && q.row == Some(row) && !q.drop;
+                let undone: Vec<Queued> = self.queued.iter().filter(|q| changed(q)).cloned().collect();
+                self.queued.retain(|q| !changed(q));
+                let before = self.queued.len();
+                self.queue(Queued::drop(Section::ForeignKeys, Some(row), statements, sqlite), window, cx);
+                if self.queued.len() == before {
+                    self.queued.extend(undone);
+                    self.show(cx);
+                }
             }
             Err(err) => window.push_toast(Toast::error(err.to_string()), cx),
         }
@@ -1209,6 +1308,20 @@ impl StructureView {
                             .tooltip_with_action("Drop the selected foreign key", &DeleteRows, Some("TableTab"))
                             .disabled(self.structure.foreign_keys.is_empty())
                             .on_click(cx.listener(|this, _, window, cx| this.drop_foreign_key(window, cx))),
+                    )
+                    .child(
+                        Button::new("edit-foreign-key")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::SquarePen)
+                            .label("Edit")
+                            .accessibility_label("Edit selected foreign key")
+                            .tooltip("Change the selected foreign key (or double-click it)")
+                            .disabled(
+                                self.structure.foreign_keys.is_empty()
+                                    && !self.queued.iter().any(|q| q.section == Section::ForeignKeys),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| this.edit_foreign_key(window, cx))),
                     )
                     .into_any_element(),
             ),
@@ -1538,6 +1651,47 @@ fn index_columns(dialect: Dialect) -> Vec<&'static str> {
     columns
 }
 
+/// The Foreign Keys section's columns: what the engine's keys can say.
+fn key_columns(dialect: Dialect) -> Vec<&'static str> {
+    let f = tm_schema::foreign_key_features(dialect);
+    let mut columns = vec!["name", "columns", "references", "on update", "on delete"];
+    for (has, column) in [(f.match_type, "match"), (f.deferrable, "deferrable"), (f.not_valid, "checked"), (f.comment, "comment")] {
+        if has {
+            columns.push(column);
+        }
+    }
+    columns
+}
+
+/// A key as a row of the Foreign Keys section, in [`key_columns`]' order.
+fn key_cells(dialect: Dialect, key: &ForeignKey) -> Vec<Value> {
+    let f = tm_schema::foreign_key_features(dialect);
+    let mut cells = vec![
+        Value::from(key.name.as_str()),
+        Value::from(key.columns.join(", ")),
+        Value::from(format!("{} ({})", key.ref_table.display_name(), key.ref_columns.join(", "))),
+        key.on_update.clone().into(),
+        key.on_delete.clone().into(),
+    ];
+    let deferral = match (key.deferrable, key.initially_deferred) {
+        (true, true) => "INITIALLY DEFERRED",
+        (true, false) => "DEFERRABLE",
+        _ => "",
+    };
+    let checked = if key.not_valid { "NOT VALID" } else { "YES" };
+    for (has, text) in [
+        (f.match_type, key.match_type.clone().unwrap_or_else(|| "SIMPLE".into())),
+        (f.deferrable, deferral.to_string()),
+        (f.not_valid, checked.to_string()),
+        (f.comment, key.comment.clone().unwrap_or_default()),
+    ] {
+        if has {
+            cells.push(Value::from(text));
+        }
+    }
+    cells
+}
+
 /// An index as a row of the Indexes section, in [`index_columns`]' order.
 fn index_cells(dialect: Dialect, index: &IndexInfo) -> Vec<Value> {
     let f = tm_schema::index_features(dialect);
@@ -1563,8 +1717,31 @@ fn index_cells(dialect: Dialect, index: &IndexInfo) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{grouped, human_bytes, index_cells, index_columns};
-    use tm_core::{Dialect, IndexInfo, IndexKey, Value};
+    use super::{grouped, human_bytes, index_cells, index_columns, key_cells, key_columns};
+    use tm_core::{Dialect, ForeignKey, IndexInfo, IndexKey, TableInfo, Value};
+
+    #[test]
+    fn keys_show_what_their_engine_tells() {
+        let key = ForeignKey {
+            name: "fk".into(),
+            columns: vec!["a".into(), "b".into()],
+            ref_table: TableInfo::new("t"),
+            ref_columns: vec!["x".into(), "y".into()],
+            on_delete: Some("CASCADE".into()),
+            deferrable: true,
+            not_valid: true,
+            ..Default::default()
+        };
+        let text = |cells: Vec<Value>| cells.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        assert_eq!(key_columns(Dialect::Postgres).len(), key_cells(Dialect::Postgres, &key).len());
+        assert_eq!(
+            text(key_cells(Dialect::Postgres, &key))[5..],
+            ["SIMPLE", "DEFERRABLE", "NOT VALID", ""]
+        );
+        // Elsewhere, as ever.
+        assert_eq!(key_columns(Dialect::Mysql), ["name", "columns", "references", "on update", "on delete"]);
+        assert_eq!(text(key_cells(Dialect::Mysql, &key))[..3], ["fk", "a, b", "t (x, y)"]);
+    }
 
     #[test]
     fn indexes_show_what_their_engine_tells() {

@@ -164,6 +164,7 @@ impl Database for Sqlite {
                     ref_columns: vec![],
                     on_update: None,
                     on_delete: None,
+                    ..Default::default()
                 };
                 keys.push((TableInfo::new(table), id, key));
             }
@@ -275,6 +276,7 @@ impl Database for Sqlite {
                         ref_columns: vec![],
                         on_update: action(on_update),
                         on_delete: action(on_delete),
+                        ..Default::default()
                     },
                 ));
             }

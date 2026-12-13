@@ -1,13 +1,19 @@
-//! New Foreign Key…: a column of the table, the table and column it
-//! references, and what happens to its rows when that row is deleted or
-//! updated. The statements are reviewed before they run.
+//! New Foreign Key… and Edit Foreign Key…: the table it references, its
+//! columns paired with the columns they reference (one pair, or more for a
+//! key over several), and what happens to its rows when the row they
+//! reference is deleted or updated. PostgreSQL's keys also say how they
+//! match, whether they can wait for the end of the transaction, whether
+//! the rows already there are checked, and a comment. What it makes waits,
+//! with the structure's other changes, for the toolbar's Commit.
 
 use std::{rc::Rc, sync::Arc};
 
 use gpui_kit::{
+    assets::IconName,
     component::{
-        ActiveTheme as _, IndexPath, WindowExt as _,
+        ActiveTheme as _, Disableable as _, FocusableExt as _, Icon, IndexPath, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
         h_flex,
         input::{Input, InputState},
         select::{Select, SelectEvent, SelectState},
@@ -17,24 +23,50 @@ use gpui_kit::{
     *,
 };
 use tm_core::{Database, ForeignKey, TableInfo, TableKind};
+use tm_schema::KeyFeatures;
 
 use super::toast::{Toast, ToastExt as _};
 
 type Choices = SelectState<Vec<SharedString>>;
-type Review = Rc<dyn Fn(ForeignKey, &mut Window, &mut App)>;
+/// Gets the key as filled in; an error keeps the form open, said.
+type Done = Rc<dyn Fn(ForeignKey, &mut Window, &mut App) -> Result<(), String>>;
+
+const MATCHES: [&str; 2] = ["SIMPLE", "FULL"];
+
+/// A column of the key and the column it references.
+struct Pair {
+    id: usize,
+    column: Entity<Choices>,
+    ref_column: Entity<Choices>,
+    /// The referenced column to choose once the table's columns are read.
+    wanted: Option<String>,
+}
 
 struct KeyForm {
     db: Arc<dyn Database>,
     table: TableInfo,
+    features: KeyFeatures,
+    /// The table's columns.
+    columns: Vec<String>,
     name: Entity<InputState>,
-    column: Entity<Choices>,
+    pairs: Vec<Pair>,
+    next_pair: usize,
     /// The tables a key can reference, in `ref_table`'s order.
     tables: Vec<TableInfo>,
     ref_table: Entity<Choices>,
-    ref_column: Entity<Choices>,
+    /// The referenced table's columns, once read.
+    ref_columns: Vec<SharedString>,
     on_delete: Entity<Choices>,
     /// None where the engine has no `ON UPDATE`.
     on_update: Option<Entity<Choices>>,
+    match_type: Entity<Choices>,
+    deferrable: bool,
+    initially_deferred: bool,
+    /// Check the rows already there as it's added (else `NOT VALID`).
+    check_rows: bool,
+    comment: Entity<InputState>,
+    /// The key changed, when one is.
+    editing: Option<ForeignKey>,
     _subscriptions: Vec<Subscription>,
     _load: Task<()>,
 }
@@ -59,19 +91,38 @@ fn guess(column: &str, tables: &[TableInfo]) -> Option<usize> {
     })
 }
 
+/// Where `table` is among `tables`: by schema and name, else by name.
+fn find_table(table: &TableInfo, tables: &[TableInfo]) -> Option<usize> {
+    tables
+        .iter()
+        .position(|t| t.name == table.name && t.schema == table.schema)
+        .or_else(|| tables.iter().position(|t| t.name == table.name))
+}
+
+fn items(names: &[String]) -> Vec<SharedString> {
+    names.iter().map(|n| SharedString::from(n.clone())).collect()
+}
+
+fn row(i: usize) -> Option<IndexPath> {
+    Some(IndexPath::default().row(i))
+}
+
 impl KeyForm {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         db: Arc<dyn Database>,
         table: TableInfo,
         columns: Vec<String>,
         keyed: Vec<String>,
         tables: Vec<TableInfo>,
+        editing: Option<ForeignKey>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let dialect = db.dialect();
-        // The first column that looks like a reference and has no key yet,
-        // else the first.
+        let features = tm_schema::foreign_key_features(dialect);
+        // A new key starts on the first column that looks like a reference
+        // and has no key yet, else the first.
         let first = columns
             .iter()
             .position(|c| {
@@ -80,72 +131,143 @@ impl KeyForm {
                     && !keyed.iter().any(|k| k.eq_ignore_ascii_case(c))
             })
             .unwrap_or(0);
-        let name = cx.new(|cx| {
-            let name = columns.get(first).map(|c| default_name(&table, c)).unwrap_or_default();
-            InputState::new(window, cx).placeholder("Constraint name").default_value(name)
+        let start = editing.clone().unwrap_or_else(|| ForeignKey {
+            name: columns.get(first).map(|c| default_name(&table, c)).unwrap_or_default(),
+            columns: columns.get(first).cloned().into_iter().collect(),
+            ..ForeignKey::default()
         });
-        let items = |names: Vec<String>| names.into_iter().map(SharedString::from).collect::<Vec<_>>();
-        let target = columns.get(first).and_then(|c| guess(c, &tables));
-        let column = cx.new(|cx| {
-            SelectState::new(items(columns.clone()), Some(IndexPath::default().row(first)), window, cx).searchable(true)
-        });
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Constraint name").default_value(start.name.clone()));
+        let target = match &editing {
+            Some(key) => find_table(&key.ref_table, &tables),
+            None => start.columns.first().and_then(|c| guess(c, &tables)),
+        };
         let ref_table = cx.new(|cx| {
-            let names = tables.iter().map(|t| t.display_name()).collect();
-            SelectState::new(items(names), target.map(|ix| IndexPath::default().row(ix)), window, cx).searchable(true)
+            let names: Vec<String> = tables.iter().map(|t| t.display_name()).collect();
+            SelectState::new(items(&names), target.and_then(row), window, cx).searchable(true)
         });
-        let ref_column = cx.new(|cx| SelectState::new(Vec::<SharedString>::new(), None, window, cx).searchable(true));
-        let actions = || items(tm_schema::foreign_key_actions(dialect).iter().map(|a| a.to_string()).collect());
-        let on_delete = cx.new(|cx| SelectState::new(actions(), Some(IndexPath::default()), window, cx));
+        let actions = || items(&tm_schema::foreign_key_actions(dialect).iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        let action_at = |action: &Option<String>| {
+            let action = action.as_deref().map(|a| a.to_ascii_uppercase());
+            tm_schema::foreign_key_actions(dialect).iter().position(|a| Some(a.to_string()) == action).unwrap_or(0)
+        };
+        let on_delete = cx.new(|cx| SelectState::new(actions(), row(action_at(&start.on_delete)), window, cx));
         let on_update = tm_schema::has_on_update(dialect)
-            .then(|| cx.new(|cx| SelectState::new(actions(), Some(IndexPath::default()), window, cx)));
-        let subscriptions = vec![
-            // A new column renames a key whose name wasn't typed, and
-            // guesses the table it references.
-            cx.subscribe_in(&column, window, |this, _, event: &SelectEvent<Vec<SharedString>>, window, cx| {
-                let SelectEvent::Confirm(Some(column)) = event else {
-                    return;
-                };
-                let typed = this.name.read(cx).value().to_string();
-                let auto = typed.is_empty() || typed.starts_with(&format!("fk_{}_", this.table.name));
-                if auto {
-                    let name = default_name(&this.table, column);
-                    this.name.update(cx, |input, cx| input.set_value(name, window, cx));
-                }
-                if let Some(ix) = guess(column, &this.tables) {
-                    this.ref_table.update(cx, |select, cx| {
-                        select.set_selected_index(Some(IndexPath::default().row(ix)), window, cx)
-                    });
-                    this.load_columns(ix, window, cx);
-                }
-            }),
-            cx.subscribe_in(&ref_table, window, |this, select, event: &SelectEvent<Vec<SharedString>>, window, cx| {
+            .then(|| cx.new(|cx| SelectState::new(actions(), row(action_at(&start.on_update)), window, cx)));
+        let full = start.match_type.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("FULL"));
+        let match_type = cx.new(|cx| {
+            SelectState::new(MATCHES.iter().map(|m| SharedString::from(*m)).collect(), row(full as usize), window, cx)
+        });
+        let comment = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("What it's for").default_value(start.comment.clone().unwrap_or_default())
+        });
+        let subscriptions = vec![cx.subscribe_in(
+            &ref_table,
+            window,
+            |this, select, event: &SelectEvent<Vec<SharedString>>, window, cx| {
                 if let SelectEvent::Confirm(Some(_)) = event
                     && let Some(ix) = select.read(cx).selected_index(cx)
                 {
+                    for pair in &mut this.pairs {
+                        pair.wanted = None;
+                    }
                     this.load_columns(ix.row, window, cx);
                 }
-            }),
-        ];
+            },
+        )];
         let mut this = Self {
             db,
             table,
+            features,
+            columns,
             name,
-            column,
+            pairs: Vec::new(),
+            next_pair: 0,
             tables,
             ref_table,
-            ref_column,
+            ref_columns: Vec::new(),
             on_delete,
             on_update,
+            match_type,
+            deferrable: start.deferrable,
+            initially_deferred: start.initially_deferred,
+            check_rows: !start.not_valid,
+            comment,
+            editing,
             _subscriptions: subscriptions,
             _load: Task::ready(()),
         };
+        let wanted: Vec<Option<String>> = match this.editing.is_some() {
+            true => start.ref_columns.iter().cloned().map(Some).collect(),
+            false => vec![None; start.columns.len()],
+        };
+        for (column, wanted) in start.columns.iter().zip(wanted) {
+            this.add_pair(Some(column), wanted, window, cx);
+        }
+        if this.pairs.is_empty() {
+            this.add_pair(None, None, window, cx);
+        }
         if let Some(ix) = target {
             this.load_columns(ix, window, cx);
         }
         this
     }
 
-    /// The columns of the `ix`th table, its primary key chosen.
+    fn add_pair(&mut self, column: Option<&String>, wanted: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let at = column.and_then(|c| self.columns.iter().position(|x| x == c));
+        // A pair added later starts on a column not in the key yet.
+        let at = at.or_else(|| {
+            let taken: Vec<String> =
+                self.pairs.iter().filter_map(|p| p.column.read(cx).selected_value().map(|v| v.to_string())).collect();
+            self.columns.iter().position(|c| !taken.contains(c))
+        });
+        let first = self.pairs.is_empty();
+        let column = cx.new(|cx| SelectState::new(items(&self.columns), at.and_then(row), window, cx).searchable(true));
+        let ref_column = cx.new(|cx| SelectState::new(self.ref_columns.clone(), None, window, cx).searchable(true));
+        if first {
+            // The key's first column renames a key whose name wasn't typed,
+            // and guesses the table it references.
+            self._subscriptions.push(cx.subscribe_in(
+                &column,
+                window,
+                |this, _, event: &SelectEvent<Vec<SharedString>>, window, cx| {
+                    let SelectEvent::Confirm(Some(column)) = event else {
+                        return;
+                    };
+                    if this.editing.is_some() {
+                        return;
+                    }
+                    let typed = this.name.read(cx).value().to_string();
+                    if typed.is_empty() || typed.starts_with(&format!("fk_{}_", this.table.name)) {
+                        let name = default_name(&this.table, column);
+                        this.name.update(cx, |input, cx| input.set_value(name, window, cx));
+                    }
+                    if let Some(ix) = guess(column, &this.tables) {
+                        this.ref_table.update(cx, |select, cx| select.set_selected_index(row(ix), window, cx));
+                        for pair in &mut this.pairs {
+                            pair.wanted = None;
+                        }
+                        this.load_columns(ix, window, cx);
+                    }
+                },
+            ));
+        }
+        self.pairs.push(Pair { id: self.next_pair, column, ref_column, wanted });
+        self.next_pair += 1;
+        if !self.ref_columns.is_empty() {
+            self.fill_ref_columns(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn remove_pair(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.pairs.len() > 1 && ix < self.pairs.len() {
+            self.pairs.remove(ix);
+            cx.notify();
+        }
+    }
+
+    /// The columns of the `ix`th table, each pair given the column it wants,
+    /// else (a new key) the primary key's, column for column.
     fn load_columns(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(table) = self.tables.get(ix).cloned() else {
             return;
@@ -157,88 +279,203 @@ impl KeyForm {
                 return;
             };
             this.update_in(cx, |this, window, cx| {
-                let key = columns
-                    .iter()
-                    .position(|c| c.primary_key)
-                    .or_else(|| columns.iter().position(|c| c.name.eq_ignore_ascii_case("id")))
-                    .unwrap_or(0);
-                let names: Vec<SharedString> = columns.into_iter().map(|c| SharedString::from(c.name)).collect();
-                let any = !names.is_empty();
-                this.ref_column.update(cx, |select, cx| {
-                    select.set_items(names, window, cx);
-                    select.set_selected_index(any.then(|| IndexPath::default().row(key)), window, cx);
-                });
+                let mut key: Vec<String> = columns.iter().filter(|c| c.primary_key).map(|c| c.name.clone()).collect();
+                if key.is_empty() {
+                    key = columns.iter().filter(|c| c.name.eq_ignore_ascii_case("id")).map(|c| c.name.clone()).take(1).collect();
+                }
+                this.ref_columns = columns.into_iter().map(|c| SharedString::from(c.name)).collect();
+                for (pair, column) in this.pairs.iter_mut().zip(key) {
+                    if pair.wanted.is_none() {
+                        pair.wanted = Some(column);
+                    }
+                }
+                this.fill_ref_columns(window, cx);
             })
             .ok();
         });
     }
 
-    /// The key as chosen, or what's missing.
+    fn fill_ref_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for pair in &self.pairs {
+            let names = self.ref_columns.clone();
+            // A choice made stays, where the table still has it.
+            let chosen = pair.ref_column.read(cx).selected_value().map(|v| v.to_string());
+            let wanted = pair.wanted.clone().or(chosen);
+            let at = wanted.and_then(|w| names.iter().position(|n| n.as_ref() == w.as_str()));
+            pair.ref_column.update(cx, |select, cx| {
+                select.set_items(names, window, cx);
+                select.set_selected_index(at.and_then(row), window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// The key as filled in, or what's missing.
     fn key(&self, cx: &App) -> Result<ForeignKey, &'static str> {
-        let column = self.column.read(cx).selected_value().ok_or("Choose a column")?.to_string();
         let ix = self.ref_table.read(cx).selected_index(cx).ok_or("Choose the table it references")?;
         let ref_table = self.tables.get(ix.row).cloned().ok_or("Choose the table it references")?;
-        let ref_column = self.ref_column.read(cx).selected_value().ok_or("Choose the column it references")?.to_string();
+        let mut columns = Vec::new();
+        let mut ref_columns = Vec::new();
+        for pair in &self.pairs {
+            columns.push(pair.column.read(cx).selected_value().ok_or("Choose a column")?.to_string());
+            ref_columns.push(pair.ref_column.read(cx).selected_value().ok_or("Choose the column it references")?.to_string());
+        }
         let action = |select: &Entity<Choices>| {
             select.read(cx).selected_value().map(|a| a.to_string()).filter(|a| a != "NO ACTION")
         };
+        let f = self.features;
+        let full = self.match_type.read(cx).selected_value().is_some_and(|m| m.as_ref() == "FULL");
+        let comment = self.comment.read(cx).value().trim().to_string();
         Ok(ForeignKey {
             name: self.name.read(cx).value().trim().to_string(),
-            columns: vec![column],
+            columns,
             ref_table,
-            ref_columns: vec![ref_column],
+            ref_columns,
             on_update: self.on_update.as_ref().and_then(action),
             on_delete: action(&self.on_delete),
+            match_type: (f.match_type && full).then(|| "FULL".into()),
+            deferrable: f.deferrable && self.deferrable,
+            initially_deferred: f.deferrable && self.deferrable && self.initially_deferred,
+            not_valid: f.not_valid && !self.check_rows,
+            comment: (f.comment && !comment.is_empty()).then_some(comment),
         })
+    }
+
+    fn render_pair(&self, ix: usize, pair: &Pair, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        h_flex()
+            .gap_1p5()
+            .child(div().flex_1().min_w_0().child(Select::new(&pair.column).menu_max_h(px(280.))))
+            .child(Icon::new(IconName::ArrowRight).small().text_color(muted))
+            .child(div().flex_1().min_w_0().child(Select::new(&pair.ref_column).placeholder("Column").menu_max_h(px(280.))))
+            .child(
+                Button::new(("remove-pair", pair.id))
+                    .ghost()
+                    .small()
+                    .icon(IconName::X)
+                    .accessibility_label("Remove column")
+                    .tooltip("Remove")
+                    .disabled(self.pairs.len() == 1)
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove_pair(ix, cx))),
+            )
     }
 }
 
 impl Render for KeyForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let row = |label: &'static str, control: AnyElement| {
-            h_flex()
-                .gap_3()
-                .child(div().w(px(116.)).flex_shrink_0().text_sm().text_color(muted).child(label))
-                .child(div().flex_1().min_w_0().child(control))
+        let f = self.features;
+        let label = |text: &'static str| div().w(px(96.)).flex_shrink_0().text_sm().text_color(muted).child(text);
+        let field = |text: &'static str, control: AnyElement| {
+            h_flex().gap_3().child(label(text)).child(div().flex_1().min_w_0().child(control))
         };
+        let pairs: Vec<AnyElement> =
+            self.pairs.iter().enumerate().map(|(ix, pair)| self.render_pair(ix, pair, cx).into_any_element()).collect();
+        let more = self.pairs.len() < self.columns.len();
+        // A key already checked can't be unchecked in place.
+        let checked_already = self.editing.as_ref().is_some_and(|k| !k.not_valid);
+        let deferrable = self.deferrable;
         v_flex()
-            .gap_2()
-            .child(row("Name", Input::new(&self.name).into_any_element()))
-            .child(row("Column", Select::new(&self.column).menu_max_h(px(280.)).into_any_element()))
-            .child(row(
+            .gap_3()
+            .child(field("Name", Input::new(&self.name).into_any_element()))
+            .child(field(
                 "References",
-                Select::new(&self.ref_table)
-                    .placeholder("Table")
-                    .menu_max_h(px(280.))
-                    .into_any_element(),
+                Select::new(&self.ref_table).placeholder("Table").menu_max_h(px(280.)).into_any_element(),
             ))
-            .child(row(
-                "Column",
-                Select::new(&self.ref_column)
-                    .placeholder("Column")
-                    .menu_max_h(px(280.))
-                    .into_any_element(),
-            ))
-            .child(row("On delete", Select::new(&self.on_delete).into_any_element()))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_start()
+                    .child(label("Columns").pt_1p5())
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .children(pairs)
+                            .when(more, |list| {
+                                list.child(
+                                    h_flex().child(
+                                        Button::new("add-pair")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Plus)
+                                            .label("Add column")
+                                            .on_click(cx.listener(|this, _, window, cx| this.add_pair(None, None, window, cx))),
+                                    ),
+                                )
+                            }),
+                    ),
+            )
+            .child(field("On delete", Select::new(&self.on_delete).into_any_element()))
             .when_some(self.on_update.as_ref(), |d, on_update| {
-                d.child(row("On update", Select::new(on_update).into_any_element()))
+                d.child(field("On update", Select::new(on_update).into_any_element()))
             })
+            .when(f.match_type, |d| d.child(field("Match", Select::new(&self.match_type).into_any_element())))
+            .when(f.deferrable, |d| {
+                d.child(field(
+                    "",
+                    h_flex()
+                        .gap_4()
+                        .child(
+                            Checkbox::new("fk-deferrable")
+                                .focus_ring(false)
+                                .label("Deferrable")
+                                .checked(deferrable)
+                                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                    this.deferrable = *on;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Checkbox::new("fk-initially-deferred")
+                                .focus_ring(false)
+                                .label("Initially deferred")
+                                .checked(deferrable && self.initially_deferred)
+                                .disabled(!deferrable)
+                                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                    this.initially_deferred = *on;
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                ))
+            })
+            .when(f.not_valid, |d| {
+                d.child(field(
+                    "",
+                    Checkbox::new("fk-check-rows")
+                        .focus_ring(false)
+                        .label("Check the rows already there (else NOT VALID)")
+                        .checked(self.check_rows)
+                        .disabled(checked_already)
+                        .on_click(cx.listener(|this, on: &bool, _, cx| {
+                            this.check_rows = *on;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                ))
+            })
+            .when(f.comment, |d| d.child(field("Comment", Input::new(&self.comment).into_any_element())))
     }
 }
 
-/// Read the database's tables, then ask for a key on one of `columns`
-/// (`keyed` ones have one already); `review` gets it.
+/// Read the database's tables, then ask for a key on `table`, whose
+/// columns are `columns` (`keyed` ones have one already): a new one, or
+/// `editing` changed. `done` gets it; the form stays open when it says why
+/// it can't take it.
+#[allow(clippy::too_many_arguments)]
 pub fn open(
     db: Arc<dyn Database>,
     table: TableInfo,
     columns: Vec<String>,
     keyed: Vec<String>,
-    review: impl Fn(ForeignKey, &mut Window, &mut App) + 'static,
+    editing: Option<ForeignKey>,
+    done: impl Fn(ForeignKey, &mut Window, &mut App) -> Result<(), String> + 'static,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let review: Review = Rc::new(review);
+    let done: Done = Rc::new(done);
     let task = cx.background_spawn({
         let db = db.clone();
         async move { db.tables() }
@@ -249,7 +486,7 @@ pub fn open(
             cx.update(|window, cx| match tables {
                 Ok(tables) => {
                     let tables = tables.into_iter().filter(|t| t.kind == TableKind::Table).collect();
-                    show(db, table, columns, keyed, tables, review, window, cx)
+                    show(db, table, columns, keyed, tables, editing, done, window, cx)
                 }
                 Err(err) => window.push_toast(Toast::error(super::error_text(&err)), cx),
             })
@@ -258,32 +495,39 @@ pub fn open(
         .detach();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show(
     db: Arc<dyn Database>,
     table: TableInfo,
     columns: Vec<String>,
     keyed: Vec<String>,
     tables: Vec<TableInfo>,
-    review: Review,
+    editing: Option<ForeignKey>,
+    done: Done,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let form = cx.new(|cx| KeyForm::new(db, table, columns, keyed, tables, window, cx));
+    let title = match &editing {
+        Some(key) => format!("Edit foreign key {}", key.name),
+        None => format!("New foreign key on {}", table.name),
+    };
+    let action = if editing.is_some() { "Update" } else { "Add" };
+    let form = cx.new(|cx| KeyForm::new(db, table, columns, keyed, tables, editing, window, cx));
     window.open_dialog(cx, move |dialog, _, _| {
         let go: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new({
-            let (form, review) = (form.clone(), review.clone());
+            let (form, done) = (form.clone(), done.clone());
             move |window, cx| match form.read(cx).key(cx) {
-                Ok(key) => {
-                    window.close_dialog(cx);
-                    review(key, window, cx);
-                }
+                Ok(key) => match done(key, window, cx) {
+                    Ok(()) => window.close_dialog(cx),
+                    Err(err) => window.push_toast(Toast::error(err), cx),
+                },
                 Err(missing) => window.push_toast(Toast::info(missing), cx),
             }
         });
         dialog
-            .title("New foreign key")
-            .w(px(460.))
-            .child(form.clone())
+            .title(title.clone())
+            .w(px(560.))
+            .child(div().id("key-form").max_h(px(560.)).overflow_y_scroll().child(form.clone()))
             .on_ok({
                 let go = go.clone();
                 move |_, window, cx| {
@@ -296,19 +540,14 @@ fn show(
                     .gap_2()
                     .justify_end()
                     .child(Button::new("fk-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
-                    .child(
-                        Button::new("fk-review")
-                            .primary()
-                            .label("Add")
-                            .on_click(move |_, window, cx| go(window, cx)),
-                    ),
+                    .child(Button::new("fk-review").primary().label(action).on_click(move |_, window, cx| go(window, cx))),
             )
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::guess;
+    use super::{find_table, guess};
     use tm_core::TableInfo;
 
     #[test]
@@ -320,5 +559,17 @@ mod tests {
         assert_eq!(guess("userId", &tables), Some(3));
         assert_eq!(guess("shipping_address_id", &tables), Some(4));
         assert_eq!(guess("total", &tables), None);
+    }
+
+    #[test]
+    fn a_key_finds_the_table_it_references() {
+        let tables = vec![
+            TableInfo { schema: Some("audit".into()), ..TableInfo::new("people") },
+            TableInfo { schema: Some("public".into()), ..TableInfo::new("people") },
+        ];
+        let public = TableInfo { schema: Some("public".into()), ..TableInfo::new("people") };
+        assert_eq!(find_table(&public, &tables), Some(1));
+        assert_eq!(find_table(&TableInfo::new("people"), &tables), Some(0));
+        assert_eq!(find_table(&TableInfo::new("pets"), &tables), None);
     }
 }

@@ -336,6 +336,7 @@ impl Database for SqlServer {
                     ref_columns: vec![row[4].clone()],
                     on_update: action(&row[5]),
                     on_delete: action(&row[6]),
+                    ..Default::default()
                 }),
             }
         }

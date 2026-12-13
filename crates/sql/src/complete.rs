@@ -876,6 +876,7 @@ mod tests {
             ref_columns: vec!["id".into()],
             on_update: None,
             on_delete: None,
+            ..Default::default()
         });
         let at = |sql_with_cursor: &str| {
             let offset = sql_with_cursor.find('|').unwrap();

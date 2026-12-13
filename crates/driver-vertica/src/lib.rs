@@ -293,6 +293,7 @@ impl Database for Vertica {
                     ref_columns: vec![],
                     on_update: None,
                     on_delete: None,
+                    ..Default::default()
                 });
             }
             let key = keys.last_mut().expect("pushed above");

@@ -585,6 +585,7 @@ mod tests {
             ref_columns: ref_columns.iter().map(|c| c.to_string()).collect(),
             on_update: None,
             on_delete: None,
+            ..Default::default()
         }
     }
 

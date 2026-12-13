@@ -508,6 +508,7 @@ impl Database for BigQuery {
                     ref_columns: pairs.iter().filter_map(|p| p["referencedColumn"].as_str().map(String::from)).collect(),
                     on_update: None,
                     on_delete: None,
+                    ..Default::default()
                 }
             })
             .collect())

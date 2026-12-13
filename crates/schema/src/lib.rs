@@ -36,7 +36,10 @@ pub use users::{
 };
 pub use processes::{cancels_queries, ends_sessions, kill_process, process_list};
 pub use enums::enum_type_edits;
-pub use foreign::{Rebuild, add_foreign_key, alters_foreign_keys, drop_foreign_key, foreign_key_actions, has_on_update};
+pub use foreign::{
+    KeyFeatures, Rebuild, add_foreign_key, alter_foreign_key, alters_foreign_keys, drop_foreign_key, foreign_key_actions,
+    foreign_key_features, has_on_update,
+};
 pub use index::{IndexFeatures, alter_index, index_features, make_index, parse_params, remove_index};
 pub use routines::{drop_object, makes_objects, new_object};
 pub use tables::{duplicate_table, move_to_schema, moves_to_schema, rename_table};

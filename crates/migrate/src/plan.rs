@@ -1132,6 +1132,7 @@ mod tests {
                 ref_columns: vec!["id".into()],
                 on_update: "NO ACTION".into(),
                 on_delete: "CASCADE".into(),
+                ..Default::default()
             }],
             ..Default::default()
         };

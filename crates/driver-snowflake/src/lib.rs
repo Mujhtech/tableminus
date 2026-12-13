@@ -403,6 +403,7 @@ impl Database for Snowflake {
                         ref_columns: vec![],
                         on_update: rule("update_rule"),
                         on_delete: rule("delete_rule"),
+                        ..Default::default()
                     });
                     keys.last_mut().unwrap()
                 }

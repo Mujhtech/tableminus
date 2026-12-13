@@ -46,13 +46,14 @@ impl QueryResult {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TableKind {
+    #[default]
     Table,
     View,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TableInfo {
     /// Schema the table lives in, for databases that have schemas.
     pub schema: Option<String>,
@@ -268,8 +269,9 @@ pub struct IndexKey {
 }
 
 /// A foreign key: `columns` of this table reference `ref_columns` of
-/// `ref_table`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `ref_table`. What lies past its actions is read where the engine tells
+/// it (PostgreSQL), and left as the default elsewhere.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ForeignKey {
     pub name: String,
     pub columns: Vec<String>,
@@ -277,6 +279,15 @@ pub struct ForeignKey {
     pub ref_columns: Vec<String>,
     pub on_update: Option<String>,
     pub on_delete: Option<String>,
+    /// `FULL` or `PARTIAL`, where it isn't the default, `MATCH SIMPLE`.
+    pub match_type: Option<String>,
+    /// Can be checked at the end of the transaction, not each statement.
+    pub deferrable: bool,
+    /// Checked at the end of the transaction unless told otherwise.
+    pub initially_deferred: bool,
+    /// Added `NOT VALID`: the rows there before it weren't checked.
+    pub not_valid: bool,
+    pub comment: Option<String>,
 }
 
 /// A trigger on a table.

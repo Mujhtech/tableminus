@@ -611,7 +611,9 @@ impl Database for Postgres {
             &mut client,
             &format!(
                 "SELECT con.conname::text, {}, rn.nspname::text, rc.relname::text, {}, \
-                        con.confupdtype::text, con.confdeltype::text \
+                        con.confupdtype::text, con.confdeltype::text, con.confmatchtype::text, \
+                        con.condeferrable, con.condeferred, con.convalidated, \
+                        obj_description(con.oid, 'pg_constraint') \
                  FROM pg_constraint con \
                  JOIN pg_class rc ON rc.oid = con.confrelid \
                  JOIN pg_namespace rn ON rn.oid = rc.relnamespace \
@@ -634,6 +636,15 @@ impl Database for Postgres {
                 ref_columns: row.get(4),
                 on_update: fk_action(row.get(5)),
                 on_delete: fk_action(row.get(6)),
+                match_type: match row.get::<_, String>(7).as_str() {
+                    "f" => Some("FULL".into()),
+                    "p" => Some("PARTIAL".into()),
+                    _ => None,
+                },
+                deferrable: row.get(8),
+                initially_deferred: row.get(9),
+                not_valid: !row.get::<_, bool>(10),
+                comment: tm_core::comment(row.get(11)),
             })
             .collect())
     }
@@ -678,6 +689,7 @@ impl Database for Postgres {
                         ref_columns: row.get(6),
                         on_update: None,
                         on_delete: None,
+                        ..Default::default()
                     };
                     (table, key)
                 })

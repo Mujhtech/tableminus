@@ -276,6 +276,7 @@ impl Database for Libsql {
                             ref_columns: vec![],
                             on_update: (row[5] != "NO ACTION").then(|| row[5].clone()),
                             on_delete: (row[6] != "NO ACTION").then(|| row[6].clone()),
+                            ..Default::default()
                         },
                     ));
                     keys.len() - 1

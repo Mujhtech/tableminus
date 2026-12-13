@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use tm_core::{CheckInfo, ColumnInfo, Dialect, ForeignKey, IndexInfo, TableInfo, TableKind, TableStructure};
 
 use crate::{
-    Change, ColumnDef, SchemaError, add_check, add_foreign_key, alter_table, create_index, create_table, drop_check,
-    drop_foreign_key, drop_index, drop_table, edit_view,
+    Change, ColumnDef, SchemaError, add_check, add_foreign_key, alter_foreign_key, alter_table, create_index, create_table, drop_check,
+    drop_foreign_key, drop_index, drop_table, edit_view, foreign_key_features,
     ddl::{split_ddl, tokens},
     foreign::{Rebuild, sqlite_rebuild},
 };
@@ -265,8 +265,19 @@ impl Compare<'_> {
     }
 
     /// `fk` (the source's) referencing the target's table.
+    /// The source's key as the target writes it: what the engine can't
+    /// say left out.
     fn target_key(&self, fk: &ForeignKey) -> ForeignKey {
-        ForeignKey { ref_table: self.target_of(&fk.ref_table), ..fk.clone() }
+        let f = foreign_key_features(self.d);
+        ForeignKey {
+            ref_table: self.target_of(&fk.ref_table),
+            match_type: fk.match_type.clone().filter(|_| f.match_type),
+            deferrable: fk.deferrable && f.deferrable,
+            initially_deferred: fk.initially_deferred && f.deferrable,
+            not_valid: fk.not_valid && f.not_valid,
+            comment: fk.comment.clone().filter(|_| f.comment),
+            ..fk.clone()
+        }
     }
 
     fn change(&self, s: &TableStructure, table: &TableInfo, t: &TableStructure) -> Option<Difference> {
@@ -355,6 +366,39 @@ impl Compare<'_> {
             their_keys.iter().copied().filter(|t| !my_keys.iter().any(|k| same_key(k, t))).collect();
         diff.details.extend(add_keys.iter().map(|k| format!("{} added", key_label(k))));
         diff.details.extend(drop_keys.iter().map(|k| format!("{} dropped", key_label(k))));
+        // A key on both sides that matches differently, waits for the commit
+        // or has another comment: changed in place where it can be. Its name,
+        // and whether the rows already there were checked, are left as they are.
+        let mut alter_keys = Vec::new();
+        for mine in &my_keys {
+            let Some(their) = their_keys.iter().find(|t| same_key(mine, t)) else {
+                continue;
+            };
+            let to = ForeignKey { name: their.name.clone(), not_valid: their.not_valid, ..mine.clone() };
+            let statements = alter_foreign_key(d, table, their, &to, None);
+            if statements.as_ref().is_ok_and(|s| s.is_empty()) {
+                continue;
+            }
+            let mut what = Vec::new();
+            if their.match_type != to.match_type {
+                what.push(format!("MATCH {}", to.match_type.as_deref().unwrap_or("SIMPLE")));
+            }
+            if (their.deferrable, their.initially_deferred) != (to.deferrable, to.initially_deferred) {
+                what.push(
+                    match (to.deferrable, to.initially_deferred) {
+                        (true, true) => "INITIALLY DEFERRED",
+                        (true, false) => "DEFERRABLE",
+                        _ => "NOT DEFERRABLE",
+                    }
+                    .into(),
+                );
+            }
+            if their.comment != to.comment {
+                what.push("comment".into());
+            }
+            diff.details.push(format!("{}: {}", key_label(mine), what.join(", ")));
+            alter_keys.push((key_label(mine), statements));
+        }
         let same_check = |a: &CheckInfo, b: &CheckInfo| a.expression == b.expression;
         let add_checks: Vec<&CheckInfo> =
             s.checks.iter().filter(|c| !t.checks.iter().any(|t| same_check(c, t))).collect();
@@ -442,6 +486,9 @@ impl Compare<'_> {
         }
         for fk in &add_keys {
             diff.push_all(Step::AddKeys, add_foreign_key(d, table, fk, None), &key_label(fk));
+        }
+        for (label, statements) in alter_keys {
+            diff.push_all(Step::AddKeys, statements, &label);
         }
         Some(diff)
     }
@@ -626,6 +673,41 @@ mod tests {
     }
 
     #[test]
+    fn a_key_that_waits_or_says_otherwise_changes_in_place() {
+        let key = |name: &str| ForeignKey {
+            name: name.into(),
+            columns: vec!["customer".into()],
+            ref_table: TableInfo { schema: Some("public".into()), ..TableInfo::new("customers") },
+            ref_columns: vec!["id".into()],
+            ..Default::default()
+        };
+        let columns = || vec![column("id", "integer", false), column("customer", "integer", true)];
+        let (orders, mut s) = table("orders", columns(), None);
+        s.foreign_keys.push(ForeignKey { deferrable: true, not_valid: true, comment: Some("Who".into()), ..key("a") });
+        let (_, mut t) = table("orders", columns(), None);
+        t.foreign_keys.push(key("b"));
+        let source = vec![(orders.clone(), s.clone())];
+        let target = vec![(orders.clone(), t.clone())];
+        let diffs = diff(Dialect::Postgres, ("a", &source), ("b", &target));
+        assert_eq!(diffs[0].details, ["foreign key (customer) → customers (id): DEFERRABLE, comment"]);
+        let sql: Vec<&str> = diffs[0].statements.iter().map(|(_, sql)| sql.as_str()).collect();
+        // Its name, and the rows' check, stay the target's.
+        assert_eq!(
+            sql,
+            [
+                "ALTER TABLE \"public\".\"orders\" ALTER CONSTRAINT \"b\" DEFERRABLE INITIALLY IMMEDIATE",
+                "COMMENT ON CONSTRAINT \"b\" ON \"public\".\"orders\" IS 'Who'",
+            ]
+        );
+        // Matching otherwise: dropped and added.
+        s.foreign_keys[0].match_type = Some("FULL".into());
+        let diffs = diff(Dialect::Postgres, ("a", &[(orders.clone(), s.clone())]), ("b", &target));
+        assert!(diffs[0].statements[0].1.contains("DROP CONSTRAINT \"b\", ADD CONSTRAINT \"b\""), "{:?}", diffs[0].statements);
+        // MySQL can't say it: the keys are the same.
+        assert!(diff(Dialect::Mysql, ("a", &[(orders.clone(), s)]), ("b", &target)).is_empty());
+    }
+
+    #[test]
     fn postgres_statements_run_in_order() {
         let (orders, mut s) = table(
             "orders",
@@ -640,6 +722,7 @@ mod tests {
             ref_columns: vec!["id".into()],
             on_update: None,
             on_delete: Some("CASCADE".into()),
+            ..Default::default()
         });
         s.columns.push(column("customer", "integer", true));
         let ddl = "CREATE TABLE \"public\".\"customers\" (\n  \"id\" integer NOT NULL\n);";

@@ -74,7 +74,13 @@ system names it, a few of which differ there.
   Double-click one, or Edit, to change it: a rename, new storage parameters
   or a new comment change it in place, anything else drops and makes it
   again (MySQL in one ALTER TABLE); a UNIQUE constraint's index drops with
-  its constraint; triggers, table info (rows,
+  its constraint. Foreign keys pair one or more columns with the columns
+  they reference, with their actions on delete and update, and on
+  PostgreSQL MATCH FULL, DEFERRABLE / INITIALLY DEFERRED, NOT VALID (the
+  rows already there left unchecked) and a comment; double-click one, or
+  Edit, to change it: PostgreSQL renames, defers, validates and comments
+  in place, other changes drop and add it in one ALTER TABLE (MySQL in two
+  when the name stays; SQLite by rebuilding); triggers, table info (rows,
   size), DDL; new table. Compare Structure (File menu) sets this database's
   tables and views (the target) against another saved connection's (the
   source) and writes what makes them match, to open in a query tab or run

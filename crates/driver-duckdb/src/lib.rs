@@ -354,6 +354,7 @@ impl Database for DuckDb {
                 ref_columns: list(row[3].as_ref()),
                 on_update: None,
                 on_delete: None,
+                ..Default::default()
             })
             .collect())
     }

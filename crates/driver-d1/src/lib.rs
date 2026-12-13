@@ -222,6 +222,7 @@ impl Database for D1 {
                             ref_columns: vec![],
                             on_update: (row[5] != "NO ACTION").then(|| row[5].clone()),
                             on_delete: (row[6] != "NO ACTION").then(|| row[6].clone()),
+                            ..Default::default()
                         },
                     ));
                     &mut keys.last_mut().unwrap().1

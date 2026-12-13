@@ -266,6 +266,7 @@ impl Database for Mysql {
                     ref_columns: vec![],
                     on_update: None,
                     on_delete: None,
+                    ..Default::default()
                 };
                 keys.push((TableInfo::new(table), key));
                 keys.len() - 1
@@ -372,6 +373,7 @@ impl Database for Mysql {
                         ref_columns: vec![ref_column],
                         on_update: action(on_update),
                         on_delete: action(on_delete),
+                        ..Default::default()
                     })
                 }
             }

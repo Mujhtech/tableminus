@@ -291,6 +291,7 @@ impl Database for Oracle {
                     ref_columns: vec![row[4].clone()],
                     on_update: None,
                     on_delete: (row[5] != "NO ACTION").then(|| row[5].clone()),
+                    ..Default::default()
                 }),
             }
         }
