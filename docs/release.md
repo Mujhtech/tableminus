@@ -1,7 +1,39 @@
 # Releasing
 
+A release starts the same way either way:
+
 ```sh
 scripts/release.sh 0.2.0                # sets the version, commits, tags v0.2.0
+```
+
+Then build it on your Mac, signed and notarized, or let GitHub build it.
+
+## On your Mac
+
+```sh
+scripts/release-mac.sh                  # builds, notarizes and publishes v0.2.0
+```
+
+It builds the app for Apple Silicon and Intel, signs both with the Developer
+ID Application certificate in your keychain, and has Apple notarize each app
+and disk image. Then it pushes `main` and the tag and publishes the release
+with `SHA256SUMS.txt` and the same notes as below. The certificate and the
+notary credentials never leave your Mac. The workflow still runs for the tag,
+finds the release already built, and builds nothing.
+
+Once, before the first release:
+
+```sh
+xcrun notarytool store-credentials tableminus-notary --apple-id <you> --team-id <team>
+rustup target add x86_64-apple-darwin   # on Apple Silicon, for the Intel build
+gh auth login
+```
+
+`NOTARY_PROFILE=name` uses another notarytool profile.
+
+## On GitHub
+
+```sh
 git push origin main v0.2.0             # builds and publishes it
 ```
 

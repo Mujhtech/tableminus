@@ -1,9 +1,11 @@
 #!/bin/bash
 # Make a release: set the version in Cargo.toml, commit it, and tag it.
-# Pushing the tag runs .github/workflows/release.yml, which builds the app
-# for Apple Silicon and Intel and publishes them as a GitHub release.
+# Then scripts/release-mac.sh builds, notarizes and publishes it from this
+# Mac; or pushing the tag runs .github/workflows/release.yml, which builds
+# the app on GitHub for Apple Silicon and Intel and publishes it.
 #
-#   scripts/release.sh 0.2.0        then: git push origin main v0.2.0
+#   scripts/release.sh 0.2.0        then: scripts/release-mac.sh
+#                                   or:   git push origin main v0.2.0
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -39,4 +41,5 @@ if [[ $version != "$current" ]]; then
 fi
 git tag -a "$tag" -m "TableMinus $version"
 echo "Tagged $tag. To build and publish it:"
-echo "  git push origin main $tag"
+echo "  scripts/release-mac.sh          on this Mac, signed and notarized"
+echo "  git push origin main $tag   or on GitHub"

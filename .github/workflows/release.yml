@@ -6,6 +6,9 @@ name: Release
 # (see docs/release.md) the app is signed with a Developer ID
 # and notarized; without them it's signed ad hoc, and the notes say how to
 # open it.
+#
+# A release built and notarized on a Mac with scripts/release-mac.sh
+# already has its builds when the tag arrives; then this does nothing.
 on:
   push:
     tags: ["v*"]
@@ -32,6 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      built: ${{ steps.draft.outputs.built }}
     env:
       NOTARIZED: ${{ secrets.MACOS_CERTIFICATE != '' && secrets.NOTARY_KEY != '' }}
     steps:
@@ -50,54 +54,22 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Write the notes
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          previous=$(git describe --tags --abbrev=0 --match 'v*' "$TAG^" 2>/dev/null || true)
-          {
-            if [ -z "$previous" ]; then
-              echo "The first release of TableMinus."
-              echo
-            else
-              # Conventional commits since the last release, by kind.
-              for kind in "feat:Features" "fix:Fixes" "perf:Performance"; do
-                type=${kind%%:*}
-                lines=$(git log --reverse --format=%s "$previous..$TAG" | sed -nE \
-                  -e "s/^$type\(([^)]+)\)!?: (.*)/- **\1:** \2/p" \
-                  -e "s/^$type!?: (.*)/- \1/p")
-                if [ -n "$lines" ]; then
-                  printf '## %s\n\n%s\n\n' "${kind#*:}" "$lines"
-                fi
-              done
-            fi
-            echo "## Download"
-            echo
-            echo "- Apple Silicon: \`TableMinus-$VERSION-apple-silicon.dmg\`"
-            echo "- Intel: \`TableMinus-$VERSION-intel.dmg\`"
-            echo
-            echo "Each also comes as a \`.zip\` of the app. \`SHA256SUMS.txt\` has their checksums."
-            if [ "$NOTARIZED" != true ]; then
-              echo
-              echo "## Opening it"
-              echo
-              echo "This build isn't notarized by Apple, so macOS stops it the first time it opens."
-              echo "Then open System Settings → Privacy & Security and click **Open Anyway**, or run:"
-              echo
-              echo '```sh'
-              echo "xattr -dr com.apple.quarantine /Applications/TableMinus.app"
-              echo '```'
-            fi
-            if [ -n "$previous" ]; then
-              echo
-              echo "**Full changelog:** https://github.com/$GITHUB_REPOSITORY/compare/$previous...$TAG"
-            fi
-          } > notes.md
+          scripts/release-notes.sh "$TAG" "$GITHUB_REPOSITORY" "$([ "$NOTARIZED" = true ] && echo notarized)" > notes.md
           cat notes.md
 
       - name: Create the draft
+        id: draft
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          # Checksums come last, once every build is up: from scripts/release-mac.sh,
+          # or from a run of this that finished.
+          if gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx SHA256SUMS.txt; then
+            echo "$TAG already has its builds, so there's nothing to build."
+            echo "built=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # A run again (after a failed build) updates the draft it made.
           if gh release view "$TAG" > /dev/null 2>&1; then
             if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != true ]; then
@@ -112,6 +84,7 @@ jobs:
   build:
     name: Build (${{ matrix.name }})
     needs: draft
+    if: needs.draft.outputs.built != 'true'
     strategy:
       fail-fast: false
       matrix:
