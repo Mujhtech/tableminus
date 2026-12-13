@@ -270,6 +270,7 @@ impl Database for DuckDb {
                     nullable: row[2].as_deref() == Some("YES"),
                     default: row[3].clone(),
                     comment: tm_core::comment(row[4].clone()),
+                    ..Default::default()
                 }
             })
             .collect())

@@ -278,6 +278,7 @@ impl Athena {
                     (true, None) => Some("partition key".into()),
                     (false, comment) => comment.map(String::from),
                 },
+                ..Default::default()
             }
         };
         let columns = metadata["Columns"].as_array().into_iter().flatten().map(|c| column(c, false));

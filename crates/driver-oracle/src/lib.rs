@@ -229,6 +229,7 @@ impl Database for Oracle {
                 nullable: row[5] == "Y",
                 default: Some(row[6].trim().to_string()).filter(|d| !d.is_empty()),
                 comment: tm_core::comment(Some(row[7].clone())),
+                ..Default::default()
             })
             .collect())
     }

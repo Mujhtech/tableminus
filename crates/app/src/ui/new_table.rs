@@ -47,6 +47,7 @@ fn starter_columns(dialect: Dialect) -> Vec<ColumnInfo> {
         default: None,
         primary_key: true,
         comment: None,
+        ..Default::default()
     }]
 }
 

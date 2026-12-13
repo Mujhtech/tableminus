@@ -272,6 +272,7 @@ impl Database for ClickHouse {
                 }),
                 primary_key: row[4] == "1" || row[4] == "true",
                 comment: tm_core::comment(Some(row[5].clone())),
+                ..Default::default()
             })
             .collect())
     }

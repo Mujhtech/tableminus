@@ -275,6 +275,7 @@ impl Database for SqlServer {
                     default: (!row[6].is_empty()).then(|| row[6].clone()),
                     primary_key: row[7] == "1",
                     comment: tm_core::comment(Some(row[9].clone())),
+                    ..Default::default()
                 }
             })
             .collect())

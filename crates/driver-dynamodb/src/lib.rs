@@ -244,6 +244,7 @@ fn column(name: &str, tag: &str, key: Option<&str>) -> ColumnInfo {
         default: None,
         primary_key: key.is_some_and(|k| k != "index key"),
         comment: key.map(String::from),
+        ..Default::default()
     }
 }
 

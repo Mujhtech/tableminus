@@ -275,6 +275,7 @@ impl Database for Redis {
             default: None,
             primary_key: name == "key",
             comment: None,
+            ..Default::default()
         };
         Ok(vec![
             column("key", "string"),

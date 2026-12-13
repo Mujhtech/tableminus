@@ -189,6 +189,7 @@ impl Database for InfluxDb {
                 nullable: row.get(2).is_none_or(|n| n != "NO"),
                 default: None,
                 primary_key: false,
+                ..Default::default()
             })
             .collect())
     }

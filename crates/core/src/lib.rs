@@ -98,6 +98,10 @@ pub struct ColumnInfo {
     pub primary_key: bool,
     /// The column's comment (description), on engines that keep one.
     pub comment: Option<String>,
+    /// The rest of its definition, as SQL written after the type: MySQL's
+    /// `COLLATE` (where not the table's), `GENERATED ALWAYS AS (…) STORED`,
+    /// `AUTO_INCREMENT`, `ON UPDATE CURRENT_TIMESTAMP`, `INVISIBLE`.
+    pub extra: Option<String>,
 }
 
 /// `(schema, table, column, type)` rows, each table's in column order,

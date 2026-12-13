@@ -210,6 +210,7 @@ impl Database for Vertica {
                     default: None,
                     primary_key: false,
                     comment: None,
+                    ..Default::default()
                 })
                 .collect());
         }
@@ -237,6 +238,7 @@ impl Database for Vertica {
                     nullable: !matches!(row[2], Value::Bool(false)),
                     default: Some(text(&row[3])).filter(|d| !d.is_empty()),
                     comment: None,
+                    ..Default::default()
                 }
             })
             .collect())

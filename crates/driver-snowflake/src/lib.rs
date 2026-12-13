@@ -353,6 +353,7 @@ impl Database for Snowflake {
                     default: (!row[3].is_null()).then(|| text(3)),
                     comment: tm_core::comment(Some(text(7))),
                     name,
+                    ..Default::default()
                 }
             })
             .collect())

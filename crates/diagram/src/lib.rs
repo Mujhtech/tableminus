@@ -574,6 +574,7 @@ mod tests {
             default: None,
             primary_key,
             comment: None,
+            ..Default::default()
         }
     }
 

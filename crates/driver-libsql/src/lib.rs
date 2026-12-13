@@ -227,6 +227,7 @@ impl Database for Libsql {
                 default: (!row[4].is_empty()).then(|| row[4].clone()),
                 primary_key: row[5] != "0",
                 comment: None,
+                ..Default::default()
             })
             .collect())
     }

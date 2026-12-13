@@ -106,6 +106,7 @@ pub(crate) fn columns(client: &mut Client, table: &TableInfo) -> Result<Vec<Colu
                 default: row[6].clone(),
                 comment: tm_core::comment(row[7].clone()),
                 name,
+                ..Default::default()
             }
         })
         .collect())

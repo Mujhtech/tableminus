@@ -577,6 +577,11 @@ fn column_changes(from: &ColumnDef, to: &ColumnDef) -> Vec<String> {
     if comment(from) != comment(to) {
         out.push("comment changed".into());
     }
+    let extra = |c: &ColumnDef| c.extra.clone().filter(|x| !x.trim().is_empty());
+    if extra(from) != extra(to) {
+        let show = |x: Option<String>| x.unwrap_or_else(|| "none".into());
+        out.push(format!("{} → {}", show(extra(from)), show(extra(to))));
+    }
     out
 }
 
@@ -653,6 +658,7 @@ mod tests {
             default: None,
             primary_key: name == "id",
             comment: None,
+            ..Default::default()
         }
     }
 
@@ -893,5 +899,88 @@ mod tests {
         let sql: Vec<&str> = diffs[0].statements().collect();
         let replaced = head("dev").replacen("CREATE", "CREATE OR REPLACE", 1);
         assert_eq!(sql, [format!("{replaced} VIEW `v` AS select 1 AS `one` from `shop`.`orders`")]);
+    }
+
+    /// Compare's statements, run on a MySQL server (`TM_TEST_MYSQL`), leave
+    /// nothing to compare: defaults quoted, expressions in parentheses,
+    /// AUTO_INCREMENT, ON UPDATE, generated columns and collations kept.
+    #[test]
+    fn a_mysql_target_ends_up_matching() {
+        let Ok(url) = std::env::var("TM_TEST_MYSQL") else {
+            return;
+        };
+        let config = tm_core::ConnectionConfig::from_url(&url).unwrap();
+        let root = tm_connect::connect(&config).unwrap();
+        for name in ["tm_cmp_source", "tm_cmp_target"] {
+            root.execute(&format!("DROP DATABASE IF EXISTS {name}")).unwrap();
+            root.execute(&format!("CREATE DATABASE {name} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")).unwrap();
+        }
+        let source = tm_connect::connect(&config.with_database("tm_cmp_source")).unwrap();
+        let target = tm_connect::connect(&config.with_database("tm_cmp_target")).unwrap();
+        source
+            .execute(
+                "CREATE TABLE users (
+                   id int unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                   avatar varchar(255) DEFAULT 'male_avatar',
+                   quoted varchar(50) DEFAULT 'it''s \\\\ here',
+                   email varchar(100) COLLATE utf8mb4_bin NOT NULL DEFAULT '',
+                   word varchar(10) DEFAULT 'NULL',
+                   price decimal(8,2) DEFAULT '9.50',
+                   flag tinyint(1) NOT NULL DEFAULT 1,
+                   bits bit(3) DEFAULT b'101',
+                   kind enum('a','b') NOT NULL DEFAULT 'a',
+                   made timestamp NULL DEFAULT CURRENT_TIMESTAMP,
+                   touched datetime(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+                   day date DEFAULT '2024-01-01',
+                   code int DEFAULT (abs(-7) + 1),
+                   label varchar(20) DEFAULT (concat('a','b')),
+                   total decimal(10,2) GENERATED ALWAYS AS (price * 2) VIRTUAL,
+                   secret int DEFAULT 4 INVISIBLE
+                 )",
+            )
+            .unwrap();
+        source.execute("CREATE TABLE orders (id bigint NOT NULL AUTO_INCREMENT PRIMARY KEY, note varchar(20) DEFAULT 'none')").unwrap();
+        target
+            .execute(
+                "CREATE TABLE users (
+                   id int unsigned NOT NULL PRIMARY KEY,
+                   avatar varchar(100) DEFAULT 'female',
+                   email varchar(100) NOT NULL,
+                   price decimal(8,2),
+                   kind enum('a','b') NOT NULL DEFAULT 'b',
+                   made timestamp NULL,
+                   legacy int
+                 )",
+            )
+            .unwrap();
+        target.execute("INSERT INTO users (id, email) VALUES (1, 'a@b.c')").unwrap();
+        target.execute("CREATE TABLE old (id int)").unwrap();
+        let read = |db: &dyn tm_core::Database| -> Vec<(TableInfo, TableStructure)> {
+            db.tables().unwrap().into_iter().map(|t| (t.clone(), db.structure(&t).unwrap())).collect()
+        };
+        let differences = |source: &[(TableInfo, TableStructure)], target: &[(TableInfo, TableStructure)]| {
+            compare(
+                Dialect::Mysql,
+                &Side { database: "tm_cmp_source", tables: source },
+                &Side { database: "tm_cmp_target", tables: target },
+            )
+        };
+        let diffs = differences(&read(&*source), &read(&*target));
+        let users = diffs.iter().find(|d| d.object.name == "users").unwrap();
+        assert!(users.details.contains(&"column avatar: default 'female' → 'male_avatar'".to_string()), "{:#?}", users.details);
+        assert!(users.details.contains(&"column id: none → AUTO_INCREMENT".to_string()), "{:#?}", users.details);
+        let mut statements: Vec<&(Step, String)> = diffs.iter().flat_map(|d| d.statements.iter()).collect();
+        statements.sort_by_key(|(step, _)| *step);
+        for (_, sql) in statements {
+            target.execute(sql).unwrap_or_else(|e| panic!("{e:#}\n{sql}"));
+        }
+        let left: Vec<_> = differences(&read(&*source), &read(&*target))
+            .into_iter()
+            .map(|d| (d.object.name, d.details, d.notes))
+            .collect();
+        assert!(left.is_empty(), "{left:#?}");
+        for name in ["tm_cmp_source", "tm_cmp_target"] {
+            root.execute(&format!("DROP DATABASE {name}")).unwrap();
+        }
     }
 }

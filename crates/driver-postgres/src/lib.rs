@@ -459,6 +459,7 @@ impl Database for Postgres {
                 default: row.get(3),
                 primary_key: row.get(4),
                 comment: tm_core::comment(row.get(5)),
+                ..Default::default()
             })
             .collect())
     }

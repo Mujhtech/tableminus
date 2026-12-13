@@ -786,6 +786,7 @@ impl Database for Mongo {
                     default: None,
                     comment: None,
                     name,
+                    ..Default::default()
                 }
             })
             .collect())

@@ -77,6 +77,123 @@ impl Mysql {
     }
 }
 
+/// Whether the server shows defaults as SQL: MariaDB from 10.2.7
+/// (`'text'`, `NULL`, `current_timestamp()`); MySQL shows literals bare.
+fn sql_defaults(version: &str) -> bool {
+    if !version.to_ascii_lowercase().contains("mariadb") {
+        return false;
+    }
+    let numbers: Vec<u32> =
+        version.split(['.', '-']).take(3).map(|n| n.parse().unwrap_or(0)).collect();
+    numbers >= vec![10, 2, 7]
+}
+
+/// The default as SQL, from what information_schema shows of it (`raw`,
+/// with `extra`): MySQL shows a literal bare (`male`, `0`, `2024-01-01`)
+/// and marks an expression `DEFAULT_GENERATED`, its quotes escaped.
+fn default_sql(raw: Option<String>, extra: &str, data_type: &str, sql_defaults: bool) -> Option<String> {
+    let raw = raw?;
+    if sql_defaults {
+        return (!raw.trim().eq_ignore_ascii_case("NULL")).then_some(raw);
+    }
+    let ty = data_type.trim().to_ascii_lowercase();
+    if extra.to_ascii_lowercase().contains("default_generated") {
+        let expression = shown_expression(raw);
+        // `CURRENT_TIMESTAMP(3)` and its like are written bare, as ever.
+        return Some(if is_now(&expression) { expression } else { format!("({expression})") });
+    }
+    let temporal = ["date", "time", "year"].iter().any(|t| ty.starts_with(t));
+    let numeric = ["int", "tinyint", "smallint", "mediumint", "bigint", "dec", "numeric", "fixed", "float", "double", "real", "bool", "year"]
+        .iter()
+        .any(|t| ty.starts_with(t));
+    let upper = raw.trim().to_ascii_uppercase();
+    let bare = (temporal && is_now(&raw))
+        || (numeric && is_number(raw.trim()))
+        || (ty.starts_with("bit") && upper.starts_with("B'"))
+        || ((ty.starts_with("binary") || ty.starts_with("varbinary")) && upper.starts_with("0X"));
+    Some(if bare { raw.trim().to_string() } else { tm_core::Dialect::Mysql.quote_str(&raw) })
+}
+
+/// `CURRENT_TIMESTAMP`, `now()`, `CURRENT_TIMESTAMP(3)` and the like.
+fn is_now(expression: &str) -> bool {
+    let upper = expression.trim().to_ascii_uppercase();
+    let name = match upper.strip_suffix(')').and_then(|e| e.split_once('(')) {
+        Some((name, digits)) if digits.chars().all(|c| c.is_ascii_digit()) => name.trim_end(),
+        Some(_) => return false,
+        None => upper.as_str(),
+    };
+    ["CURRENT_TIMESTAMP", "NOW", "LOCALTIME", "LOCALTIMESTAMP", "CURRENT_DATE", "CURDATE", "CURRENT_TIME", "CURTIME", "UTC_TIMESTAMP"]
+        .contains(&name)
+}
+
+fn is_number(text: &str) -> bool {
+    let text = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e)),
+        None => (text, None),
+    };
+    let digits = mantissa.replacen('.', "", 1);
+    !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+        && exponent.is_none_or(|e| {
+            let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+            !e.is_empty() && e.chars().all(|c| c.is_ascii_digit())
+        })
+}
+
+/// The rest of a column's definition, as SQL after its type: `COLLATE`
+/// (passed only where not the table's), the generated column's
+/// expression, `AUTO_INCREMENT`, `ON UPDATE …`, `INVISIBLE`, from
+/// information_schema's `EXTRA` and `GENERATION_EXPRESSION`.
+fn extra_sql(extra: &str, generation: Option<&str>, collation: Option<&str>) -> Option<String> {
+    let lower = extra.to_ascii_lowercase();
+    let words: Vec<&str> = extra.split_whitespace().collect();
+    let mut parts = Vec::new();
+    if let Some(collation) = collation {
+        parts.push(format!("COLLATE {collation}"));
+    }
+    let stored = lower.contains("stored generated") || lower.contains("persistent generated");
+    if let Some(expression) = generation.map(str::trim).filter(|e| !e.is_empty())
+        && (stored || lower.contains("virtual generated"))
+    {
+        let kind = if stored { "STORED" } else { "VIRTUAL" };
+        parts.push(format!("GENERATED ALWAYS AS ({}) {kind}", shown_expression(expression.to_string())));
+    }
+    if lower.contains("auto_increment") {
+        parts.push("AUTO_INCREMENT".into());
+    }
+    if let Some(at) = words.windows(3).position(|w| w[0].eq_ignore_ascii_case("on") && w[1].eq_ignore_ascii_case("update")) {
+        parts.push(format!("ON UPDATE {}", words[at + 2]));
+    }
+    if words.iter().any(|w| w.eq_ignore_ascii_case("invisible")) {
+        parts.push("INVISIBLE".into());
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// An expression as information_schema shows it. MySQL 8 shows a
+/// generated column's, and an expression default's, with every quote
+/// escaped (`_utf8mb4\'x\'`); then one level of escapes comes off.
+/// MariaDB's, and expressions without strings, are as written.
+fn shown_expression(shown: String) -> String {
+    let chars: Vec<char> = shown.chars().collect();
+    let escaped =
+        chars.contains(&'\'') && chars.iter().enumerate().all(|(i, &c)| c != '\'' || (i > 0 && chars[i - 1] == '\\'));
+    if !escaped {
+        return shown;
+    }
+    let mut out = String::with_capacity(shown.len());
+    let mut chars = chars.into_iter().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && matches!(chars.peek(), Some('\'' | '\\')) {
+            out.extend(chars.next());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// TLS as `sslmode` asks: off unless set; `prefer` and `require` encrypt
 /// without checking the certificate, `verify` checks it (against
 /// `sslrootcert` when given).
@@ -207,24 +324,63 @@ impl Database for Mysql {
 
     fn columns(&self, table: &TableInfo) -> Result<Vec<ColumnInfo>> {
         let mut conn = self.conn.lock().unwrap();
-        let rows: Vec<(String, String, String, Option<String>, String, Option<String>)> = conn.exec(
-            "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), \
-                    CAST(IS_NULLABLE AS CHAR), CAST(COLUMN_DEFAULT AS CHAR), CAST(COLUMN_KEY AS CHAR), \
-                    CAST(COLUMN_COMMENT AS CHAR) \
-             FROM information_schema.COLUMNS \
-             WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ? \
-             ORDER BY ORDINAL_POSITION",
-            (table.schema.clone(), table.name.clone()),
-        )?;
+        let params = (table.schema.clone(), table.name.clone());
+        type Row = (
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        );
+        // GENERATION_EXPRESSION: MySQL 5.7 and MariaDB 10.2 on.
+        let full: std::result::Result<Vec<Row>, _> = conn.exec(
+            "SELECT CAST(c.COLUMN_NAME AS CHAR), CAST(c.COLUMN_TYPE AS CHAR), CAST(c.IS_NULLABLE AS CHAR), \
+                    CAST(c.COLUMN_DEFAULT AS CHAR), CAST(c.COLUMN_KEY AS CHAR), CAST(c.COLUMN_COMMENT AS CHAR), \
+                    CAST(c.EXTRA AS CHAR), CAST(c.GENERATION_EXPRESSION AS CHAR), CAST(c.COLLATION_NAME AS CHAR), \
+                    CAST(t.TABLE_COLLATION AS CHAR), CAST(VERSION() AS CHAR) \
+             FROM information_schema.COLUMNS c \
+             LEFT JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME \
+             WHERE c.TABLE_SCHEMA = COALESCE(?, DATABASE()) AND c.TABLE_NAME = ? \
+             ORDER BY c.ORDINAL_POSITION",
+            params.clone(),
+        );
+        let rows = match full {
+            Ok(rows) => rows,
+            Err(_) => {
+                let rows: Vec<(String, String, String, Option<String>, String, Option<String>, String)> = conn.exec(
+                    "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), CAST(IS_NULLABLE AS CHAR), \
+                            CAST(COLUMN_DEFAULT AS CHAR), CAST(COLUMN_KEY AS CHAR), CAST(COLUMN_COMMENT AS CHAR), \
+                            CAST(EXTRA AS CHAR) \
+                     FROM information_schema.COLUMNS \
+                     WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ? \
+                     ORDER BY ORDINAL_POSITION",
+                    params,
+                )?;
+                rows.into_iter()
+                    .map(|(a, b, c, d, e, f, g)| (a, b, c, d, e, f, g, None, None, None, String::new()))
+                    .collect()
+            }
+        };
         Ok(rows
             .into_iter()
-            .map(|(name, data_type, nullable, default, key, comment)| ColumnInfo {
-                name,
-                data_type,
-                nullable: nullable == "YES",
-                default,
-                primary_key: key == "PRI",
-                comment: tm_core::comment(comment),
+            .map(|(name, data_type, nullable, default, key, comment, extra, generation, collation, table_collation, version)| {
+                let default = default_sql(default, &extra, &data_type, sql_defaults(&version));
+                let collation = collation.filter(|c| table_collation.as_ref().is_some_and(|t| t != c));
+                ColumnInfo {
+                    name,
+                    nullable: nullable == "YES",
+                    default,
+                    primary_key: key == "PRI",
+                    comment: tm_core::comment(comment),
+                    extra: extra_sql(&extra, generation.as_deref(), collation.as_deref()),
+                    data_type,
+                }
             })
             .collect())
     }
@@ -741,6 +897,60 @@ mod tests {
         assert_eq!(said.message, "Table 'shop.user' doesn't exist");
         assert_eq!(said.codes().as_deref(), Some("Error 1146 · SQLSTATE 42S02"));
         assert!(err.chain().next().and_then(server_error).is_none());
+    }
+
+    #[test]
+    fn defaults_read_as_sql() {
+        let mysql = |raw: &str, extra: &str, ty: &str| default_sql(Some(raw.into()), extra, ty, false);
+        assert_eq!(mysql("male_avatar", "", "varchar(255)").as_deref(), Some("'male_avatar'"));
+        assert_eq!(mysql("it's \\ here", "", "varchar(50)").as_deref(), Some("'it''s \\\\ here'"));
+        assert_eq!(mysql("", "", "varchar(10)").as_deref(), Some("''"));
+        assert_eq!(mysql("NULL", "", "varchar(10)").as_deref(), Some("'NULL'"), "the word, not no default");
+        assert_eq!(mysql("0", "", "int").as_deref(), Some("0"));
+        assert_eq!(mysql("9.50", "", "decimal(8,2)").as_deref(), Some("9.50"));
+        assert_eq!(mysql("-3", "", "int").as_deref(), Some("-3"));
+        assert_eq!(mysql("b'101'", "", "bit(3)").as_deref(), Some("b'101'"));
+        assert_eq!(mysql("0x6162", "", "binary(2)").as_deref(), Some("0x6162"));
+        assert_eq!(mysql("a", "", "enum('a','b')").as_deref(), Some("'a'"));
+        assert_eq!(mysql("2024-01-01", "", "date").as_deref(), Some("'2024-01-01'"));
+        assert_eq!(mysql("2024", "", "year").as_deref(), Some("2024"));
+        assert_eq!(mysql("CURRENT_TIMESTAMP", "DEFAULT_GENERATED", "timestamp").as_deref(), Some("CURRENT_TIMESTAMP"));
+        assert_eq!(mysql("CURRENT_TIMESTAMP", "", "timestamp").as_deref(), Some("CURRENT_TIMESTAMP"), "MySQL 5.7");
+        assert_eq!(
+            mysql("CURRENT_TIMESTAMP(3)", "DEFAULT_GENERATED on update CURRENT_TIMESTAMP(3)", "datetime(3)").as_deref(),
+            Some("CURRENT_TIMESTAMP(3)")
+        );
+        assert_eq!(mysql("uuid()", "DEFAULT_GENERATED", "char(36)").as_deref(), Some("(uuid())"));
+        assert_eq!(mysql("now() + interval 1 day", "DEFAULT_GENERATED", "datetime").as_deref(), Some("(now() + interval 1 day)"));
+        assert_eq!(
+            mysql("concat(_latin1\\'a\\',_latin1\\'b\\')", "DEFAULT_GENERATED", "varchar(20)").as_deref(),
+            Some("(concat(_latin1'a',_latin1'b'))")
+        );
+        // MariaDB shows SQL already.
+        assert!(sql_defaults("10.11.6-MariaDB-1:10.11.6+maria~ubu2204") && !sql_defaults("10.2.6-MariaDB"));
+        assert!(!sql_defaults("8.4.3"));
+        assert_eq!(default_sql(Some("'male'".into()), "", "varchar(9)", true).as_deref(), Some("'male'"));
+        assert_eq!(default_sql(Some("NULL".into()), "", "varchar(9)", true), None);
+        assert_eq!(default_sql(None, "", "int", false), None);
+    }
+
+    #[test]
+    fn the_rest_of_a_definition_reads_as_sql() {
+        assert_eq!(extra_sql("auto_increment", None, None).as_deref(), Some("AUTO_INCREMENT"));
+        assert_eq!(
+            extra_sql("DEFAULT_GENERATED on update CURRENT_TIMESTAMP(3)", None, None).as_deref(),
+            Some("ON UPDATE CURRENT_TIMESTAMP(3)")
+        );
+        assert_eq!(
+            extra_sql("STORED GENERATED", Some("(`neg` + 1)"), Some("utf8mb4_bin")).as_deref(),
+            Some("COLLATE utf8mb4_bin GENERATED ALWAYS AS ((`neg` + 1)) STORED")
+        );
+        assert_eq!(
+            extra_sql("VIRTUAL GENERATED INVISIBLE", Some("concat(`a`,_utf8mb4\\'x\\')"), None).as_deref(),
+            Some("GENERATED ALWAYS AS (concat(`a`,_utf8mb4'x')) VIRTUAL INVISIBLE")
+        );
+        assert_eq!(extra_sql("DEFAULT_GENERATED", None, None), None);
+        assert_eq!(extra_sql("", Some(""), None), None);
     }
 
     /// Indexes read with their type, key order, prefix lengths and comment,

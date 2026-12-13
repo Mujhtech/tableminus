@@ -374,6 +374,7 @@ impl Database for Elasticsearch {
                 default: None,
                 primary_key: false,
                 comment: None,
+                ..Default::default()
             })
             .collect())
     }

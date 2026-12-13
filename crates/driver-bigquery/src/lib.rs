@@ -446,6 +446,7 @@ impl Database for BigQuery {
                     default: field["defaultValueExpression"].as_str().map(String::from),
                     comment: tm_core::comment(field["description"].as_str().map(String::from)),
                     name,
+                    ..Default::default()
                 }
             })
             .collect())

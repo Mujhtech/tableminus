@@ -321,6 +321,8 @@ impl ColumnEditor {
                     default: Some(text(DEFAULT)).filter(|d| !d.is_empty()),
                     primary_key: is_yes(grid.current(row, PRIMARY_KEY)),
                     comment: Some(text(COMMENT)).filter(|c| self.comments && !c.is_empty()),
+                    // Not in the grid (AUTO_INCREMENT, ON UPDATE…): kept.
+                    extra: self.original.get(row).and_then(|c| c.extra.clone()),
                 });
                 ColumnEdit {
                     original: self.original.get(row).cloned(),

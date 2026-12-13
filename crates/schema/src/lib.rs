@@ -58,6 +58,9 @@ pub struct ColumnDef {
     pub primary_key: bool,
     /// Plain text, not SQL; `None` for no comment.
     pub comment: Option<String>,
+    /// The rest of a MySQL column's definition, as read
+    /// ([`ColumnInfo::extra`]): kept as the column changes.
+    pub extra: Option<String>,
 }
 
 impl ColumnDef {
@@ -75,6 +78,7 @@ impl From<&ColumnInfo> for ColumnDef {
             default: column.default.clone(),
             primary_key: column.primary_key,
             comment: column.comment.clone(),
+            extra: column.extra.clone(),
         }
     }
 }
@@ -266,6 +270,19 @@ fn bare_definition(d: Dialect, column: &ColumnDef) -> String {
             "{name} {}{}{default}",
             column.data_type,
             if column.nullable { " NULL" } else { " NOT NULL" }
+        ),
+        // MySQL: a generated column's expression comes before NOT NULL;
+        // its other attributes go anywhere. A TIMESTAMP says NULL, which
+        // it otherwise isn't where `explicit_defaults_for_timestamp` is off.
+        Dialect::Mysql => format!(
+            "{name} {}{}{}{default}",
+            column.data_type,
+            column.extra.as_deref().map(str::trim).filter(|x| !x.is_empty()).map(|x| format!(" {x}")).unwrap_or_default(),
+            match column.nullable {
+                false => " NOT NULL",
+                true if column.data_type.trim().to_ascii_lowercase().starts_with("timestamp") => " NULL",
+                true => "",
+            }
         ),
         _ => format!(
             "{name} {}{}{default}",
@@ -595,6 +612,7 @@ mod tests {
             default: default.map(String::from),
             primary_key: false,
             comment: None,
+            ..Default::default()
         }
     }
 
