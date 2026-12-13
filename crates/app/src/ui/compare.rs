@@ -301,7 +301,18 @@ impl CompareView {
         }
         let here = label(&self.config);
         let keys = super::system::pick("⇧⌘↩", "Ctrl+Shift+Enter");
-        let header = format!("-- Makes {here} match {}. Review, then run ({keys}).\n\n", self.against);
+        // What differs goes with the SQL, as the list showed it.
+        let differences = match &self.phase {
+            Phase::Compared { diffs, chosen, .. } => {
+                let (picked, left_out): (Vec<_>, Vec<_>) = diffs.iter().zip(chosen).partition(|(_, on)| **on);
+                summary(
+                    &picked.into_iter().map(|(d, _)| d).collect::<Vec<_>>(),
+                    &left_out.into_iter().map(|(d, _)| d).collect::<Vec<_>>(),
+                )
+            }
+            _ => String::new(),
+        };
+        let header = format!("-- Makes {here} match {}. Review, then run ({keys}).\n{differences}\n", self.against);
         window.close_dialog(cx);
         (self.on_open)(format!("{header}{}", self.sql), window, cx);
     }
@@ -798,6 +809,31 @@ fn marker(line: &str, status: Status) -> (&'static str, Status) {
     }
 }
 
+/// The differences as comments over the SQL in a query tab: each one
+/// chosen, with what differs marked as the list marks it, then any left
+/// out.
+fn summary(picked: &[&Difference], left_out: &[&Difference]) -> String {
+    let mut out = String::from("--\n");
+    for diff in picked {
+        out.push_str(&format!("-- {} {}\n", diff.status.label(), diff.object.display_name()));
+        for line in &diff.details {
+            out.push_str(&format!("--   {} {line}\n", marker(line, diff.status).0));
+        }
+        if diff.status == Status::Drop && diff.object.kind != TableKind::View {
+            out.push_str("--   − its rows go with it\n");
+        }
+        for note in &diff.notes {
+            out.push_str(&format!("--   ! {note}\n"));
+        }
+    }
+    if !left_out.is_empty() {
+        let names: Vec<String> =
+            left_out.iter().map(|d| format!("{} {}", d.status.label(), d.object.display_name())).collect();
+        out.push_str(&format!("--\n-- Left out (not ticked): {}\n", names.join(", ")));
+    }
+    out
+}
+
 /// Where the statements of the difference to `status` `name` start in
 /// `script` (`compare_script`'s), to the blank line after.
 fn section(script: &str, status: Status, name: &str) -> Option<std::ops::Range<usize>> {
@@ -837,7 +873,40 @@ fn read(db: &dyn Database, progress: &Mutex<String>, side: &str) -> anyhow::Resu
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's `test` attribute would come with it.
-    use super::{Status, marker, section};
+    use super::{Status, marker, section, summary};
+    use tm_core::{ColumnInfo, Dialect, TableInfo, TableStructure};
+    use tm_schema::{Side, compare};
+
+    #[test]
+    fn the_query_tab_says_what_differs() {
+        let column = |name: &str| ColumnInfo {
+            name: name.into(),
+            data_type: "TEXT".into(),
+            nullable: true,
+            default: None,
+            primary_key: false,
+            comment: None,
+        };
+        let table = |name: &str, columns: &[&str]| {
+            let columns = columns.iter().map(|c| column(c)).collect();
+            (TableInfo::new(name), TableStructure { columns, ..Default::default() })
+        };
+        let source = [table("people", &["name", "phone"]), table("orders", &["total"])];
+        let target = [table("people", &["name"]), table("old", &["x"])];
+        let diffs = compare(
+            Dialect::Postgres,
+            &Side { database: "", tables: &source },
+            &Side { database: "", tables: &target },
+        );
+        let find = |status: Status| diffs.iter().find(|d| d.status == status).unwrap();
+        let text = summary(&[find(Status::Change), find(Status::Create)], &[find(Status::Drop)]);
+        assert_eq!(
+            text,
+            "--\n-- Change people\n--   + column phone added (TEXT)\n-- Create orders\n--   + 1 column\n\
+             --\n-- Left out (not ticked): Drop old\n"
+        );
+        assert!(summary(&[find(Status::Drop)], &[]).contains("--   − its rows go with it\n"));
+    }
 
     #[test]
     fn lines_are_marked_as_a_diff_marks_them() {
