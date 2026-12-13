@@ -217,6 +217,8 @@ impl SettingsView {
             }),
             // Whether the server started.
             cx.observe(&crate::agents::activity(cx), |_, _, cx| cx.notify()),
+            // How a check or a download goes, on About.
+            cx.observe(&crate::updates::state(cx), |_, _, cx| cx.notify()),
         ];
         let mut this = Self {
             page: Page::General,
@@ -427,7 +429,7 @@ impl Render for SettingsView {
             Page::Security => self.security(&settings, cx),
             Page::Ai => self.ai(&settings, cx),
             Page::Agents => self.agents(&settings, cx),
-            Page::About => self.about(cx),
+            Page::About => self.about(&settings, cx),
         };
         // The window takes the height of what the page shows.
         let fitted = self.fitted.clone();
@@ -546,6 +548,18 @@ impl Row {
 /// Rows in a rounded group, a hairline apart, under an optional heading.
 /// A token as shown: its prefix and last four characters, enough to tell
 /// it from another without showing it.
+/// How long ago `at` was, in words: "just now", "5 minutes ago".
+fn ago(at: jiff::Timestamp) -> String {
+    let seconds = (jiff::Timestamp::now().as_second() - at.as_second()).max(0);
+    let (count, unit) = match seconds {
+        ..60 => return "just now".into(),
+        ..3600 => (seconds / 60, "minute"),
+        ..86_400 => (seconds / 3600, "hour"),
+        _ => (seconds / 86_400, "day"),
+    };
+    format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" })
+}
+
 /// The system TableMinus runs on, read once.
 fn running_on() -> &'static str {
     static SYSTEM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -675,7 +689,7 @@ impl SettingsView {
 
     /// What TableMinus is, which version, and where to read more or say
     /// what's wrong.
-    fn about(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn about(&self, settings: &Settings, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let muted = cx.theme().muted_foreground;
         let version = env!("CARGO_PKG_VERSION");
         let line = format!("TableMinus {version} · {}", running_on());
@@ -723,6 +737,16 @@ impl SettingsView {
                 )
                 .into_any_element(),
             section(
+                Some("Updates"),
+                vec![
+                    self.update_row(cx),
+                    Row::new("Check automatically")
+                        .description("At launch and once a day, from the releases on GitHub")
+                        .control(Self::switch("check-updates", settings.check_updates, |s, on| s.check_updates = on, cx)),
+                ],
+                cx,
+            ),
+            section(
                 None,
                 vec![
                     Row::new("What's new")
@@ -750,6 +774,70 @@ impl SettingsView {
                 .child("MIT License · © 2026 Muhideen Mujeeb Adeoye")
                 .into_any_element(),
         ]
+    }
+
+    /// Where updating stands, and the next step.
+    fn update_row(&self, cx: &mut Context<Self>) -> Row {
+        use crate::updates::{self, Status};
+        let state = updates::state(cx).read(cx);
+        let current = updates::current();
+        let checked = state.checked.map(ago).unwrap_or_default();
+        let button = |id: &'static str, label: &'static str, primary: bool, act: fn(&mut App)| {
+            let button = Button::new(id).small().label(label).on_click(move |_, _, cx| act(cx));
+            if primary { button.primary() } else { button.outline() }
+        };
+        let check = || button("update-check", "Check Now", false, |cx| updates::check(true, cx));
+        let page = |release: &updates::Release, label: &'static str| {
+            let url = release.page.clone();
+            Button::new("update-page").small().outline().label(label).on_click(move |_, _, cx| cx.open_url(&url))
+        };
+        match &state.status {
+            Status::Idle => Row::new(format!("Version {current}"))
+                .description("Not checked for a newer one since TableMinus opened")
+                .control(check()),
+            Status::Checking => Row::new("Checking for updates…")
+                .description("Asking GitHub for the newest release")
+                .control(Button::new("update-check").small().outline().label("Check Now").disabled(true)),
+            Status::UpToDate => Row::new("TableMinus is up to date")
+                .description(format!("Version {current} is the newest, checked {checked}"))
+                .control(check()),
+            Status::Available(release) => {
+                let get = match updates::installs(release) {
+                    true => button("update-download", "Download", true, updates::download),
+                    false => button("update-download", "Download from GitHub", true, updates::download),
+                };
+                Row::new(format!("TableMinus {} is available", release.version))
+                    .description(format!("You have version {current}"))
+                    .control(h_flex().gap_2().child(page(release, "Release Notes")).child(get))
+            }
+            Status::Downloading { release, done, total } => {
+                let mb = |bytes: u64| bytes as f64 / 1_000_000.;
+                let so_far = match total {
+                    Some(total) if *total > 0 => format!("{:.1} of {:.1} MB", mb(*done), mb(*total)),
+                    _ => format!("{:.1} MB", mb(*done)),
+                };
+                Row::new(format!("Downloading TableMinus {}…", release.version)).description(so_far)
+            }
+            Status::Ready(release, _) => Row::new(format!("TableMinus {} is ready", release.version))
+                .description("Downloaded and checked: TableMinus quits and opens the new version")
+                .control(button("update-install", "Install and Relaunch", true, updates::install_and_relaunch)),
+            Status::Installed(release) => Row::new(format!("TableMinus {} is installed", release.version))
+                .description("It opens when TableMinus quits")
+                .control(button("update-install", "Relaunch", true, updates::install_and_relaunch)),
+            Status::Failed { release: None, message } => Row::new("Couldn't check for updates")
+                .status(message.clone(), cx.theme().danger)
+                .control(check()),
+            Status::Failed { release: Some(release), message } => {
+                Row::new(format!("TableMinus {} didn't install", release.version))
+                    .status(message.clone(), cx.theme().danger)
+                    .control(
+                        h_flex()
+                            .gap_2()
+                            .child(page(release, "Download from GitHub"))
+                            .child(button("update-download", "Try Again", true, updates::download)),
+                    )
+            }
+        }
     }
 
     /// A number with − and + beside it.

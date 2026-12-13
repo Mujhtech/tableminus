@@ -10,6 +10,7 @@ mod notify;
 mod state;
 mod themes;
 mod ui;
+mod updates;
 
 use gpui_kit::{component::input, *};
 use ui::actions::*;
@@ -27,6 +28,7 @@ fn main() {
             agents::init(cx);
             disposable::init(cx);
             notify::init(cx);
+            updates::init(cx);
             state::apply_appearance(None, cx);
             ui::actions::bind_keys(cx);
             ui::picker::bind_keys(cx);
@@ -61,6 +63,7 @@ fn main() {
             }
             cx.on_app_quit(|cx| {
                 ui::remember_open(cx);
+                updates::on_quit(cx);
                 async {}
             })
             .detach();

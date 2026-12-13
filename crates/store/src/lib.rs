@@ -136,6 +136,8 @@ pub struct Settings {
     /// Notify when an agent asks to change data while TableMinus is in the
     /// background.
     pub notify_agents: bool,
+    /// Look for a newer TableMinus at launch and once a day.
+    pub check_updates: bool,
     /// Seconds a query tab's run may take before it is cancelled; 0 lets
     /// it run.
     pub query_timeout: u64,
@@ -454,6 +456,7 @@ impl Default for Settings {
             reopen_at_startup: true,
             notify_queries: true,
             notify_agents: true,
+            check_updates: true,
             query_timeout: 0,
             keep_alive: true,
             editor: EditorSettings::default(),

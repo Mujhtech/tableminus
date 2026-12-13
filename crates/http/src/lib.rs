@@ -125,6 +125,39 @@ impl Http {
         }
     }
 
+    /// GET `url` into the file `to`, telling `progress` the bytes so far
+    /// and, when the server says, how many in all. Redirects are followed;
+    /// a slow link may take as long as it needs.
+    pub fn download(&self, url: &str, to: &std::path::Path, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<()> {
+        use std::io::{Read as _, Write as _};
+        let what = || format!("GET {}", host(url));
+        let request = self.agent.get(url).config().timeout_global(None).timeout_recv_body(None).build();
+        let mut response = request.call().with_context(what)?;
+        let status = response.status().as_u16();
+        anyhow::ensure!((200..300).contains(&status), "{} answered {status}", what());
+        let total = (response.headers().get("content-length"))
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok());
+        let mut reader = response.body_mut().with_config().limit(BODY_LIMIT).reader();
+        let mut file = std::fs::File::create(to).with_context(|| format!("creating {}", to.display()))?;
+        let mut buffer = vec![0; 64 * 1024];
+        let mut done = 0;
+        loop {
+            let read = reader.read(&mut buffer).with_context(what)?;
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buffer[..read])?;
+            done += read as u64;
+            progress(done, total);
+        }
+        file.flush()?;
+        if let Some(total) = total {
+            anyhow::ensure!(done == total, "{} stopped at {done} of {total} bytes", what());
+        }
+        Ok(())
+    }
+
     pub fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<Response> {
         let mut request = self.agent.get(url);
         for (name, value) in headers {
@@ -266,6 +299,29 @@ mod tests {
         assert_eq!(seen[1], ("PUT".into(), "{}\n".into(), Some("application/x-ndjson".into())));
         assert_eq!(seen[2], ("DELETE".into(), String::new(), None));
         assert!(Http::with_tls(Some(b"not a certificate"), true).is_err());
+    }
+
+    #[test]
+    fn downloads_into_a_file_as_it_comes() {
+        let body = "x".repeat(200_000);
+        let sent = body.clone();
+        let server = mock::Server::start(move |request| match request.url.as_str() {
+            "/missing" => (404, "no".into()),
+            _ => (200, sent.clone()),
+        });
+        let dir = std::env::temp_dir().join(format!("tm-http-download-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("got.bin");
+        let http = Http::new();
+        let mut seen = Vec::new();
+        http.download(&format!("{}/file", server.url()), &file, &mut |done, total| seen.push((done, total))).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), body);
+        // The mock server sends it chunked, with no length to report.
+        assert_eq!(seen.last().map(|(done, _)| *done), Some(200_000));
+        assert!(seen.len() > 1, "{seen:?}");
+        let err = http.download(&format!("{}/missing", server.url()), &file, &mut |_, _| {}).unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

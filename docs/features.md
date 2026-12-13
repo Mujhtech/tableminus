@@ -215,5 +215,13 @@ system names it, a few of which differ there.
   Agents, and About (also About TableMinus in the app menu, Help off macOS:
   the version and system, to copy; release notes, website and source; Report
   a Bug and Request a Feature open a GitHub issue with them noted)
+- **Updates**: TableMinus asks GitHub for the newest release at launch and
+  once a day (Preferences → About → Check automatically, or Check Now), and
+  says when one is out. On macOS, Download fetches this Mac's zip, checks it
+  against the release's SHA256SUMS, and keeps it only if TableMinus's
+  developer signed it and Gatekeeper accepts it; Install and Relaunch puts it
+  in the running app's place and reopens (quitting asks first about pending
+  changes). Elsewhere, and where the app can't replace itself (a read-only
+  folder, or opened straight from Downloads), Download opens the release page
 - ⌘P open anything, ⌘K switch database, ⌘T new query, ⌘W close tab, ⌘R
   reload, ⌘0 sidebar

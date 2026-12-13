@@ -229,6 +229,23 @@ pub fn databases_removed(gone: &[(u64, String)], cx: &mut App) {
 
 /// Quit, after asking when changes are pending: the first window with some
 /// comes forward to ask, and says what every window would lose.
+/// Say TableMinus `version` is out, in the main window in front (else the
+/// first), with the way to Preferences → About to get it.
+pub fn tell_update(version: &str, cx: &mut App) {
+    let windows = views();
+    let active = cx.active_window();
+    let Some((handle, _)) = windows.iter().find(|(handle, _)| Some(*handle) == active).or(windows.first()).cloned() else {
+        return;
+    };
+    let text = format!("TableMinus {version} is available");
+    handle
+        .update(cx, |_, window, cx| {
+            let note = Toast::info(text).action("Update…", |window, cx| window.dispatch_action(Box::new(crate::About), cx));
+            window.push_toast(note, cx);
+        })
+        .ok();
+}
+
 pub fn quit(cx: &mut App) {
     // Once no view is being updated, as every window's is read.
     cx.defer(ask_or_quit);
@@ -561,6 +578,11 @@ impl AppView {
         }
         if step == "agents" {
             window.dispatch_action(Box::new(actions::ShowAgents), cx);
+            return;
+        }
+        // The check made at launch and once a day, which scripted runs skip.
+        if step == "check-updates" {
+            crate::updates::check(false, cx);
             return;
         }
         // Any action by name: `action:table::AddFilter`. In a workspace it

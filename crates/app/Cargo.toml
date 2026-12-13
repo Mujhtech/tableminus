@@ -16,11 +16,13 @@ lsp-types.workspace = true
 rust-embed = { workspace = true, features = ["debug-embed", "include-exclude"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10.9"
 tm-ai.workspace = true
 tm-connect.workspace = true
 tm-disposable.workspace = true
 tm-migrate.workspace = true
 tm-core.workspace = true
+tm-http.workspace = true
 tm-diagram.workspace = true
 tm-dump.workspace = true
 tm-edit.workspace = true
