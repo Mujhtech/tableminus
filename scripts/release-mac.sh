@@ -51,7 +51,8 @@ rm -rf "$out"
 mkdir -p "$out/$here" "$out/$there"
 
 echo "› Building for this Mac ($here)"
-CODESIGN_IDENTITY=$identity scripts/bundle.sh
+# Signed only: each app is notarized below, so bundle.sh mustn't too.
+NOTARY_PROFILE= CODESIGN_IDENTITY=$identity scripts/bundle.sh
 ditto dist/TableMinus.app "$out/$here/TableMinus.app"
 
 echo "› Building for $there"
