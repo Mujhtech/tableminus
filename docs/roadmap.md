@@ -47,8 +47,8 @@ Each concern is its own crate, so it can be tested and reused without the UI.
 More engines are new `tm-driver-*` crates behind the same trait.
 
 "Checked on screen" below means someone has looked at it in the running app.
-Every screen has been, through scripted debug runs (`TM_DEV`, see the
-README). What is still `[~]` is the cloud engines, tested only against mocks
+Every screen has been, through scripted debug runs (`TM_DEV`, see
+[development.md](development.md#scripted-runs-and-screenshots)). What is still `[~]` is the cloud engines, tested only against mocks
 of their APIs, and Oracle, which needs a server to run against.
 
 ## Milestones

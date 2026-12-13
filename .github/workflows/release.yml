@@ -3,7 +3,7 @@ name: Release
 # Pushing a tag like v0.2.0 (scripts/release.sh makes one) builds
 # TableMinus for Apple Silicon and Intel and publishes both as a GitHub
 # release, a draft until every build is up. With the signing secrets set
-# (see the README's Release section) the app is signed with a Developer ID
+# (see docs/release.md) the app is signed with a Developer ID
 # and notarized; without them it's signed ad hoc, and the notes say how to
 # open it.
 on:
