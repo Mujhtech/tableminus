@@ -1,71 +1,80 @@
-// Draws the disk image window's background at 1x and 2x.
-//   swift scripts/dmg/background.swift <output-folder>
-// The layout must match scripts/dmg/settings.py: a 640×420 window, 128 pt
-// icons centred at (170, 196) and (470, 196). Nothing that matters goes
-// below y = 350, where Finder may show its path bar.
+// Draw the Finder background at both resolutions. The two draggable items
+// and their labels come from Finder. Keep the geometry in sync with settings.py.
 import AppKit
 
-let size = NSSize(width: 640, height: 420)
-let appCenter = NSPoint(x: 170, y: 196)
-let applicationsCenter = NSPoint(x: 470, y: 196)
+let size = NSSize(width: 600, height: 390)
+let iconY: CGFloat = 144
 
 func color(_ hex: UInt32, _ alpha: CGFloat = 1) -> NSColor {
     NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
             blue: CGFloat(hex & 0xFF) / 255, alpha: alpha)
 }
 
-func centered(_ text: String, font: NSFont, color: NSColor, y: CGFloat, tracking: CGFloat = 0) {
-    let style = NSMutableParagraphStyle()
-    style.alignment = .center
-    let string = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color,
-                                                              .paragraphStyle: style, .kern: tracking])
-    let height = string.size().height
-    string.draw(in: NSRect(x: 0, y: y - height / 2, width: size.width, height: height))
+func drawSky() {
+    let sky = NSGradient(colors: [color(0xFAFBF7), color(0xF4FAF8), color(0xA6E2EC)])!
+    sky.draw(in: NSRect(origin: .zero, size: size), angle: 90)
+
+    // The sun is at (192, 43) in the 300 × 80 pixel illustration.
+    let sun = NSPoint(x: 384, y: 316)
+    for (radius, tint, opacity) in [(152, 0xFFF1DB, 1), (85, 0xFFE1B0, 0.94)] as [(CGFloat, UInt32, CGFloat)] {
+        let glow = NSGradient(colors: [color(tint, opacity), color(tint, 0)])!
+        glow.draw(fromCenter: sun, radius: 0, toCenter: sun, radius: radius, options: [])
+    }
 }
 
-func draw() {
-    // The icon's pale tile, cooler towards the bottom.
-    NSGradient(colors: [color(0xF8F9F5), color(0xE7EFEB)])!.draw(in: NSRect(origin: .zero, size: size), angle: 90)
-    // Light behind each icon, so they sit on the page.
-    for center in [appCenter, applicationsCenter] {
-        let glow = NSGradient(colors: [color(0xFFFFFF, 0.9), color(0xFFFFFF, 0)])!
-        glow.draw(fromCenter: center, radius: 0, toCenter: center, radius: 110, options: [])
+/// Five rows of small cells resolve into a solid arrowhead.
+func drawArrow() {
+    let pitch: CGFloat = 4.5
+    let rowStarts = [-8, -11, -9, -12, -7]
+    for row in -5...5 {
+        let shaft = abs(row) <= 2
+        let start = shaft ? rowStarts[row + 2] : 7
+        let end = 12 - abs(row)
+        for column in start...end {
+            let progress = CGFloat(column + 12) / 24
+            let tint = color(0x1ABD94).blended(withFraction: progress, of: color(0x005B68))!
+            tint.withAlphaComponent(min(1, progress * 1.6 + 0.22)).setFill()
+
+            let growth = shaft ? min(1, 0.28 + 0.044 * CGFloat(column - start)) : 1
+            let side = growth * 3.65
+            let x = size.width / 2 + pitch * CGFloat(column)
+            let y = iconY + pitch * CGFloat(row)
+            let cell = NSRect(x: x - side / 2, y: y - side / 2, width: side, height: side)
+            NSBezierPath(roundedRect: cell, xRadius: side * 0.24, yRadius: side * 0.24).fill()
+        }
     }
-
-    centered("TABLEMINUS", font: .systemFont(ofSize: 11, weight: .semibold), color: color(0x107070), y: 42, tracking: 2.4)
-    centered("Drag to Applications to install", font: .systemFont(ofSize: 22, weight: .semibold),
-             color: color(0x0A3F4C), y: 72)
-
-    // A dotted arc in the icon's mint, from TableMinus to Applications.
-    let start = NSPoint(x: appCenter.x + 84, y: appCenter.y - 6)
-    let end = NSPoint(x: applicationsCenter.x - 88, y: applicationsCenter.y - 6)
-    let control = NSPoint(x: (start.x + end.x) / 2, y: appCenter.y - 44)
-    let arc = NSBezierPath()
-    arc.move(to: start)
-    arc.curve(to: end, controlPoint1: control, controlPoint2: control)
-    arc.lineWidth = 2.5
-    arc.lineCapStyle = .round
-    arc.setLineDash([0.5, 7], count: 2, phase: 0)
-    color(0x1F9E8A).setStroke()
-    arc.stroke()
-
-    // The arrowhead, along the curve's last direction.
-    let angle = atan2(end.y - control.y, end.x - control.x)
-    let head = NSBezierPath()
-    for side in [-1.0, 1.0] {
-        let wing = angle + .pi - side * 0.5
-        head.move(to: end)
-        head.line(to: NSPoint(x: end.x + 11 * cos(wing), y: end.y + 11 * sin(wing)))
-    }
-    head.lineWidth = 2.5
-    head.lineCapStyle = .round
-    head.lineJoinStyle = .round
-    head.stroke()
-
-    centered("A database client for the keyboard.", font: .systemFont(ofSize: 12), color: color(0x667A76), y: 334)
 }
 
-func render(scale: CGFloat, to url: URL) throws {
+func drawInstructions() {
+    func drawCentered(_ line: NSAttributedString, at y: CGFloat) {
+        let bounds = line.size()
+        line.draw(at: NSPoint(x: (size.width - bounds.width) / 2, y: y - bounds.height / 2))
+    }
+
+    let instruction = NSMutableAttributedString()
+    for (part, bold) in [("Drag ", false), ("TableMinus", true), (" to ", false), ("Applications", true), (" to install.", false)] {
+        let font = NSFont.systemFont(ofSize: 17, weight: bold ? .semibold : .regular)
+        instruction.append(NSAttributedString(string: part, attributes: [
+            .font: font, .foregroundColor: color(bold ? 0x142F34 : 0x49605F)
+        ]))
+    }
+    drawCentered(instruction, at: 36)
+
+    let query = NSMutableAttributedString()
+    let font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .medium)
+    let keyword: UInt32 = 0x087469
+    let punctuation: UInt32 = 0x526A70
+    let tokens: [(String, UInt32)] = [
+        ("INSERT INTO ", keyword), ("Applications", 0x36515B), (" VALUES ", keyword),
+        ("(", punctuation), ("'TableMinus'", 0xAC522E), (");", punctuation)
+    ]
+    for (token, ink) in tokens {
+        query.append(NSAttributedString(string: token, attributes: [.font: font, .foregroundColor: color(ink)]))
+    }
+    drawCentered(query, at: 61.5)
+}
+
+func render(_ shore: NSImage, scale: CGFloat, to url: URL) throws {
     guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * scale),
                                      pixelsHigh: Int(size.height * scale), bitsPerSample: 8, samplesPerPixel: 4,
                                      hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
@@ -77,11 +86,21 @@ func render(scale: CGFloat, to url: URL) throws {
     context.cgContext.translateBy(x: 0, y: size.height)
     context.cgContext.scaleBy(x: 1, y: -1)
     NSGraphicsContext.current = NSGraphicsContext(cgContext: context.cgContext, flipped: true)
-    draw()
-    NSGraphicsContext.restoreGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+
+    drawSky()
+    drawInstructions()
+    drawArrow()
+
+    // Keep each pixel exactly two points wide on both standard and Retina displays.
+    NSGraphicsContext.current?.imageInterpolation = .none
+    let strip = NSRect(x: 0, y: size.height - 160, width: size.width, height: 160)
+    shore.draw(in: strip, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     try rep.representation(using: .png, properties: [:])!.write(to: url)
 }
 
+let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("shoreline.png")
+guard let shore = NSImage(contentsOf: source) else { throw CocoaError(.fileReadCorruptFile) }
 let output = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first ?? ".")
-try render(scale: 1, to: output.appendingPathComponent("background.png"))
-try render(scale: 2, to: output.appendingPathComponent("background@2x.png"))
+try render(shore, scale: 1, to: output.appendingPathComponent("background.png"))
+try render(shore, scale: 2, to: output.appendingPathComponent("background@2x.png"))

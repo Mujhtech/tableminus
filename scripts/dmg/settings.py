@@ -14,17 +14,17 @@ hide_extension = [app_name]
 icon = os.path.join(app, "Contents", "Resources", "AppIcon.icns")
 
 background = os.path.join(background_dir, "background.tiff")
-window_rect = ((200, 120), (640, 420))
+window_rect = ((200, 120), (600, 390))
 default_view = "icon-view"
 show_status_bar = False
 show_tab_view = False
 show_toolbar = False
 show_pathbar = False
 show_sidebar = False
-icon_size = 128
+icon_size = 120
 text_size = 13
 label_pos = "bottom"
 icon_locations = {
-    app_name: (170, 196),
-    "Applications": (470, 196),
+    app_name: (152, 144),
+    "Applications": (448, 144),
 }
