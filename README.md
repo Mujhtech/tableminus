@@ -8,11 +8,14 @@
   A native, keyboard-driven database client written in Rust with <a href="https://gpui.rs">GPUI</a>.
 </p>
 
-![A customers table in TableMinus, with the selected row in the details panel](docs/screenshots/table.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/shoreline-dark.webp">
+  <img src="docs/screenshots/shoreline-light.webp" alt="TableMinus running a SQLite query that ranks bird sightings by species and observation station, above a pixel-art lake">
+</picture>
 
 <table>
   <tr>
-    <td><img src="docs/screenshots/query.png" alt="A SQL query and its results, in the dark theme"></td>
+    <td><img src="docs/screenshots/table.png" alt="A customers table with the selected row in the details panel"></td>
     <td><img src="docs/screenshots/diagram.png" alt="The ER diagram of an eleven-table schema"></td>
   </tr>
 </table>
