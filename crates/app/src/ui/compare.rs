@@ -461,11 +461,13 @@ impl CompareView {
                             .gap_2()
                             // Left out, it's dimmed.
                             .when(!on, |this| this.opacity(0.55))
+                            // Pills of one width, their word in the middle,
+                            // so the names after them line up.
                             .child(
-                                div()
+                                super::connections::tag_chip(diff.status.label(), status_color(diff.status, cx))
                                     .w(px(STATUS_WIDTH))
-                                    .flex_shrink_0()
-                                    .child(super::connections::tag_chip(diff.status.label(), status_color(diff.status, cx))),
+                                    .flex()
+                                    .justify_center(),
                             )
                             .child(
                                 h_flex()
