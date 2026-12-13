@@ -911,12 +911,13 @@ mod tests {
         };
         let config = tm_core::ConnectionConfig::from_url(&url).unwrap();
         let root = tm_connect::connect(&config).unwrap();
-        for name in ["tm_cmp_source", "tm_cmp_target"] {
+        // Not the_script_makes_the_target_match's databases: the tests run at once.
+        for name in ["tm_cmp_my_source", "tm_cmp_my_target"] {
             root.execute(&format!("DROP DATABASE IF EXISTS {name}")).unwrap();
             root.execute(&format!("CREATE DATABASE {name} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")).unwrap();
         }
-        let source = tm_connect::connect(&config.with_database("tm_cmp_source")).unwrap();
-        let target = tm_connect::connect(&config.with_database("tm_cmp_target")).unwrap();
+        let source = tm_connect::connect(&config.with_database("tm_cmp_my_source")).unwrap();
+        let target = tm_connect::connect(&config.with_database("tm_cmp_my_target")).unwrap();
         source
             .execute(
                 "CREATE TABLE users (
@@ -961,8 +962,8 @@ mod tests {
         let differences = |source: &[(TableInfo, TableStructure)], target: &[(TableInfo, TableStructure)]| {
             compare(
                 Dialect::Mysql,
-                &Side { database: "tm_cmp_source", tables: source },
-                &Side { database: "tm_cmp_target", tables: target },
+                &Side { database: "tm_cmp_my_source", tables: source },
+                &Side { database: "tm_cmp_my_target", tables: target },
             )
         };
         let diffs = differences(&read(&*source), &read(&*target));
@@ -979,7 +980,7 @@ mod tests {
             .map(|d| (d.object.name, d.details, d.notes))
             .collect();
         assert!(left.is_empty(), "{left:#?}");
-        for name in ["tm_cmp_source", "tm_cmp_target"] {
+        for name in ["tm_cmp_my_source", "tm_cmp_my_target"] {
             root.execute(&format!("DROP DATABASE {name}")).unwrap();
         }
     }
