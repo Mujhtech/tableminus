@@ -90,11 +90,7 @@ for arch in "$here" "$there"; do
     ditto -c -k --keepParent "$app" "$out/$name.zip"
 
     echo "› Making and notarizing the disk image ($arch)"
-    # The app, and Applications to drag it to.
-    mkdir "$out/$arch/dmg"
-    ditto "$app" "$out/$arch/dmg/TableMinus.app"
-    ln -s /Applications "$out/$arch/dmg/Applications"
-    hdiutil create -quiet -volname TableMinus -srcfolder "$out/$arch/dmg" -format UDZO -ov "$out/$name.dmg"
+    scripts/make-dmg.sh "$app" "$out/$name.dmg"
     codesign --force --timestamp --sign "$identity" "$out/$name.dmg"
     notarize "$out/$name.dmg"
     xcrun stapler staple "$out/$name.dmg"

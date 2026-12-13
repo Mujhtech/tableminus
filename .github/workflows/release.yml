@@ -171,15 +171,10 @@ jobs:
           fi
           ditto -c -k --keepParent "$app" "dist/$NAME.zip"
 
-          # The disk image: the app, and Applications to drag it to.
-          staging="$RUNNER_TEMP/dmg"
-          rm -rf "$staging"
-          mkdir "$staging"
-          ditto "$app" "$staging/TableMinus.app"
-          ln -s /Applications "$staging/Applications"
+          # The disk image: the app, an arrow and Applications to drag it to.
           # hdiutil now and then finds the device busy on hosted runners.
           for attempt in 1 2 3; do
-            if hdiutil create -volname TableMinus -srcfolder "$staging" -format UDZO -ov "dist/$NAME.dmg"; then
+            if scripts/make-dmg.sh "$app" "dist/$NAME.dmg"; then
               break
             elif [ "$attempt" = 3 ]; then
               exit 1

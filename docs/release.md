@@ -21,6 +21,12 @@ with `SHA256SUMS.txt` and the same notes as below. The certificate and the
 notary credentials never leave your Mac. The workflow still runs for the tag,
 finds the release already built, and builds nothing.
 
+`scripts/make-dmg.sh` makes each disk image, here and on GitHub alike: its
+window shows the app, an arrow and Applications to drag it to. The background
+is drawn by `scripts/dmg/background.swift` and the layout is in
+`scripts/dmg/settings.py`; the first run installs
+[dmgbuild](https://github.com/dmgbuild/dmgbuild) into `target/dmg-venv`.
+
 Once, before the first release:
 
 ```sh
