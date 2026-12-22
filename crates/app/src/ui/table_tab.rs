@@ -1123,7 +1123,7 @@ impl TableTab {
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .max_w(px(520.))
-                        .tooltip(move |window, cx| Tooltip::new(error.clone()).build(window, cx))
+                        .tooltip(move |window, cx| super::tip::text(&error, window, cx))
                         .child(self.error.clone().unwrap_or_default()),
                 ),
                 None if self.mode == Mode::Structure => d,

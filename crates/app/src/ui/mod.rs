@@ -40,6 +40,7 @@ mod sessions;
 pub mod settings;
 mod sql_dialog;
 pub mod system;
+mod tip;
 mod toast;
 mod users;
 mod structure_view;

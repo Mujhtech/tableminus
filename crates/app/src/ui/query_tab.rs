@@ -12,7 +12,6 @@ use std::{
 };
 
 use gpui_kit::{
-    component::tooltip::Tooltip,
     assets::IconName,
     component::{
         ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
@@ -1244,7 +1243,7 @@ impl QueryTab {
         let codes = error.codes();
         if self.active_grid().is_some() {
             let message: SharedString = error.message.split_whitespace().collect::<Vec<_>>().join(" ").into();
-            let full: SharedString = error.full_text().into();
+            let full = error.full_text();
             return h_flex()
                 .id("failure")
                 .flex_shrink_0()
@@ -1261,7 +1260,7 @@ impl QueryTab {
                 .when_some(codes, |d, codes| {
                     d.child(div().flex_shrink_0().font_family(mono.clone()).text_color(muted).child(codes))
                 })
-                .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                .tooltip(move |window, cx| super::tip::text(&full, window, cx))
                 .children(fix.map(|button| button.ghost().xsmall()))
                 .into_any_element();
         }
@@ -1616,7 +1615,7 @@ impl QueryTab {
                                 })
                                 .tooltip({
                                     let message = message.clone();
-                                    move |window, cx| Tooltip::new(message.clone()).build(window, cx)
+                                    move |window, cx| super::tip::text(&message, window, cx)
                                 })
                                 // One line: some servers' errors span several.
                                 .child(message.split_whitespace().collect::<Vec<_>>().join(" ")),

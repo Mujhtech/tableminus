@@ -53,6 +53,7 @@ use super::{
     query_tab::{QueryTab, QueryTabEvent},
     sql_dialog,
     table_tab::{TableTab, TableTabEvent},
+    tip,
 };
 use super::changes::{Edits, TableOp, TableOps};
 use super::plural;
@@ -568,7 +569,7 @@ impl Workspace {
         let db: Arc<dyn Database> =
             Arc::new(Logged::new(link.clone(), console.clone()).describe_errors(super::console_error_text));
         // Redis commands and MongoDB calls aren't coloured as SQL.
-        let sql = !matches!(config.driver.dialect(), tm_core::Dialect::Redis | tm_core::Dialect::Mongo);
+        let sql = config.driver.dialect().is_sql();
         let console_panel = cx.new(|cx| ConsolePanel::new(console.clone(), sql, window, cx));
         subscriptions.push(cx.subscribe_in(&console_panel, window, |this, _, open: &OpenStatement, window, cx| {
             this.new_query(&open.0, window, cx)
@@ -1383,7 +1384,7 @@ impl Workspace {
                 d.child(div().absolute().left(px(9.)).top_0().bottom_0().flex().items_center().child(icon))
             })
             // Not over the open menu.
-            .when(!self.menu_open, |d| d.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx)))
+            .when(!self.menu_open, |d| d.tooltip(move |window, cx| tip::text(&tooltip, window, cx)))
             // While a request runs, a bar slides along the bottom edge, as
             // in Safari's address field.
             .when(self.busy, |d| {
@@ -3532,7 +3533,7 @@ impl Workspace {
     }
 
     fn object_row(&self, ix: usize, object: ObjectInfo, level: usize, cx: &mut Context<Self>) -> AnyElement {
-        let signature: SharedString = format!("{} {}", object.display_name(), object.signature).into();
+        let signature = format!("{} {}", object.display_name(), object.signature);
         let writable = self.db.can_edit();
         let makes = writable && tm_schema::makes_objects(self.db.dialect(), object.kind);
         let (weak, menu_object) = (cx.entity().downgrade(), object.clone());
@@ -3560,7 +3561,7 @@ impl Workspace {
                     .text_ellipsis()
                     .child(object.name.clone()),
             )
-            .tooltip(move |window, cx| Tooltip::new(signature.clone()).build(window, cx))
+            .tooltip(move |window, cx| tip::text(&signature, window, cx))
             .on_click(cx.listener(move |this, _, window, cx| this.open_object(object.clone(), window, cx)))
             .context_menu(move |menu, _, _| Self::object_menu(weak.clone(), menu_object.clone(), writable, makes, menu))
             .into_any_element()
@@ -3603,6 +3604,7 @@ impl Workspace {
             .map(|d| d.as_secs())
             .unwrap_or_default();
         let everywhere = self.history_everywhere;
+        let is_sql = self.db.dialect().is_sql();
         self.history
             .iter()
             .filter(|e| everywhere || self.history_here(e))
@@ -3610,7 +3612,7 @@ impl Workspace {
             .take(200)
             .enumerate()
             .map(|(ix, entry)| {
-                let sql = entry.sql.clone();
+                let sql = SharedString::from(&entry.sql);
                 // Listing every database's, each says which it ran in.
                 let database = entry.database.as_deref().filter(|_| everywhere);
                 let database = database.map(|db| format!("{} · ", database_label(db)));
@@ -3644,8 +3646,8 @@ impl Workspace {
                             )),
                     )
                     .tooltip({
-                        let sql: SharedString = sql.clone().into();
-                        move |window, cx| Tooltip::new(sql.clone()).build(window, cx)
+                        let sql = sql.clone();
+                        move |window, cx| tip::statement(&sql, is_sql, window, cx)
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.new_query(&sql, window, cx)

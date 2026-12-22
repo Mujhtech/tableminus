@@ -297,7 +297,7 @@ static KEYWORDS: LazyLock<HashSet<&'static str>> =
 
 /// Colour runs for a statement, in the editor's colours: keywords, quoted
 /// strings, numbers and comments.
-fn highlights(text: &str, cx: &App) -> Vec<(Range<usize>, HighlightStyle)> {
+pub(super) fn highlights(text: &str, cx: &App) -> Vec<(Range<usize>, HighlightStyle)> {
     let theme = &cx.theme().highlight_theme;
     let styles = ["keyword", "string", "number", "comment"].map(|name| theme.style(name));
     sql_runs(text)
