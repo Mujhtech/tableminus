@@ -37,7 +37,7 @@ impl CompletionProvider for SqlCompletions {
     ) -> Task<Result<CompletionResponse>> {
         let sql = text.to_string();
         // A space opens the menu only where a table or a join condition
-        // comes next.
+        // comes next, or in a quoted name.
         let typed_space = context.trigger_kind != CompletionTriggerKind::INVOKED
             && sql[..offset.min(sql.len())].ends_with(' ');
         if typed_space && !tm_sql::opens_on_space(&sql, offset, self.dialect) {
@@ -53,7 +53,7 @@ impl CompletionProvider for SqlCompletions {
             start: text.offset_to_position(completions.replace.start),
             end: text.offset_to_position(completions.replace.end),
         };
-        let typed = sql[completions.replace.clone()].to_string();
+        let typed = sql[completions.typed].to_string();
         let items = completions
             .items
             .into_iter()
@@ -81,14 +81,14 @@ impl CompletionProvider for SqlCompletions {
         Task::ready(Ok(CompletionResponse::Array(items)))
     }
 
-    /// Typing part of a word, a `.`, or a space (which opens the menu after
-    /// FROM and JOIN) asks for suggestions.
+    /// Typing part of a word, a `.`, a name's opening quote, or a space
+    /// (which opens the menu after FROM and JOIN) asks for suggestions.
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
         !new_text.is_empty()
             && new_text.chars().count() == 1
             && new_text
                 .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == ' ')
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ' ') || tm_sql::opens_name(c, self.dialect))
     }
 }
 

@@ -251,15 +251,22 @@ impl QueryTab {
     }
 
     /// A key about to type into the editor: a space, bracket or comma ends
-    /// a word, which goes into capitals if it is a keyword.
+    /// a word, which goes into capitals if it is a keyword; a closing quote
+    /// or bracket ends a name, and its completions.
     fn before_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
         if modifiers.platform || modifiers.control || modifiers.function {
             return;
         }
-        let ends_word = keystroke.key == "space"
-            || keystroke.key_char.as_deref().is_some_and(|c| matches!(c, "(" | ")" | "," | ";"));
+        let typed = keystroke.key_char.as_deref();
+        // Typed over the one the editor added, a closing quote or bracket
+        // only moves the cursor, which leaves the list open past the name.
+        if typed.is_some_and(|c| matches!(c, "\"" | "'" | "`" | ")" | "]" | "}")) {
+            self.editor.update(cx, |editor, cx| editor.dismiss_completion_overlay(cx));
+        }
+        let ends_word =
+            keystroke.key == "space" || typed.is_some_and(|c| matches!(c, "(" | ")" | "," | ";"));
         if ends_word {
             self.capitalize_keyword(window, cx);
         }

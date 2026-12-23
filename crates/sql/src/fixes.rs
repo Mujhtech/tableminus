@@ -117,8 +117,7 @@ pub fn rename_table(sql: &str, dialect: Dialect, from: &str, to: &str) -> Option
             continue;
         }
         let renamed = if *quoted {
-            let quote = &sql[span.start..span.start + 1];
-            format!("{quote}{}{quote}", to.replace(quote, &quote.repeat(2)))
+            super::complete::quoted(to, char::from(sql.as_bytes()[span.start]), dialect)
         } else {
             ident(to, dialect)
         };
@@ -188,5 +187,6 @@ mod tests {
             Some("select * from \"Users\"")
         );
         assert_eq!(rename("SELECT user FROM accounts", Dialect::Mysql), None);
+        assert_eq!(rename("SELECT * FROM [user]", Dialect::SqlServer).as_deref(), Some("SELECT * FROM [users]"));
     }
 }

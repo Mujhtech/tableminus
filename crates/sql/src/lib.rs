@@ -20,7 +20,8 @@ use std::ops::Range;
 pub use checks::table_checks;
 pub use commands::{MONGO_METHODS, MONGO_OPERATORS, REDIS_COMMANDS};
 pub use complete::{
-    Completions, Fit, SchemaTable, Suggestion, SuggestionKind, complete, complete_invoked, fit, opens_on_space,
+    Completions, Fit, SchemaTable, Suggestion, SuggestionKind, complete, complete_invoked, fit, opens_name,
+    opens_on_space,
 };
 pub use filter::{Filter, Operator, where_clause};
 pub use fixes::{missing_table, rename_table, similar_names};
